@@ -43,6 +43,13 @@ class AgentNode:
     # THINK_FIRST.md P3. The thinker's best PLAN, on every agent when the
     # colony runs after a thinker that did not settle the request.
     shared_plan: str | None = None
+    _fail_reason_seq: int = field(default=0, init=False, repr=False, compare=False)
+
+    def __setattr__(self, name: str, value):
+        super().__setattr__(name, value)
+        if name == "fail_reason" and value:
+            cur = self.__dict__.get("_fail_reason_seq", 0)
+            super().__setattr__("_fail_reason_seq", cur + 1)
 
 
 class ColonyState:
@@ -150,7 +157,7 @@ class ColonyState:
         return {
             "budget": self.budget_remaining,
             "goal": self.goal_embedding,
-            "goal_shape": self.goal_embedding.shape if self.goal_embedding is not None else None,
+            "goal_shape": getattr(self.goal_embedding, "shape", None),
             "agents": self.agents,
         }
     
@@ -239,7 +246,8 @@ class ColonyState:
                 if child:
                     child.parent_id = parent_id
                     if parent_id and parent_id in self.agents:
-                        self.agents[parent_id].children.append(child_id)
+                        if child_id not in self.agents[parent_id].children:
+                            self.agents[parent_id].children.append(child_id)
 
             if parent_id and parent_id in self.agents:
                 if agent_id in self.agents[parent_id].children:

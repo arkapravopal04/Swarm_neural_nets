@@ -110,7 +110,8 @@ class TaskGraph:
         for parent_id in task.dependencies:
             parent_task = self.tasks.get(parent_id)
             if parent_task:
-                parent_task.dependents.append(task.task_id)
+                if parent_task.status not in (2, 3):
+                    parent_task.dependents.append(task.task_id)
             else:
                 # PATCH 52: the target is linked back when it is added
                 # (see the back-link step below), so this is no longer a
@@ -263,33 +264,19 @@ class TaskGraph:
         if not task:
             print(f"{task_id} invalid")
             return []
+        if task.status == 2:
+            return []
 
         task.status = 2
         newly_unblocked = []
         for dependent_id in task.dependents:
             dep_task = self.tasks.get(dependent_id)
             if dep_task:
-                dep_task.in_degree -= 1  
-                if dep_task.in_degree == 0:
+                self._lower_in_degree(dep_task, 1)
+                if dep_task.in_degree == 0 and dep_task.status == 0:
                     newly_unblocked.append(dependent_id)
-                    # FIX (#5, dependency-gating bug): a dependent task that
-                    # already has an agent_id (assigned eagerly at spawn time
-                    # -- see assign_agent's fix below) needs its status
-                    # actually flipped to "running" the moment it becomes
-                    # unblocked, or its already-created live Agent will sit
-                    # forever un-ticked (orchestrator._run_live_agents only
-                    # ticks status==1 tasks). Previously assign_agent set
-                    # status=1 unconditionally at spawn time regardless of
-                    # in_degree, so this was never needed; now that
-                    # assign_agent withholds status=1 until in_degree==0,
-                    # this is the other half of that fix -- the transition
-                    # has to happen somewhere once the last dependency
-                    # actually completes, and this is the natural place
-                    # since it's already iterating dependents whose
-                    # in_degree just changed.
-                    if dep_task.agent_id is not None:
-                        dep_task.status = 1
-                    
+                    self._release(dep_task)
+
         return newly_unblocked
     
 
@@ -300,7 +287,9 @@ class TaskGraph:
         if not task:
             print(f"{task_id} invalid")
             return []
-        
+        if task.status in (2, 3):
+            return []
+
         task.status = 3
         doomed_tasks = []
         queue = list(task.dependents) #apparently this copies and doesnt pop the whole thing
@@ -308,7 +297,7 @@ class TaskGraph:
         while queue:
             current_id = queue.pop(0)
             current_task = self.tasks.get(current_id)
-            if current_task and current_task.status != 3:
+            if current_task and current_task.status in (0, 1):
                 current_task.status = 3
                 doomed_tasks.append(current_id)
                 queue.extend(current_task.dependents)
@@ -359,7 +348,7 @@ class TaskGraph:
         task = self.tasks.get(task_id)
         if task:
             task.agent_id = agent_id
-            if task.in_degree == 0:
+            if task.status == 0 and task.in_degree == 0:
                 task.status = 1
         else:
             print(f"Warning: {task_id} not found for assignment.")

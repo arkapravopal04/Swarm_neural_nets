@@ -61,7 +61,7 @@
 
 % ---------------------------------------------------------------- masthead
 {\LARGE\bfseries Project Hive}\hfill{\footnotesize\color{muted}\textsc{Technical Reference} $\cdot$ Phase 1 $\cdot$ \today}\\[0.3em]
-{\color{muted}\small One fine-tuned Qwen3-4B, driven as a colony; a non-model orchestrator owns all state, energy, and lifecycle. Target: single 16\,GB T4.}\\[0.45em]
+{\color{muted}\small One fine-tuned Qwen3-4B, driven as a colony; a non-model orchestrator owns all state, energy, and lifecycle. Target: Kaggle T4 (16\,GB, single or T4$\times$2).}\\[0.45em]
 \color{ink}\rule{\textwidth}{1pt}
 \vspace{0.6em}
 
@@ -94,20 +94,28 @@
 \toprule
 \tabhead{Module} & \tabhead{LOC} & \tabhead{Owns} \\
 \midrule
-\code{main.py}            & 204  & Object construction, dependency injection \\
-\code{problem\_phaser.py} & 441  & Prompt $\to$ spec; complexity score; energy budget \\
-\code{orchestrator.py}    & 1014 & Tick loop, event routing, spawn/promote/kill \\
-\code{agent\_node.py}     & 938  & \code{think}/\code{decide}/\code{execute} \\
-\code{task\_graph.py}     & 211  & DAG, dependency gating, cycle detection \\
-\code{colony\_state.py}   & 160  & Agent registry, energy ledger \\
-\code{judge.py}           & 409  & Three-tier verification \\
-\code{ghost\_extractor.py} & 150 & Dead agent $\to$ JSON-serialisable failure record \\
-\code{memory\_state.py}   & 201  & \code{MemoryStore}; two FAISS indices (ghost, success) \\
-\code{synthesizer.py}     & 155  & Final decode \\
-\code{tools.py}           & 1424 & Tool router, sandbox, resource limits (was 1291 pre-patch) \\
+\code{main.py}            & 368  & Object construction, dependency injection, v2 serving check \\
+\code{problem\_phaser.py} & 1058 & Prompt $\to$ spec; complexity score; energy budget \\
+\code{orchestrator.py}    & 7078 & Tick loop, event routing, admission, spawn/promote/kill \\
+\code{agent\_node.py}     & 3044 & \code{think}/\code{decide}/\code{execute}; role \& cycle caps \\
+\code{task\_graph.py}     & 359  & DAG, dependency gating, cycle detection \\
+\code{colony\_state.py}   & 283  & Agent registry, per-task \& colony energy ledger \\
+\code{event\_queue.py}    & 69   & \code{Messenger} typed event bus \\
+\code{judge.py}           & 699  & Three-tier verification, \code{VERDICT:} prefill, arithmetic recheck \\
+\code{ghost\_extractor.py} & 117 & Dead agent $\to$ JSON-serialisable failure record \\
+\code{memory\_state.py}   & 275  & \code{MemoryStore}; atomic FAISS ghost persistence \& success cache \\
+\code{synthesizer.py}     & 559  & Topological collection \& final decode \\
+\code{tools.py}           & 1996 & Tool router, subprocess filesystem/net/process sandbox \\
+\code{text\_utils.py}     & 3822 & Degeneracy filtering, figure grounding \& normalisation \\
+\code{serving.py}         & 273  & V2 chat-template contract \& AST prompt-builder hash \\
+\code{thinker.py}         & 331  & Think-first pre-colony solver \& shared-plan extraction \\
+\code{bench\_runner.py}   & 329  & Resumable item harness \& telemetry \\
+\code{hive\_grader.py}    & 1270 & Local benchmark extraction \& tolerance grader \\
+\code{colony\_gates.py}   & 280  & Gate scoring CLI (\code{g4}, \code{g5}, \code{g6}, \code{p1}, \code{time}, \code{judge}) \\
+\code{fine\_tuning.py}    & 512  & Resumable DoRA/LoRA adapter v2 training script \\
 \bottomrule
 \end{tabularx}
-\note{12 modules, 5{,}370 lines post-patch (exact, re-counted with \code{wc -l} against the patched tree). \textbf{\code{main.py} does not run as committed} --- it is Kaggle-notebook cells concatenated with every import commented out. This precedes every bug below it in this document: nothing downstream is even reachable until \code{main.py} is made runnable, independent of whether \code{memory\_state.py:30} is also fixed.}
+\note{19 runtime modules, 22{,}722 lines total. Previous blockers (\code{main.py} commented imports and \code{memory\_state.py} \code{embedding\_dima} typo) have been fixed; the colony constructs and imports end to end.}
 
 % ================================================================== SECURITY
 \section{Sandbox security review}
@@ -146,7 +154,7 @@ Fix & \code{SANDBOX\_ENV} is now an explicit allow-list (\code{PATH}, \code{SYST
 \toprule
 \tabhead{Defect} & \tabhead{\code{run\_code} crashed on every call on Windows (pre-existing, non-security)} \\
 \midrule
-Cause & Sandbox script was written with \code{open(path, "w")} --- no encoding, so Windows defaulted to \code{cp1252}. The existing network/process-gate preambles use box-drawing characters (\code{──}) in comments, unencodable in \code{cp1252}: every call raised \code{UnicodeEncodeError} before the subprocess ran. \\
+Cause & Sandbox script was written with \code{open(path, "w")} --- no encoding, so Windows defaulted to \code{cp1252}. The existing network/process-gate preambles use box-drawing characters (\code{U+2500}) in comments, unencodable in \code{cp1252}: every call raised \code{UnicodeEncodeError} before the subprocess ran. \\
 Fix & \code{encoding="utf-8"} pinned on the write, matching how stdout/stderr are already decoded. \\
 \bottomrule
 \end{tabularx}
@@ -172,7 +180,7 @@ process-group kill     & SIGTERM $\to$ escalate SIGKILL, \code{setsid} \\
 
 \note{\textbf{What was actually checked (methodology, not just a conclusion).} (a) \code{tests/test\_tools\_security.py}, the pre-existing suite, 58 tests / 6 skipped / 0 failed, run via \code{pytest tests/test\_tools\_security.py} against the patched tree. (b) Five targeted PoCs run against the live patched sandbox, not the test suite: \code{open()} on an absolute host path outside both allowed roots (blocked, \code{PermissionError}); write+read of a file within the sandbox's own cwd (succeeds, confirms the jail isn't over-broad); \code{os.remove()} on an absolute host path (blocked); a planted \code{HIVE\_TEST\_SECRET} env var read via \code{os.environ} and printed (does not appear in returned stdout); \code{socket.create\_connection} to an external host (blocked, confirms no regression on the pre-existing network gate). All five were re-run after the fix and pass; none is a formal red-team exercise, and none of it substitutes for OS-level sandboxing.}
 
-\note{\textbf{Known open gaps, not mitigated --- not filed as out-of-scope.} \code{del sys.modules['socket']} followed by re-import reaches the same restore-the-real-module effect as \code{importlib.reload} without calling \code{reload} itself, and it is plain Python: \emph{exactly} the code path \code{run\_code} already lets agent-supplied code execute, not a privileged capability. This is a live bypass of the network/process/file gates for any agent that discovers it, not a residual risk outside the threat model. \code{write\_file}'s output path is \code{SAFE\_WRITE\_ROOT/\{agent\_id\}\_\{basename(filepath)\}} --- both components are supplied by the calling agent within the same colony session, so the full path is attacker-predictable in advance, not merely theoretically guessable; a second, colluding agent that pre-plants a symlink at that exact path before the first agent's \code{write\_file} call would bypass the jail, since \code{open(path,'w')} follows an existing symlink. The current \code{os.path.islink} pre-check narrows but does not close this --- it is check-then-use, and a race between the check and the open is exactly what TOCTOU means. Neither gap has a fix in this patch. Both require, and are deferred to, OS-level isolation (namespace/seccomp) rather than a further in-process patch, since both bypasses operate below the layer an in-process monkeypatch can see.}
+\note{\textbf{Known open gaps, not mitigated --- deferred to OS-level isolation.} \code{sys.addaudithook} blocks low-level socket/process/file escape hooks and \code{write\_file} uses \code{O\_NOFOLLOW} where supported by the OS, narrowing pre-check races. However, \code{del sys.modules['socket']} followed by re-import or interpreter-internal C paths can still bypass in-process Python monkeypatches, and full symlink/process containment requires OS-level isolation (namespace/seccomp).}
 
 % ================================================================== rest
 \section{Control flow, budget, verification}
@@ -193,8 +201,8 @@ multiplier $\mu \in [1.0, 2.0]$, clamped to $[1,9]$, interpolated to a
 \tabhead{Tier} & \tabhead{Check} & \tabhead{Cost} & \tabhead{Runs} \\
 \midrule
 \textcolor{accent}{1} & syntax/shape/emptiness & sub-ms & always \\
-\textcolor{accent}{2} & cosine vs.\ goal embedding, warn $\le 0.60$, execute $\le 0.30$, 3-strike & 1 dot product & embeddings present \emph{and} output $>$12 words \\
-\textcolor{accent}{3} & LLM critique of engagement (last verdict line wins) & full generation & promotion only \\
+\textcolor{accent}{2} & cosine vs.\ task/goal embedding, execute $\le 0.30$, warn $\le 0.60$ (1-warn escalation on repeat drift, bounded by \code{MAX\_NON\_TERMINAL\_CYCLES}) & 1 dot product & embeddings present \emph{and} output $>$12 words \\
+\textcolor{accent}{3} & LLM critique of engagement (\code{VERDICT:} prefill, leading verdict extracted, arithmetic recheck) & full generation & promotion only \\
 \bottomrule
 \end{tabularx}
 \note{Two independent gates on tier 2, not one: \emph{embeddings present} is structural (Phase 1 has no embedding pipeline for some output types); \emph{$>$12 words} is a signal-quality floor (a terse correct answer and a terse wrong answer sit at similar cosine distance from the goal embedding, so similarity carries no signal below that length). Either gate alone skips tier 2; this doc's earlier draft collapsed them into one cell and lost that distinction.}
@@ -206,7 +214,7 @@ bounds concurrent KV caches. Ghost records (role, task, failure type,
 deduped/capped reason) persist to FAISS across sessions; success cache is
 session-only (0.45 threshold).
 
-\note{\code{RLIMIT\_AS}'s 1\,GB figure (Section~2) is chosen, not profiled: it was not derived by measuring a legitimate \code{query\_dataframe} workload against \code{QUERY\_FILE\_MAX\_BYTES} (100\,MB on disk). A CSV near that on-disk ceiling can plausibly exceed 1\,GB once parsed into a pandas DataFrame with Python object overhead, which would clip a legitimate query rather than only a memory-bomb attack. This has not been tested against a representative large file; treat 1\,GB as a placeholder pending that measurement, not a validated bound.}
+\note{\code{RLIMIT\_AS}'s 1\,GB figure (Section~1) is chosen, not profiled: it was not derived by measuring a legitimate \code{query\_dataframe} workload against \code{QUERY\_FILE\_MAX\_BYTES} (100\,MB on disk). A CSV near that on-disk ceiling can plausibly exceed 1\,GB once parsed into a pandas DataFrame with Python object overhead, which would clip a legitimate query rather than only a memory-bomb attack. This has not been tested against a representative large file; treat 1\,GB as a placeholder pending that measurement, not a validated bound.}
 
 % ================================================================== defects
 \section{Known defects}
@@ -223,15 +231,13 @@ architectural bet, not a peer of sibling-task addressability.
 \toprule
 \tabhead{Sev.} & \tabhead{Class} & \tabhead{Location} & \tabhead{Effect} \\
 \midrule
-\textcolor{ghost}{\bfseries Blocking} & Bug & \code{main.py} & Not runnable as committed --- every import commented out (Kaggle-cell artifact). Precondition for reaching every bug below; listed first because nothing else is reachable until this is fixed. \\
-\textcolor{ghost}{\bfseries Blocking} & Bug & \code{memory\_state.py:30} & \code{embedding\_dim = embedding\_dima} --- \code{NameError} on every \code{MemoryStore} construction; kills the run at \code{MemoryStore()} time, before \code{main.py} even reaches the orchestrator. \\
 \textcolor{energy}{\bfseries Silent} & Bug & \code{colony\_state.py} & \code{consolidate\_idle\_agents()} checks \code{status=="idle"}, never set. MERGE is a permanent no-op. \\
-Moderate & Gap & \code{orchestrator.py} & Sibling task IDs unaddressable within one SPAWN batch. \\
-Moderate & Gap & \code{event\_queue.py} & Inter-agent transport is text: decode, truncate to 500 chars, re-tokenise --- the mechanism the full preprint's cache-splicing result (Section~4) is proposed to replace. \\
+Moderate & Gap & \code{event\_queue.py} & Inter-agent transport is text: decode, truncate, re-tokenise --- the mechanism the full preprint's cache-splicing result (Section~4) is proposed to replace. \\
+Moderate & Gap & \code{tools.py} & In-process Python preambles inside subprocess; full OS namespace/seccomp isolation remains deferred. \\
 \bottomrule
 \end{tabularx}
 
-\note{\textbf{Reconciling this table with the full preprint's Section 5 (``silent subsystem loss'').} These are two different bugs in two different files, not one bug described two ways. The preprint recounts a \emph{historical} defect in \code{ghost\_extractor.py}: a live GPU tensor leaking into a ghost record made every \code{json.dump()} on write fail, silently swallowed by a try/except, so ghost persistence appeared to run but never actually wrote a record --- already fixed in the code as committed (\code{ghost\_extractor.py} now explicitly discards the tensor field before returning). The \code{memory\_state.py:30} bug above is a separate, currently unfixed defect one layer upstream: it prevents \code{MemoryStore} from constructing at all, which means the already-fixed \code{ghost\_extractor.py} code is never even reached. Sequentially: fix \code{main.py} $\to$ fix \code{memory\_state.py:30} $\to$ only then does the already-fixed \code{ghost\_extractor.py} logic get exercised for the first time.}
+\note{Previous startup bugs (\code{main.py} commented imports, \code{memory\_state.py} \code{embedding\_dima} typo, unatomic ghost writes, and single-batch sibling label resolution) are resolved in the current codebase.}
 
 \vspace{0.5em}
 \color{rule}\rule{\textwidth}{0.6pt}\\[0.3em]

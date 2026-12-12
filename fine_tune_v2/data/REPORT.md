@@ -1,11 +1,11 @@
 # v2 data report
 
-Generated 2026-11-17 19:07 from commit `0f8b6db+dirty`, seed `v2`, prompt-builder hash `fe71448c22f4`, chat-template sha `a55ee1b1660128b7…`. Build time 2103 s.
+Generated 2026-12-10 09:15 from commit `6f5e639+dirty`, seed `v2`, prompt-builder hash `baa696390b18`, chat-template sha `a55ee1b1660128b7…`. Build time 1722 s.
 
 ## Totals
 
-- train: **2192** rows, dev: **300**, locked: **958** (sealed)
-- longest prompt+response: 2573 tokens (set `max_length` above this)
+- train: **2220** rows, dev: **303**, locked: **1040** (sealed)
+- longest prompt+response: 2604 tokens (set `max_length` above this)
 - source: solver gold, runtime-rendered prompts, **templated** thoughts / verdicts / child results (the spec's ≥70% harvested context needs GPU colony runs — v2.1)
 
 ## Train class counts vs quota
@@ -19,14 +19,14 @@ Generated 2026-11-17 19:07 from commit `0f8b6db+dirty`, seed `v2`, prompt-builde
 | E5 | 50 | 50 |
 | E6 | 130 | 130 |
 | E7 | 60 | 60 |
-| E8 | 52 | 60 |
+| E8 | 60 | 60 |
 | E9 | 80 | 80 |
 | R4 | 120 | 120 |
 | R1 | 150 | 150 |
 | R2 | 140 | 140 |
 | R3 | 120 | 120 |
 | R5 | 40 | 40 |
-| N2 | 40 | 40 |
+| N2 | 60 | 60 |
 | N1 | 100 | 100 |
 | U1 | 150 | 150 |
 | U2 | 90 | 90 |
@@ -34,113 +34,115 @@ Generated 2026-11-17 19:07 from commit `0f8b6db+dirty`, seed `v2`, prompt-builde
 
 ## Warnings (quotas not met, families over 8% of a class)
 
-- train: class E8 has 52 rows, quota 60
-- train: compliance_choice is 10% of E1 (26/260)
-- train: conference_logistics is 10% of E1 (26/260)
-- train: data_migration is 10% of E1 (26/260)
-- train: event_terminal is 10% of E1 (26/260)
-- train: lab_study is 10% of E1 (26/260)
-- train: maintenance_plan is 10% of E1 (26/260)
-- train: office_move is 10% of E1 (26/260)
-- train: product_launch is 10% of E1 (26/260)
-- train: resistor_divider is 10% of E1 (26/260)
-- train: staged_circuit is 10% of E1 (26/260)
+- train: branch_opening is 10% of E1 (25/260)
+- train: compliance_choice is 10% of E1 (25/260)
+- train: conference_logistics is 10% of E1 (25/260)
+- train: data_migration is 10% of E1 (25/260)
+- train: event_terminal is 10% of E1 (25/260)
+- train: lab_study is 10% of E1 (25/260)
+- train: maintenance_plan is 9% of E1 (24/260)
+- train: office_move is 9% of E1 (24/260)
+- train: product_launch is 9% of E1 (24/260)
+- train: staged_circuit is 9% of E1 (24/260)
 - train: conference_logistics is 25% of E4 (35/140)
 - train: event_terminal is 25% of E4 (35/140)
 - train: maintenance_plan is 25% of E4 (35/140)
 - train: office_move is 25% of E4 (35/140)
-- train: conference_logistics is 14% of E5 (7/50)
-- train: data_migration is 14% of E5 (7/50)
+- train: branch_opening is 12% of E5 (6/50)
+- train: conference_logistics is 12% of E5 (6/50)
+- train: data_migration is 12% of E5 (6/50)
 - train: event_terminal is 12% of E5 (6/50)
 - train: lab_study is 12% of E5 (6/50)
-- train: maintenance_plan is 12% of E5 (6/50)
-- train: office_move is 12% of E5 (6/50)
-- train: product_launch is 12% of E5 (6/50)
-- train: staged_circuit is 12% of E5 (6/50)
-- train: beam_moment is 15% of E6 (19/130)
-- train: fuel_burn is 15% of E6 (19/130)
-- train: loan_payment is 15% of E6 (19/130)
-- train: loop_count is 15% of E6 (19/130)
-- train: pipeline_hours is 14% of E6 (18/130)
-- train: resistor_divider is 14% of E6 (18/130)
-- train: thrust_accel is 14% of E6 (18/130)
-- train: resistor_divider is 100% of E8 (52/52)
-- train: office_move is 50% of N1 (50/100)
-- train: product_launch is 50% of N1 (50/100)
-- train: product_launch is 100% of N2 (40/40)
+- train: maintenance_plan is 10% of E5 (5/50)
+- train: office_move is 10% of E5 (5/50)
+- train: product_launch is 10% of E5 (5/50)
+- train: staged_circuit is 10% of E5 (5/50)
+- train: resistor_divider is 100% of E8 (60/60)
+- train: branch_opening is 34% of N1 (34/100)
+- train: office_move is 33% of N1 (33/100)
+- train: product_launch is 33% of N1 (33/100)
+- train: branch_opening is 50% of N2 (30/60)
+- train: product_launch is 50% of N2 (30/60)
 - train: conference_logistics is 33% of R1 (50/150)
 - train: lab_study is 33% of R1 (50/150)
 - train: maintenance_plan is 33% of R1 (50/150)
 - train: data_migration is 34% of R2 (47/140)
 - train: event_terminal is 34% of R2 (47/140)
 - train: staged_circuit is 33% of R2 (46/140)
-- train: office_move is 50% of R3 (60/120)
-- train: product_launch is 50% of R3 (60/120)
+- train: branch_opening is 33% of R3 (40/120)
+- train: office_move is 33% of R3 (40/120)
+- train: product_launch is 33% of R3 (40/120)
+- train: branch_opening is 12% of R5 (5/40)
 - train: conference_logistics is 12% of R5 (5/40)
 - train: data_migration is 12% of R5 (5/40)
 - train: event_terminal is 12% of R5 (5/40)
-- train: lab_study is 12% of R5 (5/40)
-- train: maintenance_plan is 12% of R5 (5/40)
-- train: office_move is 12% of R5 (5/40)
-- train: product_launch is 12% of R5 (5/40)
-- train: staged_circuit is 12% of R5 (5/40)
-- train: conference_logistics is 15% of U1 (22/150)
-- train: data_migration is 15% of U1 (22/150)
-- train: lab_study is 15% of U1 (22/150)
-- train: maintenance_plan is 14% of U1 (21/150)
-- train: office_move is 14% of U1 (21/150)
-- train: product_launch is 14% of U1 (21/150)
-- train: staged_circuit is 14% of U1 (21/150)
-- train: conference_logistics is 14% of U2 (13/90)
-- train: data_migration is 14% of U2 (13/90)
-- train: event_terminal is 14% of U2 (13/90)
-- train: lab_study is 14% of U2 (13/90)
-- train: maintenance_plan is 14% of U2 (13/90)
-- train: office_move is 14% of U2 (13/90)
-- train: product_launch is 13% of U2 (12/90)
+- train: lab_study is 10% of R5 (4/40)
+- train: maintenance_plan is 10% of R5 (4/40)
+- train: office_move is 10% of R5 (4/40)
+- train: product_launch is 10% of R5 (4/40)
+- train: staged_circuit is 10% of R5 (4/40)
+- train: branch_opening is 11% of U1 (17/150)
+- train: conference_logistics is 11% of U1 (17/150)
+- train: data_migration is 11% of U1 (17/150)
+- train: event_terminal is 11% of U1 (17/150)
+- train: lab_study is 11% of U1 (17/150)
+- train: maintenance_plan is 11% of U1 (17/150)
+- train: office_move is 11% of U1 (16/150)
+- train: product_launch is 11% of U1 (16/150)
+- train: staged_circuit is 11% of U1 (16/150)
+- train: branch_opening is 13% of U2 (12/90)
+- train: conference_logistics is 13% of U2 (12/90)
+- train: data_migration is 12% of U2 (11/90)
+- train: event_terminal is 12% of U2 (11/90)
+- train: lab_study is 12% of U2 (11/90)
+- train: maintenance_plan is 12% of U2 (11/90)
+- train: office_move is 12% of U2 (11/90)
+- train: product_launch is 12% of U2 (11/90)
+- train: branch_opening is 13% of U3 (4/30)
 - train: conference_logistics is 13% of U3 (4/30)
 - train: data_migration is 13% of U3 (4/30)
-- train: event_terminal is 13% of U3 (4/30)
-- train: lab_study is 13% of U3 (4/30)
-- train: maintenance_plan is 13% of U3 (4/30)
-- train: office_move is 13% of U3 (4/30)
+- train: event_terminal is 10% of U3 (3/30)
+- train: lab_study is 10% of U3 (3/30)
+- train: maintenance_plan is 10% of U3 (3/30)
+- train: office_move is 10% of U3 (3/30)
 - train: product_launch is 10% of U3 (3/30)
 - train: staged_circuit is 10% of U3 (3/30)
-- locked: class E8 has 28 rows, quota 60
+- locked: class E8 has 53 rows, quota 60
 - locked: class R1 has 30 rows, quota 60
 - locked: class R2 has 30 rows, quota 60
-- locked: class R3 has 30 rows, quota 60
-- locked: class N2 has 0 rows, quota 60
+- locked: class R3 has 33 rows, quota 60
+- locked: class N2 has 54 rows, quota 60
 
 ## Train rows per family
 
 | family | rows |
 |---|---:|
-| beam_moment | 59 |
-| compliance_choice | 41 |
-| conference_logistics | 166 |
-| data_migration | 152 |
-| dice_until_sum | 39 |
-| event_terminal | 139 |
-| fuel_burn | 57 |
-| grid_paths | 38 |
-| inventory_replay | 38 |
-| lab_study | 129 |
-| ledger_replay | 38 |
-| limiting_reagent | 38 |
-| loan_payment | 57 |
-| loop_count | 56 |
-| maintenance_plan | 163 |
-| makespan | 37 |
-| markov_steps | 35 |
-| office_move | 223 |
-| pipe_flow | 35 |
-| pipeline_hours | 53 |
-| product_launch | 248 |
-| resistor_divider | 131 |
-| room_overlap | 35 |
-| staged_circuit | 132 |
-| thrust_accel | 53 |
+| beam_moment | 48 |
+| branch_opening | 200 |
+| compliance_choice | 39 |
+| conference_logistics | 157 |
+| data_migration | 140 |
+| dice_until_sum | 45 |
+| event_terminal | 152 |
+| fuel_burn | 44 |
+| grid_paths | 44 |
+| inventory_replay | 44 |
+| lab_study | 119 |
+| ledger_replay | 44 |
+| limiting_reagent | 44 |
+| loan_payment | 44 |
+| loop_count | 43 |
+| maintenance_plan | 152 |
+| makespan | 43 |
+| markov_steps | 43 |
+| office_move | 174 |
+| pipe_flow | 43 |
+| pipeline_hours | 43 |
+| product_launch | 191 |
+| resistor_divider | 117 |
+| room_overlap | 41 |
+| staged_circuit | 123 |
+| thrust_accel | 43 |
 
 ## Locked class counts
 
@@ -153,12 +155,13 @@ Generated 2026-11-17 19:07 from commit `0f8b6db+dirty`, seed `v2`, prompt-builde
 | E5 | 60 |
 | E6 | 60 |
 | E7 | 60 |
-| E8 | 28 |
+| E8 | 53 |
 | E9 | 60 |
 | N1 | 60 |
+| N2 | 54 |
 | R1 | 30 |
 | R2 | 30 |
-| R3 | 30 |
+| R3 | 33 |
 | R4 | 60 |
 | R5 | 60 |
 | U1 | 60 |
@@ -169,35 +172,32 @@ Generated 2026-11-17 19:07 from commit `0f8b6db+dirty`, seed `v2`, prompt-builde
 
 | class | generated | dropped |
 |---|---:|---:|
-| E1 | 2377 | 2 |
-| E2 | 776 | 0 |
-| E3 | 776 | 0 |
+| E1 | 2790 | 0 |
+| E2 | 864 | 0 |
+| E3 | 864 | 0 |
 | E4 | 692 | 0 |
-| E5 | 712 | 0 |
-| E6 | 634 | 6 |
-| E7 | 595 | 2 |
-| E8 | 92 | 4 |
-| E9 | 1298 | 2 |
-| N1 | 376 | 0 |
-| N2 | 158 | 0 |
+| E5 | 821 | 0 |
+| E6 | 1110 | 0 |
+| E7 | 597 | 0 |
+| E8 | 184 | 0 |
+| E9 | 2258 | 0 |
+| N1 | 594 | 0 |
+| N2 | 376 | 0 |
 | R1 | 267 | 0 |
 | R2 | 257 | 0 |
-| R3 | 188 | 0 |
-| R4 | 595 | 0 |
-| R5 | 712 | 0 |
-| U1 | 979 | 79 |
-| U2 | 900 | 89 |
-| U3 | 979 | 0 |
+| R3 | 297 | 0 |
+| R4 | 597 | 0 |
+| R5 | 821 | 0 |
+| U1 | 1306 | 0 |
+| U2 | 1478 | 100 |
+| U3 | 1306 | 0 |
 
 ## Drop reasons
 
 | reason | rows |
 |---|---:|
-| V1b batch changed: 0 spawned + 0 queued != 1 | 89 |
-| V1 payload text changed by decide() | 79 |
+| V1b batch changed: 0 spawned + 0 queued != 1 | 100 |
 | V9 duplicate request (scenario skipped) | 39 |
-| V2 ungrounded figure(s): 440, 0.01136364 | 8 |
-| V2 ungrounded figure(s): 2000, 0.024 | 8 |
 
 ## Contamination (V8)
 
@@ -205,28 +205,28 @@ Threshold 0.773, calibrated on 100 benchmark prompts: nearest other item median 
 
 | scenarios rejected | count |
 |---|---:|
-| V8 figure tuple equals a benchmark item's | 4 |
+| V8 figure tuple equals a benchmark item's | 2 |
 
 ## Response diversity (distinct 4-gram ratio, spec §6.5 floor 0.3)
 
 | class | ratio |
 |---|---:|
-| E1 | 0.45 |
-| E2 | 0.25 |
+| E1 | 0.53 |
+| E2 | 0.27 |
 | E3 | 0.34 |
-| E4 | 0.26 |
-| E5 | 0.29 |
-| E6 | 0.21 |
-| E7 | 0.44 |
-| E8 | 0.21 |
-| E9 | 0.55 |
-| N1 | 0.03 |
-| N2 | 0.04 |
-| R1 | 0.03 |
-| R2 | 0.04 |
-| R3 | 0.04 |
-| R4 | 0.53 |
-| R5 | 0.26 |
-| U1 | 0.40 |
-| U2 | 0.25 |
-| U3 | 0.45 |
+| E4 | 0.27 |
+| E5 | 0.41 |
+| E6 | 0.31 |
+| E7 | 0.45 |
+| E8 | 0.20 |
+| E9 | 0.58 |
+| N1 | 0.12 |
+| N2 | 0.07 |
+| R1 | 0.05 |
+| R2 | 0.06 |
+| R3 | 0.05 |
+| R4 | 0.51 |
+| R5 | 0.34 |
+| U1 | 0.50 |
+| U2 | 0.57 |
+| U3 | 0.58 |

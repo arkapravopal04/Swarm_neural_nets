@@ -1,10 +1,10 @@
 """
 probe2_think_decide_bridge.py -- does decide() work on think()'s cache?
 
-Today agent_node.py throws away everything think() built. think() (line ~459)
-runs a full generation loop and accumulates a KV cache; decide() (line ~574)
+Today agent_node.py throws away everything think() built. Agent.think()
+runs a full generation loop and accumulates a KV cache; Agent.decide()
 then constructs an entirely fresh text prompt and re-reads the agent's own
-reasoning as `self.thought_process[-500:]` (line ~416). The reasoning goes
+reasoning as `self.thought_process[-500:]`. The reasoning goes
 out through a 500-character straw and back in as tokens.
 
 This probe runs both arms on the same seed and the same reasoning:
@@ -129,8 +129,8 @@ def main():
     ap.add_argument("--adapter", default=None)
     ap.add_argument("--role", default="executor")
     ap.add_argument("--task", default=DEFAULT_TASK)
-    ap.add_argument("--think-tokens", type=int, default=200,
-                    help="agent_node role caps are 128 (decomposer/verifier) / 256 (executor)")
+    ap.add_argument("--think-tokens", type=int, default=128,
+                    help="agent_node role caps are 64 (decomposer/verifier) / 128 (executor)")
     ap.add_argument("--tail-chars", type=int, default=500,
                     help="agent_node._build_prompt uses 500")
     args = ap.parse_args()
@@ -192,7 +192,7 @@ def main():
     print("\n" + "=" * 66)
     print("RETRY REWIND (what decide()'s 3-attempt loop needs)")
     print(f"  cache after generation: {cache_len(bridge_cache)} tokens")
-    crop_cache(bridge_cache, mark + instr_ids.shape[1])
+    bridge_cache = crop_cache(bridge_cache, mark + instr_ids.shape[1])
     print(f"  cropped back to:        {cache_len(bridge_cache)} tokens")
     nl_ids = tok("\n", return_tensors="pt").input_ids.to(model.device)
     retry, _ = greedy(model, tok, nl_ids, cache=bridge_cache, max_new_tokens=40)

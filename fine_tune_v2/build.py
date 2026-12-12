@@ -20,6 +20,7 @@ import json
 import logging
 import os
 import random
+import re
 import subprocess
 import sys
 import time
@@ -45,17 +46,19 @@ SCHOOL = ("A school is taking 45 students and 5 teachers on a 3-day trip with a 
 # Locked-test families: never in train or dev (spec §9: >= 8).
 # trip_budget is the school canary's structure, so it is held out to keep G5 clean.
 HELD_OUT = {"gamblers_ruin", "rc_charge", "dose_calc", "inclusion_exclusion", "comms_choice",
-            "knapsack", "trip_budget", "garden_plan", "festival_plan"}
+            "knapsack", "trip_budget", "garden_plan", "festival_plan", "expo_plan"}
 
-# Train minimums per class (spec §7.1). N2 has one train family that nests
-# (product_launch), so its quota is reduced until a second exists.
+# Train minimums per class (spec §7.1).
 QUOTA = {"E1": 260, "E2": 220, "E3": 220, "E4": 140, "E5": 50, "E6": 130, "E7": 60, "E8": 60, "E9": 80,
-         "R4": 120, "R1": 150, "R2": 140, "R3": 120, "R5": 40, "N2": 40, "N1": 100,
+         "R4": 120, "R1": 150, "R2": 140, "R3": 120, "R5": 40, "N2": 60, "N1": 100,
          "U1": 150, "U2": 90, "U3": 30}
 DEV_FRACTION = 0.14
 LOCKED_PER_CLASS = 60
-CHAT_TEMPLATE_DIR = os.path.join(ROOT, "fine_tuned_params_v1")  # Qwen3-4B tokenizer + its template
+BASE_MODEL = "Qwen/Qwen3-4B"
+BASE_REVISION = "1cfa9a7208912126459214e8b04321603b3df60c"
+CHAT_TEMPLATE_DIR = os.path.join(ROOT, "fine_tuned_params_v1")  # fallback only
 EMBED_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
+RESPONSE_CAP = 3  # V9: at most 3 identical/near-duplicate responses per (class, family)
 
 
 def git_commit():
@@ -77,11 +80,36 @@ def prompt_builder_hash():
     return serving.prompt_builder_hash(ROOT)
 
 
+def load_tokenizer():
+    """Load the clean pinned base tokenizer snapshot (not the mutated v1 copy)."""
+    from transformers import AutoTokenizer
+    snap = os.path.join(
+        os.path.expanduser("~"), ".cache", "huggingface", "hub",
+        f"models--{BASE_MODEL.replace('/', '--')}", "snapshots", BASE_REVISION,
+    )
+    if os.path.isdir(snap):
+        try:
+            return AutoTokenizer.from_pretrained(snap, local_files_only=True)
+        except Exception:
+            pass
+    for kw in ({"revision": BASE_REVISION, "local_files_only": True},
+               {"revision": BASE_REVISION}):
+        try:
+            return AutoTokenizer.from_pretrained(BASE_MODEL, **kw)
+        except Exception:
+            pass
+    return AutoTokenizer.from_pretrained(CHAT_TEMPLATE_DIR)
+
+
 def load_embedder():
     import torch
     from transformers import AutoModel, AutoTokenizer
-    tok = AutoTokenizer.from_pretrained(EMBED_MODEL)
-    model = AutoModel.from_pretrained(EMBED_MODEL).eval()
+    try:
+        tok = AutoTokenizer.from_pretrained(EMBED_MODEL, local_files_only=True)
+        model = AutoModel.from_pretrained(EMBED_MODEL, local_files_only=True).eval()
+    except Exception:
+        tok = AutoTokenizer.from_pretrained(EMBED_MODEL)
+        model = AutoModel.from_pretrained(EMBED_MODEL).eval()
 
     def embed(texts):
         out = []
@@ -125,7 +153,12 @@ def calibrate_threshold(embed, texts):
                             "nearest_other_max": float(nearest.max())}
 
 
-ANSWER_CLASSES = {"E1", "E3", "E6", "E7", "E8", "E9"}
+ANSWER_CLASSES = {"E1", "E3", "E4", "E6", "E7", "E8", "E9"}
+
+
+def canonical_prompt(prompt: str) -> str:
+    """Strip non-semantic per-row agent IDs before V9 prompt dedup (D4)."""
+    return re.sub(r"^Your Agent ID: agent_[0-9a-f]+\n", "", prompt, flags=re.M)
 
 
 def validate_row(c, tok):
@@ -135,6 +168,7 @@ def validate_row(c, tok):
             prompt = render(c.state)
             printed = c.meta.get("printed")
             why = (V.v1_decide(c.state, c.response, tok, prompt)
+                   or V.v1_u3_menu(c.cls, prompt)
                    or (V.v4_answer(c.response, printed) if c.cls in ANSWER_CLASSES else None)
                    or V.v5_program(c.response, printed, c.meta.get("tool_domain", c.domain))
                    or V.v1b_spawn(c.state, c.response)
@@ -157,8 +191,8 @@ def scenarios(names, table, per_family, seed, offset):
     return out
 
 
-def fill(pool, quota, rng):
-    """Round-robin by family within each class, so no family dominates."""
+def fill(pool, quota, rng, response_cap=RESPONSE_CAP):
+    """Round-robin by family within each class while enforcing V9 response cap."""
     chosen = []
     by_cls = collections.defaultdict(lambda: collections.defaultdict(list))
     for row in pool:
@@ -169,10 +203,17 @@ def fill(pool, quota, rng):
         want = quota.get(cls, 0)
         names = sorted(fams)
         taken = []
+        resp_counts = collections.Counter()
         while len(taken) < want and any(fams[n] for n in names):
             for n in names:
-                if fams[n] and len(taken) < want:
-                    taken.append(fams[n].pop())
+                while fams[n] and len(taken) < want:
+                    cand = fams[n].pop()
+                    key = (n, " ".join(cand["response"].split()))
+                    if response_cap and resp_counts[key] >= response_cap:
+                        continue
+                    resp_counts[key] += 1
+                    taken.append(cand)
+                    break
         chosen += taken
     return chosen
 
@@ -187,8 +228,7 @@ def main():
     logging.disable(logging.CRITICAL)
     t0 = time.time()
 
-    from transformers import AutoTokenizer
-    tok = AutoTokenizer.from_pretrained(CHAT_TEMPLATE_DIR)
+    tok = load_tokenizer()
     template_sha = serving.chat_template_sha256(tok)
     embed = load_embedder()
     btexts = bench_texts()
@@ -211,14 +251,18 @@ def main():
         rows = []
         scs = ([(n, sid, sc, "single") for n, sid, sc in scenarios(single_names, FS.FAMILIES, per_s, args.seed, offset)]
                + [(n, sid, sc, "multi") for n, sid, sc in scenarios(multi_names, FM.FAMILIES, per_m, args.seed, offset)])
-        for name, sid, sc, kind in scs:
+        req_vecs = embed([sc.request for _, _, sc, _ in scs]) if scs else None
+        for idx_sc, (name, sid, sc, kind) in enumerate(scs):
+            if idx_sc % 100 == 0:
+                print(f"[build] {split}: {idx_sc}/{len(scs)} ({len(rows)} kept so far)", file=sys.stderr, flush=True)
             if sc.request in seen_requests:
                 stats["drop_reasons"]["V9 duplicate request (scenario skipped)"] += 1
                 continue
             seen_requests.add(sc.request)
-            why = contam.check(sc.request)
+            vec = req_vecs[idx_sc:idx_sc + 1] if req_vecs is not None else None
+            why = contam.check(sc.request, vec=vec)
             if why is None and split != "locked":
-                sim = float((school_vec @ embed([sc.request]).T).max())
+                sim = float((school_vec @ vec.T).max()) if vec is not None else float((school_vec @ embed([sc.request]).T).max())
                 if sim >= threshold:
                     why = f"V8 within {threshold:.2f} of the school canary ({sim:.2f})"
             if why:
@@ -232,8 +276,9 @@ def main():
                     stats["dropped"][c.cls] += 1
                     stats["drop_reasons"][why[:70]] += 1
                     continue
+                enc = serving.encode_training_pair(tok, prompt, c.response, max_length=10 ** 9)
                 ptoks = len(serving.render(tok, prompt))
-                rtoks = len(tok(c.response, add_special_tokens=False)["input_ids"])
+                rtoks = len(enc["input_ids"]) - ptoks
                 rows.append({
                     "id": f"v2-{c.cls}-{sid}-{len(rows)}", "skill": "hive_agent", "group": sid,
                     "split": split, "prompt": prompt, "response": c.response, "class": c.cls,
@@ -254,15 +299,16 @@ def main():
     train = fill(pool, QUOTA, rng)
     dev = fill(dev_pool, {k: max(3, int(v * DEV_FRACTION)) for k, v in QUOTA.items()}, rng)
     locked = fill(locked_pool, {k: LOCKED_PER_CLASS for k in QUOTA}, rng)
-    # Dedup: identical prompts never repeat across splits.
+    # Dedup: identical prompts (ignoring per-row agent_id) never repeat across splits.
     seen = set()
     for split_rows in (train, dev, locked):
         keep = []
         for r in split_rows:
-            if r["prompt"] in seen:
+            cp = canonical_prompt(r["prompt"])
+            if cp in seen:
                 stats["drop_reasons"]["V9 duplicate prompt"] += 1
                 continue
-            seen.add(r["prompt"])
+            seen.add(cp)
             keep.append(r)
         split_rows[:] = keep
 
@@ -289,9 +335,10 @@ def main():
     all_rows = train + dev + locked
     max_prompt = max(r["tokens"]["prompt"] + r["tokens"]["response"] for r in all_rows)
     manifest = {
-        "spec": "TRAINING_SPEC.md draft 3", "generator_commit": COMMIT, "seed": args.seed,
+        "spec": "TRAINING_SPEC.md v2.2", "generator_commit": COMMIT, "seed": args.seed,
+        "base_model": BASE_MODEL, "base_revision": BASE_REVISION,
         "prompt_builder_hash": PB_HASH, "chat_template_sha256": template_sha,
-        "tokenizer_dir": "fine_tuned_params_v1 (Qwen3-4B tokenizer)",
+        "tokenizer_dir": f"{BASE_MODEL}@{BASE_REVISION}",
         "files": sha, "counts": {"train": len(train), "dev": len(dev)},
         "class_counts": {"train": counts(train, "class"), "dev": counts(dev, "class")},
         "held_out_families": sorted(HELD_OUT), "max_total_tokens": max_prompt,

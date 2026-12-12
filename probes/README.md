@@ -71,7 +71,7 @@ The LatentMAS primitive. Four arms against a gold standard:
 | `GOLD` | A and B as one token sequence — the ceiling |
 | `SPLICE_NAIVE` | A's cache + B at positions `0..` — the RoPE trap |
 | `SPLICE_OFFSET` | A's cache + B at positions `P..` — the fix |
-| `SPLICE_LAST_N` | meant to be A's last N cache tokens (`--slice-last`) — see the caveat below |
+| `SPLICE_SINK4_LAST_N` | A's initial attention-sink tokens + last N tokens (`--slice-last`) via `keep_sink_and_last()` |
 
 Metric is KL divergence of the next-token distribution against GOLD, plus
 top-1/top-5 agreement. KL rather than diffing text: two arms can produce
@@ -87,10 +87,7 @@ Which means the arm that actually matters is `--slice-last`. Shipping a full
 4096-token cache per inter-agent message defeats the purpose; a partial slice
 is where real approximation enters, and where the design question lives.
 
-**Caveat — the slice arm is not what its name says yet.** It calls
-`crop_cache(a_cache, n)`, which keeps A's **first** n tokens, and then starts
-B at `start_pos=n`. Fixing it (`keep_sink_and_last()` plus `start_pos=P`) is
-FINISH_PLAN M1 item 1; until then, ignore the `SPLICE_LAST_*` row.
+With `--slice-last`, the partial arm calls `keep_sink_and_last(a_cache, n, sink=args.sink_tokens)` and starts B at `start_pos=p` so the kept tail preserves exact relative RoPE positions.
 
 `GOLD` is built by concatenating A and B at the **token** level, not by
 joining strings and re-tokenizing — a re-tokenized seam produces a different

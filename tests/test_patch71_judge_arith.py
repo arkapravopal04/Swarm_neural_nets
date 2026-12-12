@@ -139,7 +139,7 @@ def test_correct_report_gets_its_own_working_labelled():
     assert "it is not a ruling on the OUTPUT" in prompts[0]
 
 
-def test_recheck_is_debited_and_the_ledger_reconciles():
+def test_recheck_is_debited_and_the_ledger_reconciles(monkeypatch):
     import test_patches_68_69 as p69
     replies = [" reject\nTrain costs 900*46=41400" + " pad" * 60, " accept\nfine"]
 
@@ -147,11 +147,8 @@ def test_recheck_is_debited_and_the_ledger_reconciles():
         j = Judge(llm_call_fn=lambda p: replies.pop(0))
         j.semantic_check = lambda a, b: 0.9
         return j
-    saved, p69._Reject = p69._Reject, judge
-    try:
-        orch = p69._complete(RIGHT, "")
-    finally:
-        p69._Reject = saved
+    monkeypatch.setattr(p69, "_Reject", judge)
+    orch = p69._complete(RIGHT, "")
     colony = orch.colony
     assert colony.verdict_counts["tier3_arith_recheck_accept"] == 1
     assert colony.energy_ledger["tier3_recheck"] == 2  # ~260 chars of first reason

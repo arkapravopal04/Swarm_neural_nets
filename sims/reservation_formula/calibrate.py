@@ -152,4 +152,5 @@ if __name__ == "__main__":
             report[cname][f"fit_{stat}"] = dict(alpha=a, beta=b, alpha_root=ar,
                                                  beta_root=br, sigma=ar - a,
                                                  e=m["exec healthy t=0"][stat])
-    json.dump(report, open("calibration.json", "w"), indent=1)
+    with open("calibration.json", "w", encoding="utf-8") as f:
+        json.dump(report, f, indent=1)

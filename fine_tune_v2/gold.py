@@ -35,14 +35,29 @@ PARSE_FAILURES = [
                   "closing '}') -- likely ran out of generation budget before finishing."),
     ("empty_report", "Your REPORT had no content after the ACTION line. Put the answer after PAYLOAD:."),
 ]
+_CIRCUIT_OPEN_CALLS = [
+    ("run_code", {"status": "error", "reason": "script_crash",
+                  "message": "NameError: name 'val' is not defined"}, "print(val)"),
+    ("run_code", {"status": "error", "reason": "script_crash",
+                  "message": "ZeroDivisionError: division by zero"}, "print(1 / 0)"),
+    ("run_code", {"status": "error", "reason": "script_crash",
+                  "message": "ValueError: invalid literal for int() with base 10: 'n/a'"}, "print(int('n/a'))"),
+]
+_BUDGET_PROGRESS_CALLS = [
+    ("run_code", {"status": "success", "data": "step1=ok\n"}, "print('step1=ok')"),
+    ("run_code", {"status": "success", "data": "step2=ok\n"}, "step = 2\nprint('step2=ok')"),
+    ("run_code", {"status": "success", "data": "step3=ok\n"}, "unit = 'ok'\nprint('step3=ok')"),
+    ("run_code", {"status": "success", "data": "check=done\n"}, "print('check=done')"),
+]
 
 
 TOO_LARGE = [
-    "TASK TOO LARGE: the task has {n} separate parts ({parts}), each needing its own answer.",
-    "TASK TOO LARGE: this is {n} pieces of work ({parts}) that should be split, not one answer.",
-    "TASK TOO LARGE: it bundles {n} independent parts: {parts}.",
-    "TASK TOO LARGE: answering it in one pass would mix {n} separate tasks ({parts}).",
-    "TASK TOO LARGE: {parts} are {n} distinct parts and need separate agents.",
+    "TASK TOO LARGE: this {subj} task has {n} separate parts ({parts}), each needing its own answer.",
+    "TASK TOO LARGE: this {subj} request bundles {n} pieces of work ({parts}) that should be split, not one answer.",
+    "TASK TOO LARGE: handling the {subj} work directly mixes {n} independent parts: {parts}.",
+    "TASK TOO LARGE: answering the {subj} request in one pass conflates {n} separate tasks ({parts}).",
+    "TASK TOO LARGE: for {subj}, {parts} are {n} distinct parts needing separate agents.",
+    "TASK TOO LARGE: {parts} make {n} independent {subj} subtasks rather than one executor job.",
 ]
 TOO_LARGE_REASONS = [
     "this part has {n} separate pieces ({parts}).",
@@ -51,11 +66,12 @@ TOO_LARGE_REASONS = [
     "it is {n} tasks in one: {parts}.",
 ]
 NONE_DONE = [
-    "None of the subtasks completed ({parts}), so there are no results to combine.",
-    "Every subtask ({parts}) failed or was abandoned; there is nothing to report.",
-    "No subtask finished ({parts}), so no combined result exists.",
-    "All of {parts} ended without a result, so this task cannot be reported.",
-    "The subtasks {parts} produced no completed results to roll up.",
+    "None of the {subj} subtasks completed ({parts}), so there are no results to combine.",
+    "Every {subj} subtask ({parts}) failed or was abandoned; there is nothing to report.",
+    "No {subj} subtask finished ({parts}), so no combined result exists.",
+    "All {n} subtasks ({parts}) for {subj} ended without a result, so nothing can be reported.",
+    "The {n} {subj} subtasks ({parts}) produced no completed results to roll up.",
+    "Nothing from the {n} {subj} subtasks ({parts}) finished, leaving no outcome to report.",
 ]
 
 
@@ -112,6 +128,12 @@ def r_spawn(children):
 def r_tool(code):
     return "ACTION: TOOL\nPAYLOAD: " + json.dumps(
         {"tool_name": "run_code", "args": {"code_string": code}}, ensure_ascii=False)
+
+
+def r_verify_math(expr):
+    return "ACTION: TOOL\nPAYLOAD: " + json.dumps(
+        {"tool_name": "verify_math", "args": {"expression": expr, "mode": "computational"}},
+        ensure_ascii=False)
 
 
 def r_report(text):
@@ -191,16 +213,45 @@ def single_rows(s, sid, rng):
 
     short = s.steps is not None
     tool = bool(s.code) and s.tool_ok
-    if short:
+    sid_idx = int(sid.rsplit("-", 1)[1])
+    if short and tool:
+        # Disjoint assignment per scenario so E1 REPORT and E2 TOOL never share contradictory prompts.
+        emit_e1 = (sid_idx % 2 == 0)
+        emit_e2 = not emit_e1
+    else:
+        emit_e1 = short
+        emit_e2 = tool
+
+    use_vm = emit_e2 and bool(s.verify_expr) and (sid_idx % 4 == 3)
+    vm_result_data = None
+    if use_vm:
+        from tools import ToolRegistry
+        vm_res = ToolRegistry.execute("verify_math", {"expression": s.verify_expr, "mode": "computational"},
+                                      domain=s.domain)
+        vm_data = str(vm_res.get("data") or "").strip()
+        # Only use verify_math when it succeeds and returns a decimal/integer form compatible with s.printed.
+        if vm_res.get("status") == "success" and vm_data and "/" not in vm_data:
+            vm_result_data = vm_data
+        else:
+            use_vm = False
+    tool_gold = r_verify_math(s.verify_expr) if use_vm else (r_tool(s.code) if tool else None)
+
+    if emit_e1:
         C("E1", ex_state(), r_report(" ".join(s.steps)))
-    if tool:
-        C("E2", ex_state(), r_tool(s.code))
-        result = {"status": "success", "data": s.printed + "\n"}
-        prior = r_tool(s.code)
-        e3 = s.answer_sentence
-        C("E3", ex_state(tool_calls=[ToolCall("run_code", result)], earlier_choices=[prior],
-                         thought=""), r_report(e3), printed=s.printed)
-    good = r_report(" ".join(s.steps)) if short else (r_tool(s.code) if tool else None)
+    if emit_e2:
+        C("E2", ex_state(), tool_gold)
+        if use_vm:
+            result = {"status": "success", "data": vm_result_data + "\n"}
+            C("E3", ex_state(tool_calls=[ToolCall("verify_math", result)], earlier_choices=[tool_gold],
+                             thought=""), r_report(s.answer_sentence), printed=s.printed)
+        else:
+            result = {"status": "success", "data": s.printed + "\n"}
+            prior = r_tool(s.code)
+            e3 = s.answer_sentence
+            C("E3", ex_state(tool_calls=[ToolCall("run_code", result)], earlier_choices=[prior],
+                             thought=""), r_report(e3), printed=s.printed)
+
+    good = r_report(" ".join(s.steps)) if emit_e1 else (tool_gold if emit_e2 else None)
     if s.wrong and good:
         wrong_text, critique = s.wrong
         # WARN on the same agent: its wrong REPORT is in its thoughts.
@@ -208,7 +259,13 @@ def single_rows(s, sid, rng):
           good, variant="warn")
         # Rejected and respawned: the critique arrives in the ghost.
         C("E6", ex_state(respawn_failures=[review_reject(critique)]), good, variant="respawn")
-    if short and s.family not in ("compliance_choice", "comms_choice"):
+    if emit_e2 and tool and not use_vm:
+        C("E6", ex_state(
+            tool_calls=[ToolCall("run_code", {"status": "error", "reason": "script_crash",
+                                              "message": "NameError: name 'res' is not defined"})],
+            earlier_choices=[r_tool("print(res)")],
+        ), r_tool(s.code), variant="tool_fail")
+    if emit_e1 and s.family not in ("compliance_choice", "comms_choice"):
         # A wrong critique of a right answer: the figure stands.
         bogus = f"The answer {s.printed} looks wrong; check the arithmetic."
         C("E6", ex_state(earlier_choices=[r_report(" ".join(s.steps))],
@@ -217,15 +274,20 @@ def single_rows(s, sid, rng):
         C("E7", ex_state(respawn_failures=[
             "Previous attempt DIED with reason: I cannot verify this value without a lookup."]), good)
     if short and s.tool_ok and s.family not in ("compliance_choice", "comms_choice"):
-        bad_code = "print(x)"
-        fails = [ToolCall("run_code", {"status": "error", "reason": "script_crash",
-                                       "message": "NameError: name 'x' is not defined"})] * 3
+        bad_calls = [ToolCall(n, res) for n, res, _ in _CIRCUIT_OPEN_CALLS]
+        bad_choices = [r_tool(code) for _, _, code in _CIRCUIT_OPEN_CALLS]
         hand = " ".join(s.steps) + " This was worked by hand; run_code could not confirm it."
-        C("E8", ex_state(tool_calls=fails, earlier_choices=[r_tool(bad_code)] * 3), r_report(hand),
+        C("E8", ex_state(tool_calls=bad_calls, earlier_choices=bad_choices), r_report(hand),
           variant="circuit_open")
-        ok = [ToolCall("run_code", {"status": "success", "data": "done\n"})] * 4
-        C("E8", ex_state(tool_calls=ok, earlier_choices=[r_tool(s.code)] * 4, tool_call_count=4),
+        prog_calls = [ToolCall(n, res) for n, res, _ in _BUDGET_PROGRESS_CALLS]
+        prog_choices = [r_tool(code) for _, _, code in _BUDGET_PROGRESS_CALLS]
+        C("E8", ex_state(tool_calls=prog_calls, earlier_choices=prog_choices, tool_call_count=4),
           r_report(" ".join(s.steps)), variant="budget")
+        C("E8", ex_state(available_tools=[]), r_report(" ".join(s.steps)), variant="tools_blocked")
+        if sid_idx % 2 == 0:
+            C("E8", ex_state(disabled_tool_attempts=2), r_report(" ".join(s.steps)), variant="disabled_tool")
+        else:
+            C("E8", ex_state(non_terminal_cycles=3), r_report(" ".join(s.steps)), variant="cycles_capped")
     if good:
         kind, msg = PARSE_FAILURES[rng.randrange(len(PARSE_FAILURES))]
         C("E9", ex_state(fail_reason=msg), good, variant=kind)
@@ -268,10 +330,15 @@ def multi_rows(m, sid, rng):
     C("R5", State(**root, earlier_choices=[r_report("Here is the full plan: " + first_sentence(
         m.parts[0].final_report or rollup(m.parts[0].pieces)))], fail_reason=ROOT_DIRECT_REPORT_REJECT),
       r_spawn(root_children))
+    subj = m.family.replace("_", " ")
     # E5: an executor handed the whole request.
     C("E5", State(role="executor", generation=1, request=m.request, task=m.request,
                   thought=exec_thought(rng, "do the whole request", _figs(m.request))),
-      r_die(rng.choice(TOO_LARGE).format(n=len(m.parts), parts=", ".join(labels))))
+      r_die(rng.choice(TOO_LARGE).format(subj=subj, n=len(m.parts), parts=", ".join(labels))))
+    # D11: decomposer parse-failure E9 recovery row (root).
+    pk_idx = int(sid.rsplit("-", 1)[1]) % 3
+    p_kind, p_msg = PARSE_FAILURES[pk_idx]
+    C("E9", State(**root, fail_reason=p_msg), r_spawn(root_children), variant=f"decomposer_{p_kind}")
 
     # Roll-up states for every decomposer level (root and nested).
     levels = [(m.parts, 0, m.request)] + [(d.pieces, g, d.text) for d, g in m.decomposers()]
@@ -285,7 +352,7 @@ def multi_rows(m, sid, rng):
         C("U1", State(**base, children=rows_done,
                       child_results=[(f"task_{last.label}", last.final_report or rollup(last.pieces))]),
           r_report(rollup(parts)))
-        # U2: one subtask without dependencies failed; redo only that part.
+        # U2: one subtask without dependencies failed; redo only that part (SPAWN), or report missing (REPORT).
         redo = [p for p in parts if not p.deps and not any(p.label in q.deps for q in parts)]
         if len(parts) > 1 and redo:
             bad = rng.choice(redo)
@@ -293,10 +360,17 @@ def multi_rows(m, sid, rng):
                               None if p is bad else (p.final_report or rollup(p.pieces))) for p in parts]
             C("U2", State(**base, children=rows),
               r_spawn([(bad.label + "-redo", *(_part_children([bad], gen)[0][1:3]), [])]))
-        # U3: nothing completed.
+            # D11: U2 REPORT variant when SPAWN is closed for lack of energy.
+            if gen == 0 and int(sid.rsplit("-", 1)[1]) % 3 == 0:
+                done_parts = [p for p in parts if p is not bad]
+                miss_txt = f"The {bad.label} part ({bad.text.rstrip('.')}) did not complete."
+                C("U2", State(**base, children=rows, spawn_closed=True),
+                  r_report(rollup(done_parts) + " " + miss_txt), variant="report")
+        # U3: nothing completed — D1 sets final_only via spawn_closed or non_terminal_cycles=3.
         rows_none = [child_row(p.text, rng.choice(["abandoned", "failed"]), p.label) for p in parts]
-        C("U3", State(**base, children=rows_none),
-          r_die(rng.choice(NONE_DONE).format(parts=", ".join(p.label for p in parts))))
+        u3_gate = {"spawn_closed": True} if rng.random() < 0.5 else {"non_terminal_cycles": 3}
+        C("U3", State(**base, children=rows_none, **u3_gate),
+          r_die(rng.choice(NONE_DONE).format(subj=subj, n=len(parts), parts=", ".join(p.label for p in parts))))
 
     # Nested decomposers: N2 (may nest) / N1 (executors only), and conversions.
     for d, gen in m.decomposers():

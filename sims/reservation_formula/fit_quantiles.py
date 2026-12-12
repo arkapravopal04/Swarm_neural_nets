@@ -34,9 +34,14 @@ def collect(model, n=300):
 
 
 def fit(points):
+    if not points or len({x for x, _ in points}) < 2:
+        return None
     xs, ys = zip(*points)
     mx, my = st.mean(xs), st.mean(ys)
-    b = sum((x - mx) * (y - my) for x, y in points) / sum((x - mx) ** 2 for x in xs)
+    denom = sum((x - mx) ** 2 for x in xs)
+    if denom == 0:
+        return None
+    b = sum((x - mx) * (y - my) for x, y in points) / denom
     return my - b * mx, b
 
 
@@ -49,7 +54,15 @@ if __name__ == "__main__":
             e = q(ex, p)
             dpts = [(k, q(v, p)) for k, v in sorted(dec.items()) if len(v) >= 10]
             rpts = [(k, q(v, p)) for k, v in sorted(root.items()) if len(v) >= 10]
-            a, b = fit(dpts)
-            ar, br = fit(rpts)
-            print(f"  p{int(p * 100):02d}: e={e:5.1f}  dec: alpha={a:5.1f} beta={b:4.2f} {dpts}"
-                  f"  root: alpha={ar:5.1f} beta={br:4.2f} -> sigma={ar - a:+.1f}")
+            dfit = fit(dpts)
+            rfit = fit(rpts)
+            if dfit is None:
+                print(f"  p{int(p * 100):02d}: e={e:5.1f}  dec: insufficient k diversity {dpts}")
+            elif rfit is None:
+                a, b = dfit
+                print(f"  p{int(p * 100):02d}: e={e:5.1f}  dec: alpha={a:5.1f} beta={b:4.2f} {dpts}  root: insufficient k diversity {rpts}")
+            else:
+                a, b = dfit
+                ar, br = rfit
+                print(f"  p{int(p * 100):02d}: e={e:5.1f}  dec: alpha={a:5.1f} beta={b:4.2f} {dpts}"
+                      f"  root: alpha={ar:5.1f} beta={br:4.2f} -> sigma={ar - a:+.1f}")

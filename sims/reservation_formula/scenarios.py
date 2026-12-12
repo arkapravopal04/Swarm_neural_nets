@@ -212,7 +212,8 @@ if __name__ == "__main__":
     pset = sys.argv[1] if len(sys.argv) > 1 else "full"
     budgets = (100, 150, 200, 300, 500, 800, 3000)
     rows = run_matrix(pset, budgets)
-    json.dump(rows, open(f"scenarios_{pset}.json", "w"), indent=1)
+    with open(f"scenarios_{pset}.json", "w", encoding="utf-8") as f:
+        json.dump(rows, f, indent=1)
     print("cell = success% | mean spent | leaf coverage | FK=false ceiling kills/run "
           "M=merges/run R=admission refusals/run")
     show(rows, budgets)

@@ -63,6 +63,7 @@ class Messenger:
         event = Event(
             type=event_type,
             from_agent=from_agent,
-            payload=payload or {}
         )
+        if payload:
+            event.payload.update(payload)
         self.push(event)

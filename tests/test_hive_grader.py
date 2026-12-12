@@ -14,11 +14,15 @@ import hive_grader as hg
 from hive_grader import grade, grade_detail
 
 ROOT = Path(__file__).resolve().parent.parent
-PROBLEMS = hg.load_problems()
+HAS_BENCH = (ROOT / "reasoning_benchmark").is_dir()
+needs_bench = pytest.mark.skipif(not HAS_BENCH, reason="needs private reasoning_benchmark/")
 
 
-def P(pid):
-    return PROBLEMS[pid]
+@pytest.fixture(scope="module")
+def problems():
+    if not HAS_BENCH:
+        pytest.skip("needs private reasoning_benchmark/")
+    return hg.load_problems()
 
 
 def num_item(answer, unit, tolerance=1e-6, pid="X-NUM"):
@@ -40,8 +44,8 @@ def status(problem, answer, **kw):
 
 # ------------------------------------------------- 1. molar flow factors
 
-def test_mol_per_second_factor():
-    t204 = P("T2-04")
+def test_mol_per_second_factor(problems):
+    t204 = problems["T2-04"]
     assert t204["unit"] == "mol/min"
     per_s = t204["answer"] / 60
     assert grade(t204, f"{per_s!r} mol/s") == 1.0   # tolerance 1e-6: rounded values still fail
@@ -108,11 +112,11 @@ def test_huge_numbers_do_not_crash(ans):
     assert d["score"] == 0.0
 
 
-def test_one_bad_item_does_not_sink_the_run(monkeypatch):
+def test_one_bad_item_does_not_sink_the_run(monkeypatch, problems):
     def boom(*a, **k):
         raise RuntimeError("x")
     monkeypatch.setattr(hg, "extract_number", boom)
-    items = hg.grade_all(PROBLEMS, [{"id": "T1-01", "answer": "7"}], quiet=True)
+    items = hg.grade_all(problems, [{"id": "T1-01", "answer": "7"}], quiet=True)
     by = {i["id"]: i for i in items}
     assert by["T1-01"]["status"] == "grader_error"
     hg.summarize(items)
@@ -276,8 +280,8 @@ def test_conflicting_labels_score_zero(ans):
     assert d["score"] == 0.0 and d["status"].startswith("invalid_"), d
 
 
-def test_choice_by_option_text():
-    item = P("Z0-05")
+def test_choice_by_option_text(problems):
+    item = problems["Z0-05"]
     text = item["choices"][item["answer"]]
     assert grade(item, f"I'd say: {text}") == 1.0
 
@@ -293,22 +297,22 @@ def _official(problems, responses):
     return official.evaluate(problems, responses)
 
 
-def test_strict_rejects_nested_and_units():
-    t101 = P("T1-01")
+def test_strict_rejects_nested_and_units(problems):
+    t101 = problems["T1-01"]
     assert grade(t101, {"answer": t101["answer"]}, strict=True) == 0.0
     assert grade(t101, f"{t101['answer']}", strict=True) == 0.0
     assert grade(t101, t101["answer"], strict=True) == 1.0
     assert grade_detail(MA, 0.02, strict=True, unit="A")["score"] == 0.0
 
 
-def test_strict_matches_official_scorer_on_main():
-    main = [p for p in PROBLEMS.values() if p["split"] == "main"]
+def test_strict_matches_official_scorer_on_main(problems):
+    main = [p for p in problems.values() if p["split"] == "main"]
     responses = [{"id": p["id"], "answer": p["answer"]} for p in main if p["answer_type"] != "rubric"]
     responses[0]["answer"] = "garbage"
     responses[1]["answer"] = True
     del responses[2]
     off = _official(main, responses)
-    items = hg.grade_all(PROBLEMS, responses, strict=True, quiet=True)
+    items = hg.grade_all(problems, responses, strict=True, quiet=True)
     mine = hg.summarize(items, strict=True)["main"]
     assert mine["total_pct"] == pytest.approx(off["score_percent"])
     assert mine["provisional"] == off["provisional"] is True
@@ -320,37 +324,37 @@ def test_strict_matches_official_scorer_on_main():
     assert sorted(mine["missing_or_ungraded"]) == sorted(off["missing_or_ungraded"])
 
 
-def test_all_correct_tiers_1_4_is_provisional_not_official():
-    main = [p for p in PROBLEMS.values() if p["split"] == "main"]
+def test_all_correct_tiers_1_4_is_provisional_not_official(problems):
+    main = [p for p in problems.values() if p["split"] == "main"]
     responses = [{"id": p["id"], "answer": p["answer"]} for p in main if p["answer_type"] != "rubric"]
-    rep = hg.summarize(hg.grade_all(PROBLEMS, responses, quiet=True))["main"]
+    rep = hg.summarize(hg.grade_all(problems, responses, quiet=True))["main"]
     assert rep["total_pct"] == pytest.approx(100.0)
     assert rep["provisional"] and rep["ungraded_tiers"] == [5]
     assert "NOT the official score" in hg.render_table({"main": rep})
-    strict = hg.summarize(hg.grade_all(PROBLEMS, responses, strict=True, quiet=True), strict=True)["main"]
+    strict = hg.summarize(hg.grade_all(problems, responses, strict=True, quiet=True), strict=True)["main"]
     assert strict["total_pct"] == pytest.approx(80.0) and strict["provisional"]
 
 
 # ------------------------------------------------- 16. provisional flag
 
-def test_invalid_answer_sets_provisional():
-    t0 = [{"id": p["id"], "answer": p["answer"]} for p in PROBLEMS.values() if p["split"] == "tier0"]
-    rep = hg.summarize(hg.grade_all(PROBLEMS, t0, quiet=True))["tier0"]
+def test_invalid_answer_sets_provisional(problems):
+    t0 = [{"id": p["id"], "answer": p["answer"]} for p in problems.values() if p["split"] == "tier0"]
+    rep = hg.summarize(hg.grade_all(problems, t0, quiet=True))["tier0"]
     assert not rep["provisional"]
     t0[0]["answer"] = "no idea"
-    rep = hg.summarize(hg.grade_all(PROBLEMS, t0, quiet=True))["tier0"]
+    rep = hg.summarize(hg.grade_all(problems, t0, quiet=True))["tier0"]
     assert rep["provisional"] and rep["invalid_answers"] == [t0[0]["id"]]
 
 
-def test_ungraded_tier5_listed():
-    rep = hg.summarize(hg.grade_all(PROBLEMS, [{"id": "T1-01", "answer": 7}], quiet=True))["main"]
+def test_ungraded_tier5_listed(problems):
+    rep = hg.summarize(hg.grade_all(problems, [{"id": "T1-01", "answer": 7}], quiet=True))["main"]
     assert any(i.startswith("T5-") for i in rep["missing_or_ungraded"])
 
 
 # ------------------------------------------------- 17-18. outputs, rubric scores
 
-def test_reports_never_contain_keys(tmp_path):
-    hold = [p for p in PROBLEMS.values() if p["split"] == "holdout" and p["answer_type"] == "numeric"][0]
+def test_reports_never_contain_keys(tmp_path, problems):
+    hold = [p for p in problems.values() if p["split"] == "holdout" and p["answer_type"] == "numeric"][0]
     ans = tmp_path / "a.jsonl"
     ans.write_text(json.dumps({"id": hold["id"], "answer": "0"}) + "\n", encoding="utf-8")
     hg.main(["--answers", str(ans), "--json", str(tmp_path / "r.json"),
@@ -361,22 +365,22 @@ def test_reports_never_contain_keys(tmp_path):
     assert "key" not in (tmp_path / "r.csv").read_text(encoding="utf-8").splitlines()[0].split(",")
 
 
-def test_missing_and_invalid_kept_apart():
-    items = hg.grade_all(PROBLEMS, [{"id": "Z0-01", "answer": "nothing"}], quiet=True)
+def test_missing_and_invalid_kept_apart(problems):
+    items = hg.grade_all(problems, [{"id": "Z0-01", "answer": "nothing"}], quiet=True)
     rep = hg.summarize(items)["tier0"]
     assert "Z0-01" in rep["invalid_answers"] and "Z0-01" not in rep["missing_or_ungraded"]
     assert "Z0-02" in rep["missing_or_ungraded"]
 
 
-def test_rubric_scores_validated_and_used():
-    t5 = P("T5-01")
+def test_rubric_scores_validated_and_used(problems):
+    t5 = problems["T5-01"]
     ids = [c["id"] for c in t5["rubric"]]
     good = {i: 2 for i in ids}
     assert grade_detail(t5, "x", rubric_scores=good)["score"] == 1.0
     with pytest.raises(ValueError):
         grade_detail(t5, "x", rubric_scores={ids[0]: 2})
     with pytest.raises(ValueError):
-        hg.grade_all(PROBLEMS, [{"id": "T5-01", "answer": "x", "rubric_scores": {i: 3 for i in ids}}], quiet=True)
+        hg.grade_all(problems, [{"id": "T5-01", "answer": "x", "rubric_scores": {i: 3 for i in ids}}], quiet=True)
 
 
 # ------------------------------------------------- I/O hardening
@@ -388,27 +392,32 @@ def _run(tmp_path, content, *extra):
                           capture_output=True, text=True, encoding="utf-8")
 
 
+@needs_bench
 def test_bom_is_accepted(tmp_path):
     r = _run(tmp_path, "﻿".encode() + b'{"id": "Z0-01", "answer": "10"}\n')
     assert r.returncode == 0, r.stderr
 
 
+@needs_bench
 def test_bad_line_reports_line_number(tmp_path):
     r = _run(tmp_path, b'{"id": "Z0-01", "answer": 10}\n{oops\n')
     assert r.returncode == 2 and ":2:" in r.stderr
 
 
+@needs_bench
 def test_row_without_id(tmp_path):
     r = _run(tmp_path, b'{"answer": 10}\n')
     assert r.returncode == 2 and "id" in r.stderr
 
 
+@needs_bench
 def test_csv_with_no_items(tmp_path):
     r = _run(tmp_path, b"", "--csv", str(tmp_path / "o.csv"))
     assert r.returncode == 0, r.stderr
     assert (tmp_path / "o.csv").read_text(encoding="utf-8").startswith("id,")
 
 
+@needs_bench
 def test_exit_code_on_invalid(tmp_path):
     r = _run(tmp_path, b'{"id": "Z0-01", "answer": "no idea"}\n')
     assert r.returncode == 1

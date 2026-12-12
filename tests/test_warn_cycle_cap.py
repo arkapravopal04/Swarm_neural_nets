@@ -205,11 +205,10 @@ def test_cap_reached_is_not_double_counted_after_a_think_cap():
     assert orch.colony.verdict_counts["warn_cycle_cap_respawn"] == 1
 
 
-def test_warn_loop_terminates_through_the_real_tick_loop():
+def test_warn_loop_terminates_through_the_real_tick_loop(monkeypatch):
     """The end-to-end shape: a judge that always WARNs and an agent that always
     REPORTs used to spin until MAX_TICKS. It now walks the cycle cap, then the
     attempt cap, and closes the task."""
-    original_run = Agent.run
     counter = [0]
 
     def always_reports(self, available_roles=None, available_tools=None, requirements=None):
@@ -218,22 +217,19 @@ def test_warn_loop_terminates_through_the_real_tick_loop():
         self.report(f"answer variant {counter[0]}")
         return "REPORT"
 
-    Agent.run = always_reports
-    try:
-        # model/tokeniser must be non-None for spawn_agent to build live Agents
-        # for the respawns, or the chain stops for the wrong reason.
-        orch = _orchestrator()
-        orch.model, orch.tokeniser = object(), object()
-        orch.root_task_id = "t-parent"
+    monkeypatch.setattr(Agent, "run", always_reports)
+    # model/tokeniser must be non-None for spawn_agent to build live Agents
+    # for the respawns, or the chain stops for the wrong reason.
+    orch = _orchestrator()
+    orch.model, orch.tokeniser = object(), object()
+    orch.root_task_id = "t-parent"
 
-        for _ in range(200):
-            if orch.task_graph.tasks["t-1"].status in (2, 3):
-                break
-            orch.tick()
-        else:
-            raise AssertionError("warn loop did not terminate in 200 ticks")
-    finally:
-        Agent.run = original_run
+    for _ in range(200):
+        if orch.task_graph.tasks["t-1"].status in (2, 3):
+            break
+        orch.tick()
+    else:
+        raise AssertionError("warn loop did not terminate in 200 ticks")
 
     task = orch.task_graph.tasks["t-1"]
     assert task.status == 3

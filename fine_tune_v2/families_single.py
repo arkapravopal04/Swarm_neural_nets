@@ -34,6 +34,7 @@ class Single:
     wrong: Optional[tuple] = None  # (wrong report text, judge critique naming the error)
     tool_ok: bool = True         # False for domains where run_code is blocked
     figures: dict = field(default_factory=dict)
+    verify_expr: Optional[str] = None  # clean arithmetic expression for verify_math (computational)
 
     def __post_init__(self):
         # One print format for every program, the same rule as fnum(): a
@@ -83,6 +84,8 @@ def gamblers_ruin(rng, p):
     den = rng.choice([5, 7, 8, 10])
     if num >= den:
         num = den - 1
+    if 2 * num == den:  # keep biased so k/n wrong answer is genuinely wrong
+        num = num - 1 if num > 1 else num + 1
     pw = Fraction(num, den)
     q = 1 - pw
     if pw == q:
@@ -359,7 +362,8 @@ def resistor_divider(rng, p):
                   code, f"The current is {printed} A.", steps=steps,
                   wrong=(f"The current is {v} / {r1} = {fnum(v / r1)} A.",
                          f"The output uses only the {r1}-ohm resistor; in series the resistances add."),
-                  figures=dict(v=v, r1=r1, r2=r2))
+                  figures=dict(v=v, r1=r1, r2=r2),
+                  verify_expr=f"{v} / ({r1} + {r2})")
 
 
 def rc_charge(rng, p):
@@ -404,7 +408,8 @@ def beam_moment(rng, p):
                   code, f"The maximum bending moment is {printed} kN m.", steps=None,
                   wrong=(f"The maximum moment is {load} x {span} = {prod} kN m.",
                          "The output uses P x L, the cantilever formula; a simply supported beam with a midspan load has P x L / 4."),
-                  figures=dict(P=load, L=span))
+                  figures=dict(P=load, L=span),
+                  verify_expr=f"{load} * {span} / 4")
 
 
 def pipe_flow(rng, p):
@@ -505,7 +510,8 @@ def pipeline_hours(rng, p):
                   code, f"The load takes {printed} hours.", steps=None,
                   wrong=(f"The load takes {comma(records)} / {comma(rate)} = {s_txt} hours.",
                          "The output reports seconds as hours; the division gives seconds, which still need dividing by 3600."),
-                  figures=dict(N=records, r=rate))
+                  figures=dict(N=records, r=rate),
+                  verify_expr=f"({records} / {rate}) / 3600")
 
 
 def loop_count(rng, p):
@@ -527,7 +533,8 @@ def loop_count(rng, p):
                   code, f"The count is {ans}.", steps=None,
                   wrong=(f"The count is {n} x {n - 1} = {prod}.",
                          "The output counts ordered pairs; each pair is counted twice and must be halved."),
-                  figures=dict(n=n))
+                  figures=dict(n=n),
+                  verify_expr=f"{n} * ({n} - 1) / 2")
 
 
 def inclusion_exclusion(rng, p):
@@ -572,7 +579,8 @@ def fuel_burn(rng, p):
                   code, f"The engine burns {printed} kg.", steps=None,
                   wrong=(f"The engine burns {comma(rate)} x {minutes} = {comma(prod)} kg.",
                          "The output multiplies an hourly rate by minutes without converting the minutes to hours."),
-                  figures=dict(r=rate, m=minutes))
+                  figures=dict(r=rate, m=minutes),
+                  verify_expr=f"{rate} * {minutes} / 60")
 
 
 def thrust_accel(rng, p):
@@ -595,7 +603,8 @@ def thrust_accel(rng, p):
                   code, f"The initial upward acceleration is {printed} m/s^2.",
                   wrong=(f"The acceleration is {comma(thrust)} / {mass} = {fnum(thrust / mass)} m/s^2.",
                          "The output ignores the vehicle's weight; gravity must be subtracted from the thrust first."),
-                  figures=dict(m=mass, T=thrust))
+                  figures=dict(m=mass, T=thrust),
+                  verify_expr=f"({thrust} - {mass} * 9.81) / {mass}")
 
 
 def ledger_replay(rng, p):
@@ -610,6 +619,10 @@ def ledger_replay(rng, p):
         lines.append(f"{tid} {kind} {comma(amt)}")
         if j != rev:
             final += amt if kind == "deposit" else -amt
+    if final < 0:
+        lift = ((-final) // 1000 + 1) * 1000
+        bal += lift
+        final += lift
     lines.append(f"{ids[rev][0]} reversed")
     ledger = "; ".join(lines)
     phr = [
@@ -668,15 +681,20 @@ def compliance_choice(rng, p):
     consent = rng.random() < 0.5
     rec = pick(rng, ["an invoice", "a payroll record", "a customer contract", "an audit file"])
     if hold:
-        correct = "C"
+        correct_key = "hold"
     elif age >= keep:
-        correct = "B"
+        correct_key = "delete"
     else:
-        correct = "A"
-    opts = {"A": "keep it, because the retention period has not ended and no hold applies",
-            "B": "delete it, because the retention period has ended and no hold applies",
-            "C": "keep it, because a litigation hold overrides the retention schedule",
-            "D": "delete it only with the customer's consent"}
+        correct_key = "keep"
+    pool = [
+        ("keep", "keep it, because the retention period has not ended and no hold applies"),
+        ("delete", "delete it, because the retention period has ended and no hold applies"),
+        ("hold", "keep it, because a litigation hold overrides the retention schedule"),
+        ("consent", "delete it only with the customer's consent"),
+    ]
+    rng.shuffle(pool)
+    opts = {letter: txt for letter, (_, txt) in zip("ABCD", pool)}
+    correct = next(letter for letter, (tag, _) in zip("ABCD", pool) if tag == correct_key)
     hold_txt = "It is subject to an active litigation hold." if hold else "No litigation hold applies."
     cons_txt = " The customer has asked for deletion." if consent else ""
     phr = [
@@ -691,9 +709,9 @@ def compliance_choice(rng, p):
     # A sentence-initial record ("... ago. {rec} was created") starts in upper case.
     req = req.replace(". " + rec, ". " + rec_cap).replace("Consider " + rec_cap, "Consider " + rec)
     req += "\n\nOptions: " + "; ".join(f"{k}) {v}" for k, v in opts.items()) + ". Answer with the letter of the correct option."
-    why = {"A": f"{age} years is under the {keep}-year period and no hold applies",
-           "B": f"{age} years meets the {keep}-year period and no hold applies",
-           "C": "an active litigation hold overrides the schedule, whatever the record's age"}[correct]
+    why = {"keep": f"{age} years is under the {keep}-year period and no hold applies",
+           "delete": f"{age} years meets the {keep}-year period and no hold applies",
+           "hold": "an active litigation hold overrides the schedule, whatever the record's age"}[correct_key]
     steps = [f"Because {why}, the answer is {correct}."]
     return Single("compliance_choice", "Legal & Compliance Analysis", req, correct, correct, "",
                   "", f"The answer is {correct}.", steps=steps, tool_ok=False, figures={})

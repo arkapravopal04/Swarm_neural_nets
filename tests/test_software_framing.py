@@ -276,16 +276,6 @@ def test_code_shaped_think_cycle_is_counted():
 
 
 def test_phaser_rewords_goal_and_constraints_only_for_non_software_requests():
-    # problem_phaser imports sentence_transformers at module level; the
-    # method under test never touches it.
-    # Stubbed only where it is not installed (same as test_phaser_text_cleanup).
-    import importlib.util
-    import types
-    if importlib.util.find_spec("sentence_transformers") is None:
-        sys.modules.setdefault(
-            "sentence_transformers",
-            types.SimpleNamespace(SentenceTransformer=object),
-        )
     from problem_phaser import Problem_Phaser
     phaser = Problem_Phaser.__new__(Problem_Phaser)
     phaser.reword_software_vocabulary = True

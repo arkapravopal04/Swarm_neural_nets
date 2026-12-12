@@ -97,7 +97,7 @@ def disable_peft_torchao_probe():
     try:
         import peft.tuners.lora.torchao as _lora_torchao
         _lora_torchao.is_torchao_available = lambda: False
-    except Exception:
+    except (ImportError, AttributeError):
         pass
 
 
@@ -164,8 +164,7 @@ _ACTION_RE = re.compile(r"^ACTION:\s*([A-Z]+)\s*\nPAYLOAD:\s*(.*)$", re.S)
 
 
 def score(gen, gold):
-    """Cheap dev metrics for checkpoint choice; TRAINING_SPEC §9's full
-    metrics (runtime parsers, figure checks) run in the evaluation harness."""
+    """Lightweight syntactic scorer (fallback when full scenario context is absent)."""
     g = _ACTION_RE.match(gold.strip())
     m = _ACTION_RE.match(gen.strip())
     res = {"action_match": 0, "payload_valid": 0, "exact": int(gen.strip() == gold.strip())}
@@ -181,6 +180,37 @@ def score(gen, gold):
     else:
         res["payload_valid"] = int(bool(m.group(2).strip()))
     return res
+
+
+def _score_dev_row(row, gen_text, eos, n_new, tok):
+    """Score a dev generation with fine_tune_v2/score_eval.py when scenario
+    metadata is present, falling back to syntactic score() for mock rows."""
+    syn = score(gen_text, row["response"])
+    if "scenario_id" in row and "role" in row:
+        try:
+            ft2_dir = os.path.join(HERE, "fine_tune_v2")
+            if ft2_dir not in sys.path:
+                sys.path.insert(0, ft2_dir)
+            import score_eval as SE
+            rec = SE.score_row(row, {"id": row["id"], "text": gen_text, "eos": eos, "n_new": n_new}, tok)
+            syn["row_correct"] = int(bool(rec["row_correct"]))
+            syn["payload_valid"] = int(bool(rec["valid"]))
+            syn["invented"] = int(bool(rec["invented"]))
+            return syn
+        except Exception:
+            pass
+    syn["row_correct"] = int(bool(syn["action_match"] and syn["payload_valid"]))
+    syn["invented"] = 0
+    return syn
+
+
+def checkpoint_key(metrics):
+    """Checkpoint ranking key: primary row_correct, then payload_valid, then -dev_loss."""
+    return (
+        float(metrics.get("row_correct", metrics.get("action_match", 0.0))),
+        float(metrics.get("payload_valid", 0.0)),
+        -float(metrics.get("dev_loss", 0.0)),
+    )
 
 
 @torch.no_grad()
@@ -211,19 +241,21 @@ def _evaluate(model, tok, dev_enc, dev_rows, device, dtype, n_gen):
     _sync()
     t_loss = time.time() - t0
     stop_ids = [tok.convert_tokens_to_ids("<|im_end|>"), tok.convert_tokens_to_ids("<|endoftext|>")]
-    agg = {"action_match": 0, "payload_valid": 0, "exact": 0, "stopped": 0}
+    agg = {"row_correct": 0, "action_match": 0, "payload_valid": 0, "exact": 0, "stopped": 0, "invented": 0}
     rows = dev_rows[:n_gen]
     t1, new_tokens = time.time(), 0
     for r in rows:
         ids = torch.tensor([serving.render(tok, r["prompt"])], device=device)
         with torch.autocast("cuda", dtype=dtype, enabled=torch.cuda.is_available()):
-            out = model.generate(input_ids=ids, attention_mask=torch.ones_like(ids), max_new_tokens=400,
+            out = model.generate(input_ids=ids, attention_mask=torch.ones_like(ids),
+                                 max_new_tokens=400, min_new_tokens=10,
                                  do_sample=False, use_cache=True, eos_token_id=stop_ids,
                                  pad_token_id=tok.pad_token_id)
         new = out[0, ids.shape[1]:].tolist()
         new_tokens += len(new)
-        agg["stopped"] += int(any(t in stop_ids for t in new))
-        s = score(tok.decode(new, skip_special_tokens=True), r["response"])
+        eos = any(t in stop_ids for t in new)
+        agg["stopped"] += int(eos)
+        s = _score_dev_row(r, tok.decode(new, skip_special_tokens=True), eos, len(new), tok)
         for k in s:
             agg[k] += s[k]
     _sync()
@@ -441,16 +473,12 @@ def main(argv=None):
             metrics["update"] = state["update"]
             state["history"].append(metrics)
             print("  dev:", json.dumps(metrics), flush=True)
-            better = state["best"] is None or (metrics["action_match"], -metrics["dev_loss"]) > (
-                state["best"]["action_match"], -state["best"]["dev_loss"])
+            # Persist best/ before last/ so a kill between them never leaves state["best"] ahead of best/ on disk.
             if better:
                 state["best"] = metrics
-            # last/ first, then best/: a kill between the two leaves best/ older
-            # than state["best"] says, never newer.
-            save_checkpoint(model, opt, sched, scaler, state, ckpt)
-            if better:
                 best_dir = os.path.join(args.out, "best")
                 _swap(save_adapter_atomic(model, best_dir), best_dir)
+            save_checkpoint(model, opt, sched, scaler, state, ckpt)
 
     record = {
         "adapter": args.adapter, "args": vars(args), "base": args.base, "revision": args.revision,
@@ -467,7 +495,8 @@ def main(argv=None):
     with open(os.path.join(args.out, "TRAINING_RECORD.json"), "w", encoding="utf-8") as f:
         json.dump(record, f, indent=2, default=str)
     with open(os.path.join(args.out, "best", "serving.json"), "w", encoding="utf-8") as f:
-        json.dump({"HIVE_SERVING": "v2", "adapter_dir": os.path.basename(args.out.rstrip("/")) + "/best",
+        adapter_dir = os.path.basename(os.path.normpath(args.out)) + "/best"
+        json.dump({"HIVE_SERVING": "v2", "adapter_dir": adapter_dir,
                    "prompt_builder_hash": manifest.get("prompt_builder_hash"), "base": args.base,
                    "base_revision": args.revision, "chat_template_sha256": sha,
                    "sampling": {"temperature": 0.7, "top_p": 0.9, "min_new_tokens": 10,

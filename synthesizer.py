@@ -23,7 +23,9 @@ already wraps the shared model.
 import re
 
 from text_utils import (
+    asks_for_software as _asks_for_software,
     cut_adjacent_repeat as _cut_adjacent_repeat,
+    cut_instruction_tail as _cut_instruction_tail,
     cut_self_praise_tail as _cut_self_praise_tail,
     cut_unanchored_tail as _cut_unanchored_tail,
     cut_ungrounded_meta_tail as _cut_ungrounded_meta_tail,
@@ -35,7 +37,10 @@ from text_utils import (
     cut_model_not_completed as _cut_model_not_completed,
     not_completed_sentence as _not_completed_sentence,
     request_asks as _request_asks,
+    split_sentences as _split_sentences,
+    strip_special_tokens as _strip_special_tokens,
     strip_task_ids as _strip_task_ids,
+    trim_artifact_tail as _trim_artifact_tail,
     trim_degenerate_tails as _trim_degenerate_tails,
     ungrounded_telemetry as _ungrounded_telemetry,
 )
@@ -78,6 +83,8 @@ class Synthesizer:
         # callable, nothing else. The orchestrator reads this dict when it
         # prints the ledger.
         self.trim_counts = {}
+        self.last_rollups_omitted = []
+        self._last_omitted_results = []
 
     def _record_trim(self, kind: str):
         self.trim_counts[kind] = self.trim_counts.get(kind, 0) + 1
@@ -135,20 +142,36 @@ class Synthesizer:
         # Omitted roll-ups are completed work, not abandoned work.
         omitted = self._rollups_to_omit(completed, task_graph)
         self.last_rollups_omitted = [tid for tid in completed if tid in omitted]
+        self._last_omitted_results = [
+            str(getattr(completed[tid], "result", "") or "")
+            for tid in self.last_rollups_omitted
+            if str(getattr(completed[tid], "result", "") or "").strip()
+        ]
         for _ in self.last_rollups_omitted:
             self._record_trim("rollups_omitted")
 
+        # 3-color DFS over task_graph.tasks so dependency cycles are logged and
+        # transitive ordering through failed/pending intermediates is preserved.
         ordered_ids = []
-        visited = set()
+        state = {}  # 1 = visiting, 2 = visited
 
         def visit(task_id):
-            if task_id in visited or task_id not in completed:
+            st = state.get(task_id, 0)
+            if st == 2:
                 return
-            visited.add(task_id)
-            task = completed[task_id]
+            if st == 1:
+                print(f"  [Synthesizer] WARNING: dependency cycle detected involving {task_id!r}")
+                return
+            task = tasks.get(task_id)
+            if task is None:
+                state[task_id] = 2
+                return
+            state[task_id] = 1
             for dep_id in getattr(task, "dependencies", []) or []:
                 visit(dep_id)
-            ordered_ids.append(task_id)
+            state[task_id] = 2
+            if task_id in completed:
+                ordered_ids.append(task_id)
 
         for tid in completed:
             visit(tid)
@@ -167,9 +190,13 @@ class Synthesizer:
     def _rollups_to_omit(completed, task_graph) -> set:
         """PATCH 32 (cont.). IDs in `completed` whose direct children (graph
         parent_task_id, not AgentNode.children) are all covered -- see
-        collect_results. A task with no children is never omitted."""
+        collect_results. A task with no children is never omitted, and a
+        parent_task_id cycle never omits its whole component."""
         def _norm(text):
             return " ".join(str(text or "").lower().split())
+
+        def _has_text(task):
+            return bool(str(getattr(task, "result", "") or "").strip())
 
         def _kids(task_id):
             direct_children = getattr(task_graph, "direct_children", None)
@@ -178,22 +205,36 @@ class Synthesizer:
             return [t for t in task_graph.tasks.values()
                     if getattr(t, "parent_task_id", None) == task_id]
 
+        # Break any parent_task_id cycles among completed nodes before omission.
+        cyclic = set()
+        for tid in completed:
+            seen = set()
+            cur = tid
+            while cur in completed and cur not in seen:
+                seen.add(cur)
+                cur = getattr(completed[cur], "parent_task_id", None)
+            if cur == tid:
+                cyclic.add(tid)
+
         omitted = set()
         for tid in completed:
+            if tid in cyclic:
+                continue
             kids = _kids(tid)
             if not kids:
                 continue
             done_descs = {_norm(getattr(k, "description", None))
-                          for k in kids if getattr(k, "task_id", None) in completed}
+                          for k in kids if getattr(k, "task_id", None) in completed and _has_text(k)}
             done_descs.discard("")
-            if all(getattr(k, "task_id", None) in completed
+            if all((getattr(k, "task_id", None) in completed and _has_text(k))
                    or (getattr(k, "status", None) == 3
                        and _norm(getattr(k, "description", None)) in done_descs)
                    for k in kids):
                 omitted.add(tid)
         return omitted
 
-    def collect_not_completed(self, task_graph, abandoned_ids, results) -> list:
+    def collect_not_completed(self, task_graph, abandoned_ids, results,
+                              root_task_id=None) -> list:
         """PATCH 19. Descriptions of the abandoned subtasks, for the NOT
         COMPLETED block of the synthesis prompt, in a stable order.
 
@@ -226,13 +267,16 @@ class Synthesizer:
         seen = set()
         out = []
         for task_id in sorted(abandoned_ids or ()):
+            if root_task_id is not None and task_id == root_task_id:
+                continue
             task = task_graph.tasks.get(task_id)
             description = getattr(task, "description", None) if task is not None else None
-            key = _norm(description)
+            clean_desc, _ = _strip_task_ids(description or "")
+            key = _norm(clean_desc)
             if not key or key in covered or key in seen:
                 continue
             seen.add(key)
-            out.append(" ".join(str(description).split()))
+            out.append(" ".join(str(clean_desc).split()))
         return out
 
     # ------------------------------------------------------------------
@@ -255,6 +299,89 @@ class Synthesizer:
     # Final English decode
     # ------------------------------------------------------------------
 
+    @classmethod
+    def _build_results_block(cls, results: list) -> str:
+        """Formats completed results within MAX_RESULTS_BLOCK_CHARS without
+        letting one verbose early subtask starve later synthesized results."""
+        entries = [
+            f"- {r.get('description', '')}\n  Result: {r.get('result', '')}"
+            for r in results
+        ]
+        block = "\n\n".join(entries)
+        if len(block) <= cls.MAX_RESULTS_BLOCK_CHARS:
+            return block
+
+        budget = cls.MAX_RESULTS_BLOCK_CHARS
+        overhead = sum(len(f"- {r.get('description', '')}\n  Result: ") for r in results) + 2 * max(0, len(results) - 1)
+        if entries:
+            rem_budget = max(0, budget - overhead)
+            lens = sorted(len(str(r.get("result", ""))) for r in results)
+            # Water-filling: shorter results keep full text; longer results share leftover budget.
+            cap = rem_budget // len(results)
+            used = 0
+            for idx, ln in enumerate(lens):
+                rem_items = len(lens) - idx
+                fair = (rem_budget - used) // rem_items
+                if ln <= fair:
+                    used += ln
+                else:
+                    cap = fair
+                    break
+        else:
+            cap = 0
+
+        trimmed = []
+        for r in results:
+            desc = str(r.get("description", ""))
+            res_text = str(r.get("result", ""))
+            prefix = f"- {desc}\n  Result: "
+            avail = max(80, cap)
+            if len(res_text) > avail:
+                kept_sents = []
+                used_chars = 0
+                for sent in _split_sentences(res_text):
+                    if kept_sents and used_chars + len(sent) + 1 > avail:
+                        break
+                    if not kept_sents and len(sent) > avail:
+                        kept_sents.append(sent[:avail].rsplit(" ", 1)[0] + "...")
+                        break
+                    kept_sents.append(sent)
+                    used_chars += len(sent) + 1
+                res_text = " ".join(kept_sents) if kept_sents else res_text[:avail]
+            trimmed.append(prefix + res_text)
+
+        block = "\n\n".join(trimmed)
+        if len(block) <= cls.MAX_RESULTS_BLOCK_CHARS:
+            return block
+
+        # Still over budget (e.g. very many subtasks): keep the latest results.
+        kept_tail = []
+        total = 0
+        marker = "... [EARLIER SUBTASK RESULTS OMITTED FOR LENGTH]\n\n"
+        budget = cls.MAX_RESULTS_BLOCK_CHARS - len(marker)
+        for entry in reversed(trimmed):
+            add = len(entry) + (2 if kept_tail else 0)
+            if total + add > budget and kept_tail:
+                break
+            kept_tail.append(entry)
+            total += add
+        return marker + "\n\n".join(reversed(kept_tail))
+
+    @staticmethod
+    def _strip_raw_scaffolding(raw) -> str:
+        text = "" if raw is None else str(raw)
+        if not text:
+            return ""
+        end_thinks = list(re.finditer(r"</think>", text, re.IGNORECASE))
+        if end_thinks:
+            after = text[end_thinks[-1].end():].strip()
+            text = after if after else re.sub(r"</?think>", "", text, flags=re.IGNORECASE)
+        text = _strip_special_tokens(text)
+        text = re.sub(r"-{2,}\s*END\s+OF\s+THINK\s*-{2,}", "", text, flags=re.IGNORECASE)
+        text = re.split(r"-{2,}\s*END\s+OF\s+(?:OUTPUT|ANSWER)\s*-{2,}", text, maxsplit=1, flags=re.IGNORECASE)[0]
+        text = re.sub(r"^\s*(?:ANSWER|OUTPUT)\s*:\s*", "", text, flags=re.IGNORECASE)
+        return text.strip()
+
     def format_output(self, results: list, problem_spec: str,
                       not_completed: list = None) -> str:
         """
@@ -271,50 +398,8 @@ class Synthesizer:
         if not results:
             return "The colony was unable to produce a result for this problem."
 
-        # PATCH 24. No task IDs in the material: run 8's answer opened with
-        # "[task_e03ea144] 200 rupees/m^3", the labels copied straight out
-        # of this block. The description says what the result is for.
-        results_block = "\n\n".join(
-            f"- {r['description']}\n  Result: {r['result']}"
-            for r in results
-        )
-        if len(results_block) > self.MAX_RESULTS_BLOCK_CHARS:
-            results_block = (
-                results_block[: self.MAX_RESULTS_BLOCK_CHARS]
-                + "\n... [TRUNCATED -- additional subtask results omitted for length]"
-            )
+        results_block = self._build_results_block(results)
 
-        # PATCH 19. The prompt is procedural on purpose: it says what to
-        # write, in what order, from which block -- and contains NO word the
-        # model can hand back as a verdict on its own answer.
-        #
-        # The version it replaces asked the model to "Ground every claim in
-        # the SUBTASK RESULTS ... do not introduce facts, figures, or
-        # conclusions that are not traceable to one of them. If the results
-        # leave part of the problem uncovered, say plainly that it wasn't
-        # addressed". Run 7's answer ended "All claims here are grounded in
-        # these results. There are no invented facts or conclusions beyond
-        # what is explicitly stated. ... None of the subtasks left any
-        # portion of the problem unresolved." -- the instruction recited
-        # back as a claim of compliance, right after a sentence that turned
-        # a subtask's "80% of the original proposed titles" into "over 80% of
-        # readers' preferences". An instruction phrased as a quality
-        # standard ("grounded", "traceable", "coherent", "no invented
-        # facts") comes back as an assertion that the standard was met;
-        # instructions phrased as steps ("copy", "name each item") have no
-        # such form to come back in.
-        #
-        # PATCH 24. The not-completed sentence is no longer the model's to
-        # write. PATCH 19 asked for it as "part 2", and run 8's answer ended
-        # "Nothing else. Leave this part out if nothing is missing." -- the
-        # instruction itself, shipped to the user. It is built in code from
-        # the abandoned list and appended after every cut below, so the
-        # model sees only the completed work and writes only the answer.
-        #
-        # Removed with the grounding sentence (PATCH 19): "just solved a
-        # problem" (asserts success before a word is read) and "a single,
-        # coherent answer" (another quality word). Kept: the ban on naming
-        # the colony, agents or subtasks.
         prompt = (
             "Write the answer to the problem below for the person who asked "
             "it. Your material is the COMPLETED WORK. Do not mention agents, "
@@ -323,83 +408,20 @@ class Synthesizer:
             f"COMPLETED WORK:\n{results_block}\n\n"
             "Write the answer, built from the COMPLETED WORK. Copy names, "
             "identifiers and numbers from it as they are written there. "
-            # PATCH 66. Nothing said where the answer ends: run 22 covered the
-            # four parts, then kept going ("Fuel reserves: Full tank...",
-            # "Ground crew: ...", "Insurance coverage: ..."). A step, not a
-            # quality word -- see the note above on what comes back.
             "Answer each part of the PROBLEM in turn, then stop.\n\n"
             "ANSWER:"
         )
 
-        # Same greedy-decoding sentence-looping failure mode every other
-        # llm_call_fn caller already guards against (see judge.deep_critique,
-        # agent_node's REPORT/DIE paths) -- undeduped here, it's the last
-        # LLM call in the whole run, so a loop survives straight into what
-        # the user reads as the finished answer instead of getting caught
-        # partway through the pipeline. Capped at the same budget as the
-        # input side (MAX_RESULTS_BLOCK_CHARS) for symmetry.
-        #
-        # FIX (repeat survived into the final answer): a real run ended with
-        # "THESE ACTIONS DIRECTLY ADDRESS THE TWO PRIMARY" repeated verbatim
-        # at the very end, past a single dedupe pass. Three separate holes,
-        # all of which had to be open at once for that to happen:
-        #
-        #   1. the repeat was ADJACENT but not IDENTICAL -- the second copy
-        #      was cut off mid-sentence by the generation budget, so
-        #      "...THE TWO PRIMARY GOALS." and "...THE TWO PRIMARY" compared
-        #      unequal and dedupe_and_cap kept both. A trailing fragment has
-        #      no terminator, so dropping it first is what actually removes
-        #      this shape.
-        #   2. dedupe_and_cap only collapses ADJACENT duplicates. A repeat
-        #      separated by even one intervening sentence survived it.
-        #      dedupe_global_and_cap is the same function without that
-        #      restriction, and there is no reason the LAST decode in the
-        #      run should be the one using the weaker of the two.
-        #   3. nothing here caught closer-cycling at all.
-        #
-        # Order is load-bearing: clean on sentence boundaries first, cap
-        # last, because the cap appends an ellipsis that later passes would
-        # misread as a sentence terminator.
-        #
-        # FIX (a degenerate tail reached the user): the passes above CLEAN,
-        # and cleaning is the wrong verb for this failure. One real run
-        # signed its user-facing answer off with "ACTION REQUESTED: RUN OR
-        # ABORT?" and a repeated exemplar sentence -- neither is a duplicate
-        # to collapse or a closer to trim, so every pass above left them
-        # exactly where they were. handle_completion runs a degeneracy check
-        # over each individual REPORT before the judge reads it; nothing ran
-        # one over the answer those REPORTs are stitched into, which is the
-        # only text in the run the user actually reads.
-        #
-        # Cut rather than filtered, because past the point where a decode
-        # starts reciting its own output or the harness's scaffolding, the
-        # rest is the collapse. Keeping the good prefix and dropping the
-        # rest is honest; deduping the tail and pasting the survivors back
-        # together builds something that reads finished out of the failure.
-        #
-        # FIX (a deploy-log tail reached the user, twice): a final answer
-        # ended "...Ready to deploy. Done. Go. Deployment timestamp:
-        # 2023-11-03T14:23:10Z. Metrics report: accuracy=1.000000,
-        # consistency=1.000000... Final state: COMPLETED... Report end." --
-        # the loop seen in single REPORTs earlier in the same run, plus a
-        # made-up timestamp and metrics. None of the passes here caught it:
-        # nothing in it repeats three times, "Go." breaks the closer run, and
-        # the global dedupe collapsed the repeated "Ready to deploy. Done.
-        # Go." into one copy that read as clean. Upstream scrubbing now cuts
-        # it from each REPORT, but this decode can write it fresh, so it is
-        # guarded here as well:
-        #   * cut_adjacent_repeat cuts at the second copy of a block repeated
-        #     back to back, taking everything after it,
-        #   * trim_degenerate_tails cuts the status-report tail (timestamps
-        #     and metrics checked against the problem and the results the
-        #     answer had to stay inside), then the closer and restating tails.
-        # Tails are trimmed after degeneracy_cut, since its cut can leave one
-        # exposed.
         raw = self.llm_call_fn(prompt)
-        grounding = "\n".join([str(problem_spec or "")]
-                              + [str(r.get("result", "")) for r in results])
-        # PATCH 24. Cut FIRST, so the empty-answer handling below still
-        # applies if the model wrote nothing but its own not-completed list.
+        if raw is None or not str(raw).strip():
+            self._record_trim("empty")
+            return "No answer was produced by the final synthesis step."
+        raw = self._strip_raw_scaffolding(raw)
+        grounding = "\n".join(
+            [str(problem_spec or "")]
+            + [str(r.get("result", "")) for r in results]
+            + list(getattr(self, "_last_omitted_results", None) or ())
+        )
         raw, wrote_not_completed = _cut_model_not_completed(raw)
         if wrote_not_completed:
             self._record_trim("model_not_completed_cut")
@@ -461,10 +483,14 @@ class Synthesizer:
                   f"part and not in the completed work ({len(before_unanchored)} -> "
                   f"{len(kept)} chars, PATCH 72).")
 
-        # The walk-back again, after the cuts. _drop_incomplete_tail above ran
-        # on the raw decode only; a cut at a line boundary (the repeat and
-        # status-tail cuts walk lines too) or mid-line (a scaffolding echo)
-        # can leave the answer ending on an unfinished sentence.
+        allow_code = _asks_for_software(problem_spec)
+        kept, art_reasons = _trim_artifact_tail(kept, allow_code=allow_code)
+        if art_reasons:
+            self._record_trim("artifact_tail")
+        kept, instr_reasons = _cut_instruction_tail(kept)
+        if instr_reasons:
+            self._record_trim("instruction_tail")
+
         if kept != uncut and kept.strip():
             walked = _drop_incomplete_tail(kept)
             if walked != kept:
@@ -536,8 +562,12 @@ class Synthesizer:
         problem_spec alone, indistinguishable from a real synthesis. Return
         an explicit failure string instead of ever making that call.
         """
+        self.trim_counts = {}
+        self._last_omitted_results = []
         results = self.collect_results(colony_state, task_graph, root_task_id=root_task_id)
         if not results:
             return "No subtask results were produced -- there is nothing to synthesize."
-        not_completed = self.collect_not_completed(task_graph, abandoned_ids, results)
+        not_completed = self.collect_not_completed(
+            task_graph, abandoned_ids, results, root_task_id=root_task_id
+        )
         return self.format_output(results, problem_spec, not_completed=not_completed)

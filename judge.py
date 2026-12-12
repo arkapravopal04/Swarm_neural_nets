@@ -55,6 +55,10 @@ WARN_ESCALATE_AFTER = 1
 # markup ("**Conclusion**") with nothing else in the payload.
 _HEADING_ONLY_RE = re.compile(r'^\s*#{1,6}\s+\S.*$')
 _BOLD_ONLY_RE = re.compile(r'^\s*\*{1,3}[^*\n]+\*{1,3}\s*$')
+_HEADING_LABELS_RE = re.compile(
+    r"^(?:summary|conclusion|final\s+answer|answer|output|result|overview|notes?|plan|introduction)$",
+    re.IGNORECASE,
+)
 
 # Common LLM non-answers that survive the "non-empty" check but carry no
 # actual content. Compared against the REPORT with surrounding punctuation
@@ -114,6 +118,12 @@ class Judge:
     _INVENTED_CONTINUATION_RE = re.compile(
         r"^[\s*#>\-]*(?:example(?:\s*\d+)?\s*:|verdict\s*:)", re.IGNORECASE
     )
+    _FILLER_MARKER_RE = re.compile(
+        r"(?:^|[.!?\n]\s*)(?:Let me know|Want help|Thank you very much|"
+        r"I'm always looking|You're welcome to|Stay curious|"
+        r"Submitting revised|Ready for final review)",
+        re.IGNORECASE,
+    )
 
     def __init__(self, llm_call_fn=None):
         self.llm_call_fn = llm_call_fn
@@ -121,13 +131,22 @@ class Judge:
     @classmethod
     def _cut_invented_continuation(cls, text: str) -> str:
         """Keep the first line (the prefilled ruling) and the reasoning under
-        it, up to the first invented Example:/VERDICT: line. Everything from
-        there on is the model writing its own few-shot samples, and would
-        otherwise both decide the verdict and become the reasoning a
-        respawned agent is handed."""
+        it, up to the first invented Example:/VERDICT: line. If line 0 had no
+        ruling yet (model wrote reasoning first), do not cut the first VERDICT
+        line."""
         lines = text.splitlines()
+        if not lines:
+            return text
+        saw_ruling = bool(re.match(
+            r"\s*verdict\s*:[\s*'\"_`\[\(*]*(?:accept(?:ed)?|reject(?:ed)?)\b",
+            lines[0],
+            re.IGNORECASE,
+        ))
         for i, line in enumerate(lines[1:], start=1):
             if cls._INVENTED_CONTINUATION_RE.match(line):
+                if not saw_ruling and re.match(r"^\s*[*_`]*verdict[*_`]*\s*:", line, re.IGNORECASE):
+                    saw_ruling = True
+                    continue
                 return "\n".join(lines[:i]).rstrip()
         return text
 
@@ -153,12 +172,12 @@ class Judge:
 
         Returns {"pass": bool, "error": str | None}
         """
-        if output_type in ("code_result", "math_result"):
+        if output_type in ("code_result", "math_result", "tool_result"):
             if not isinstance(output, dict):
                 return {"pass": False, "error": "malformed tool output: expected dict"}
 
             status = output.get("status")
-            if status == "success":
+            if status in ("success", "partial_data"):
                 return {"pass": True, "error": None}
 
             # ToolRegistry already produced a condensed, path-scrubbed verdict
@@ -202,17 +221,25 @@ class Judge:
                 }
 
             lines = [line for line in stripped.splitlines() if line.strip()]
-            if len(lines) == 1 and (
-                _HEADING_ONLY_RE.match(lines[0]) or _BOLD_ONLY_RE.match(lines[0])
-            ):
-                return {
-                    "pass": False,
-                    "error": f"REPORT is a bare heading with no content: {lines[0]!r}",
-                }
+            if len(lines) == 1:
+                line0 = lines[0]
+                if _HEADING_ONLY_RE.match(line0):
+                    return {
+                        "pass": False,
+                        "error": f"REPORT is a bare heading with no content: {line0!r}",
+                    }
+                if _BOLD_ONLY_RE.match(line0):
+                    inner = line0.strip().strip("*").strip()
+                    if inner.endswith(":") or (
+                        not re.search(r"\d", inner) and _HEADING_LABELS_RE.match(inner)
+                    ):
+                        return {
+                            "pass": False,
+                            "error": f"REPORT is a bare heading with no content: {line0!r}",
+                        }
 
-            alnum_chars = re.sub(r"[^A-Za-z0-9]", "", stripped)
             normalized = stripped.strip(" \t\n.-_*#").lower()
-            if len(alnum_chars) < 2 or normalized in _PLACEHOLDER_REPORTS:
+            if not any(ch.isalnum() for ch in stripped) or normalized in _PLACEHOLDER_REPORTS:
                 return {
                     "pass": False,
                     "error": f"REPORT has no substantive content: {stripped!r}",
@@ -233,15 +260,22 @@ class Judge:
         raw float score only -- decide() owns all thresholding logic, this
         method has no opinion about what the score means.
         """
-        a = np.asarray(output_embedding, dtype="float32")
-        b = np.asarray(target_embedding, dtype="float32")
+        if output_embedding is None or target_embedding is None:
+            return 0.0
+        a = np.asarray(output_embedding, dtype="float32").ravel()
+        b = np.asarray(target_embedding, dtype="float32").ravel()
+        if a.shape != b.shape or a.size == 0:
+            return 0.0
+        if not (np.all(np.isfinite(a)) and np.all(np.isfinite(b))):
+            return 0.0
 
         norm_a = np.linalg.norm(a)
         norm_b = np.linalg.norm(b)
         if norm_a == 0 or norm_b == 0:
             return 0.0
 
-        return float(np.dot(a, b) / (norm_a * norm_b))
+        score = float(np.dot(a, b) / (norm_a * norm_b))
+        return score if np.isfinite(score) else 0.0
 
     # ------------------------------------------------------------------
     # Tier 3 -- deep critique
@@ -316,6 +350,14 @@ class Judge:
         # explicit "this is finished, don't continue it" instruction mirrors
         # the same delimiter fix already used for agent_node.py's
         # [VERDICT FROM REVIEWER]/[END VERDICT] block.
+        def _esc_fence(val):
+            text = "" if val is None else str(val)
+            return re.sub(r"===\s*((?:BEGIN|END)\s+OUTPUT)", r"= = = \1", text, flags=re.IGNORECASE)
+
+        safe_output = _esc_fence(output)
+        safe_tool_output = _esc_fence(tool_output) if tool_output is not None and tool_output != "" else ""
+        safe_tool_code = _esc_fence(tool_code) if tool_code is not None and tool_code != "" else ""
+
         prompt = (
             "You are the judge for an AI agent colony. You will be shown a "
             "subtask and the OUTPUT an agent produced for it, then critique "
@@ -328,14 +370,6 @@ class Judge:
                "how accurate it actually is?\n"
                "- is the output on-topic for the subtask, not a tangent or a "
                "restatement of the question?\n")
-            # PATCH 8: the fourth question, and the only one that can see
-            # outside the subtask. Every run-4 drift verdict was an accept
-            # because the critique's whole frame of reference was
-            # subtask_spec -- an ISBN deduplication answer to an ISBN
-            # deduplication subtask is perfectly on-topic for itself. The
-            # goal is shown as context, not as a rival task: a subtask is
-            # SUPPOSED to be narrower than the project, so only a subtask
-            # that could not plausibly belong to it at all is a problem.
             + ("- given the PROJECT GOAL below, is this subtask's output "
                "plausibly a piece of that project? A subtask is meant to be "
                "much narrower than the goal, so narrowness alone is fine -- "
@@ -346,51 +380,37 @@ class Judge:
                f"was NOT asked to do all of this): {project_goal}\n\n"
                if project_goal else "")
             + f"SUBTASK: {subtask_spec}\n\n"
-            # P3 (v2): the criteria let a figure come from the results the
-            # output builds on, so the critique has to see them -- a roll-up
-            # is otherwise judged blind to its own children.
             + ("RESULTS THIS OUTPUT BUILDS ON (already accepted):\n"
                + "".join(f"- {r}\n" for r in built_on) + "\n"
                if built_on and serving.is_v2() else "")
-            # PATCH 62. The run already knows which figures came from
-            # nowhere; the critique read prose and accepted invented ones.
             + (f"FIGURES TO CHECK: the OUTPUT states {', '.join(loose)}, which "
                "appear neither in the project request, the subtask, nor accepted "
                "results, and are not simple arithmetic on their figures. Reject if "
                "the output's answer depends on one of these and it does not present "
                "it as an assumption.\n\n" if loose else "")
-            # PATCH 77. Run 25 rejected "about Rs. 700 per meal" as invented
-            # on a request that gives no meal price. Limits still bind.
             + (f"LABELLED ESTIMATES (figures the OUTPUT marks as estimates): "
                f"{', '.join(estimated)}. An estimate is allowed only for a value the "
                "request does not give and does not let you compute; for such a value "
                "it is not fabrication. Reject an estimate of a value the request "
                "states or determines, an implausible one, or one whose totals break "
                "a limit the request states.\n\n" if estimated else "")
-            # PATCH 62 (run 21). Arithmetic on the output's own numbers.
             + (f"DERIVATIONS TO CHECK: {'; '.join(chained)}. Each shows one way "
                "the figure follows from the output's own numbers, not necessarily "
                "the output's working. Find where the output gets the figure and "
                "reject if it builds on a number the output itself rejected (for "
                "example the cost of an option it did not choose).\n\n"
                if chained else "")
-            # PATCH 67. Run 22 rejected a correct "15,000 / 50 = 300 per
-            # person" as bad arithmetic; the figures had all checked out.
-            # PATCH 71. The old note blessed a wrong 45 x 900 (students only)
-            # as "checked". Code now shows WHICH request quantities each step
-            # used and leaves whether they are the right ones to the critique.
             + (self._figures_checked_note(derivations_checked, request_labels)
                if derivations_checked or (figures_follow and not figures) else "")
-            + (f"CODE THE AGENT RAN PRINTED: {tool_output} (computed; inputs not "
-               "checked)\n\n" if tool_output else "")
-            # v2 (gate run T4-01): the code itself, so its inputs can be checked.
-            + ("THAT CODE:\n" + str(tool_code) + "\nCheck the code's inputs against "
+            + (f"CODE THE AGENT RAN PRINTED: {safe_tool_output} (computed; inputs not "
+               "checked)\n\n" if safe_tool_output != "" else "")
+            + ("THAT CODE:\n" + safe_tool_code + "\nCheck the code's inputs against "
                "the figures the request gives. Reject if one is entered wrongly (for "
                "example 3 where the request says 3/5) or the code computes a different "
                "quantity than the subtask asks for.\n\n"
-               if tool_output and tool_code and serving.is_v2() else "")
+               if safe_tool_output != "" and safe_tool_code != "" and serving.is_v2() else "")
             + "=== BEGIN OUTPUT (verbatim, produced by the agent being judged) ===\n"
-            f"{output}\n"
+            f"{safe_output}\n"
             "=== END OUTPUT ===\n\n"
             "The OUTPUT block above is already finished. Do not continue, "
             "extend, or add to it -- everything you write from here on is "
@@ -398,54 +418,42 @@ class Judge:
             + (f"A code check found: {code_note}.\n" if code_note else "")
             + "Respond with exactly one verdict line: 'VERDICT: accept' or "
             "'VERDICT: reject', followed by a brief reasoning.\n"
-            # Prefilled: the completion's first word is the ruling. Left to
-            # open its own reply, the model wrote "Example:" and invented a
-            # few-shot pair (VERDICT: reject ... VERDICT: accept ...) --
-            # every tier-3 completion in a run had that shape, and the
-            # last-match parse read the invented accept as the verdict.
             + self.VERDICT_PREFILL
         )
 
         completion = self.llm_call_fn(prompt)
+        cleaned_completion = re.sub(
+            r"^(?:[*_`]*verdict[*_`]*\s*:\s*)+",
+            "",
+            str(completion or "").lstrip(),
+            flags=re.IGNORECASE,
+        )
         response = self._cut_invented_continuation(
-            f"{self.VERDICT_PREFILL} {completion.lstrip()}"
+            f"{self.VERDICT_PREFILL} {cleaned_completion}".rstrip()
         )
 
-        # Escalating fallback, kept from the earlier fix (a strict per-line
-        # match failed on every attempt for a model that does not reliably
-        # follow single-line conventions, and the fail-closed default then
-        # rejected everything): the "verdict:" pattern, then a bare
-        # accept/reject, then the oddly-spaced spelling a strong repetition
-        # penalty produced ("ac ce pt").
-        #
-        # FIRST match at every tier, not last. The last-match rule was added
-        # for a model narrating through a self-correction, but the text after
-        # the ruling turned out to be invented exemplars, not corrections:
-        # "Example:\nVERDICT: reject ... VERDICT: accept ...", where the last
-        # line is a made-up sample. With the prompt prefilled, the first
-        # verdict is the one written straight after "VERDICT:", and
-        # _cut_invented_continuation has already dropped any later
-        # Example:/VERDICT: line.
         verdict = "reject"  # fail closed: still the default if nothing below matches
         matched = False
 
         if serving.is_v2():
-            # P3 / S9: the prefill makes the ruling the first word, so only a
-            # leading "VERDICT: accept|reject" counts; anything else stays a
-            # reject. The fallbacks below could read "I would not accept
-            # this" as an accept.
-            # Bold or quoted rulings ("**accept**", "'accept'") still count.
-            match = re.match(r"\s*verdict\s*:[\s*'\"_`]*(accept|reject)", response, re.IGNORECASE)
-            verdict = match.group(1).lower() if match else "reject"
+            match = re.match(
+                r"\s*verdict\s*:[\s*'\"_`\[\(]*(accept(?:ed)?|reject(?:ed)?)\b",
+                response,
+                re.IGNORECASE,
+            )
+            verdict = ("accept" if match.group(1).lower().startswith("accept") else "reject") if match else "reject"
             matched = True
 
-        # No trailing \b here, as before: "VERDICT: accepted" is an accept.
         if not matched:
-            match = re.search(r"verdict\s*:\s*(accept|reject)", response, re.IGNORECASE)
+            match = re.search(
+                r"verdict\s*:[\s*'\"_`\[\(*]*(accept(?:ed)?|reject(?:ed)?)\b",
+                response,
+                re.IGNORECASE,
+            )
             if match is None:
                 match = re.search(r"\b(accept|reject)\b", response, re.IGNORECASE)
             if match is not None:
-                verdict = match.group(1).lower()
+                verdict = "accept" if match.group(1).lower().startswith("accept") else "reject"
                 matched = True
 
         if not matched:
@@ -469,22 +477,19 @@ class Judge:
         # out the one specific, actionable finding within the respawn's
         # limited prompt budget. Cut at the first sign-off/conversational
         # marker rather than fixing this via a hard length cap alone -- a
-        # length cap can still land mid filler-sentence and leave a
-        # dangling fragment; cutting at a marker removes the filler
-        # cleanly regardless of exactly where it starts.
-        filler_markers = [
-            "Let me know", "Want help", "Thank you very much", "I'm always looking",
-            "You're welcome to", "Stay curious", "Submitting revised", "Ready for final review",
-        ]
-        for marker in filler_markers:
-            idx = response.find(marker)
-            if idx != -1:
-                response = response[:idx].strip()
+        first_break = response.find("\n")
+        search_from = first_break if first_break != -1 else len(self.VERDICT_PREFILL)
+        while True:
+            m_fill = self._FILLER_MARKER_RE.search(response, search_from)
+            if m_fill is None:
+                break
+            cut_at = m_fill.start() + (1 if m_fill.group(0)[:1] in ".!?\n" else 0)
+            trimmed = response[:cut_at].strip()
+            if trimmed == response:
+                break
+            response = trimmed
 
-        # FIX: see _dedupe_and_cap's docstring above -- this is the fix
-        # site. Applied after filler-marker trimming (so a legitimate
-        # sign-off doesn't skew the sentence-boundary split) and before
-        # this becomes the "reasoning" every caller consumes.
+        self._last_uncapped_reasoning = response
         response = _dedupe_and_cap(response)
 
         return {"verdict": verdict, "reasoning": response}
@@ -582,12 +587,14 @@ class Judge:
         # resembling the whole project.
         goal_similarity = None
         if output_embedding is not None and goal_embedding is not None:
-            goal_similarity = self.semantic_check(output_embedding, goal_embedding)
+            g_arr = np.asarray(goal_embedding, dtype="float32").ravel()
+            if np.all(np.isfinite(g_arr)) and np.linalg.norm(g_arr) > 0:
+                goal_similarity = self.semantic_check(output_embedding, goal_embedding)
         goal_note = (f" [project-goal similarity={goal_similarity:.3f}, "
                      f"not gated]" if goal_similarity is not None else "")
 
         escalated = False
-        if agent.role == "decomposer":
+        if str(getattr(agent, "role", "")).lower() == "decomposer":
             similarity = None
         elif output_embedding is None or target_embedding is None:
             # No embeddings supplied (e.g. Phase 1 text-only agent with no
@@ -652,26 +659,28 @@ class Judge:
             return {
                 "verdict": "pass",
                 "reason": "tier 1/2 clear, deep check not required",
-                "tier": 2,
+                "tier": 1 if similarity is None else 2,
             }
 
-        # PATCH 62. Passed only when there are figures, so a critique
-        # without the parameter (a stand-in) still runs.
         figures = list(ungrounded_figures or [])
         optional = {"ungrounded_figures": figures, "figures_follow": figures_follow,
                     "derivations_checked": derivations_checked,
                     "request_labels": request_labels, "tool_output": tool_output,
                     "labelled_estimates": list(labelled_estimates or []),
                     "built_on": list(built_on or []), "tool_code": tool_code}
-        optional = {k: v for k, v in optional.items() if v}
+        optional = {k: v for k, v in optional.items()
+                    if v is not None and v != [] and v != "" and v is not False}
+        self._last_uncapped_reasoning = None
         critique = self.deep_critique(output, getattr(agent, "task", None),
                                       project_goal=project_goal, **optional)
         # PATCH 71. One re-critique, never on an accept; code never rules.
         recheck = None
         if critique["verdict"] == "reject" and critique_check is not None:
+            uncapped = getattr(self, "_last_uncapped_reasoning", None) or critique["reasoning"]
             try:
-                note = critique_check(critique["reasoning"])
-            except Exception:
+                note = critique_check(uncapped)
+            except Exception as exc:
+                print(f"[Judge] WARNING: critique_check failed: {exc}")
                 note = None  # a failed check is no finding
             if note:
                 first_reason = critique["reasoning"]

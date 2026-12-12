@@ -40,7 +40,7 @@ from agent_node import (
     may_spawn_decomposers,
     may_convert_to_decomposer,
 )
-from tools import ToolRegistry
+from tools import ToolRegistry, TOOL_ALLOWLIST
 from text_utils import (
     ask_coverage,
     figure_values,
@@ -198,9 +198,10 @@ def _cosine(a, b) -> Optional[float]:
             return None
         nx = float(np.linalg.norm(x))
         ny = float(np.linalg.norm(y))
-        if nx == 0.0 or ny == 0.0:
+        if not np.isfinite(nx) or not np.isfinite(ny) or nx == 0.0 or ny == 0.0:
             return None
-        return float(np.dot(x, y) / (nx * ny))
+        dot = float(np.dot(x, y) / (nx * ny))
+        return dot if np.isfinite(dot) else None
     except Exception:
         return None
 
@@ -235,12 +236,17 @@ class Orchestrator:
                  framing_levers=FRAMING_LEVERS,
                  energy_trace_path: Optional[str] = None,
                  root_role: str = "decomposer",
-                 thinker=None, think_plan: bool = True):
+                 thinker=None, think_plan: bool = True,
+                 tools_enabled: bool = True,
+                 item_id: Optional[str] = None):
         if root_role not in ("decomposer", "executor"):
             raise ValueError(f"root_role must be 'decomposer' or 'executor', not {root_role!r}")
         # "executor" answers the request with one executor and its tools, no
         # decomposition: the executor path TRAINING_SPEC gate G4 measures.
         self.root_role = root_role
+        self.tools_enabled = bool(tools_enabled)
+        self.item_id = item_id
+        self.tool_calls_executed = 0
         self.colony = colony_state
         # Which software-framing interventions act this run: "reword"
         # (plain wording for code-coded subtask vocabulary) and/or "block"
@@ -568,12 +574,7 @@ class Orchestrator:
         # "at most `cap` concurrently in-flight children" invariant the cap
         # exists for, without discarding or force-merging anything.
         self.pending_overflow: Dict[str, list] = {}
-
-        self.energy_map = {
-            0: "fine",
-            1: "stressed",
-            2: "death"
-        }
+        self._last_spawn_refusal_reason: Optional[str] = None
 
     def _generate_id(self) -> str:
         """Generates a unique 8-character ID for new agents."""
@@ -605,19 +606,32 @@ class Orchestrator:
                 if agent:
                     agent.last_active = now
 
-            # An agent's REPORT/DIE is queued on the tick it is produced and
-            # adjudicated on the next one, so its task can be abandoned in
-            # between -- the per-cycle energy ceiling closes tasks without
-            # waiting for an event to route. Letting the stale event through
-            # would re-open a settled task: handle_completion would find no
-            # agent_node, skip the judge, and promote the result over the
-            # abandonment marker its parent was already handed.
-            if e.type in ("completion_request", "failure_request"):
-                stale_task = (e.payload or {}).get("task_id")
+            if e.type in ("completion_request", "failure_request", "spawn_request", "tool_request"):
+                payload_dict = e.payload or {}
+                stale_task = payload_dict.get("task_id") if e.type in ("completion_request", "failure_request") else None
                 if stale_task and stale_task in self.abandoned_tasks:
                     print(f"  [stale-event] dropping {e.type} from {e.from_agent} "
                           f"for abandoned task {stale_task}.")
                     continue
+                sender = None
+                tid = stale_task
+                if e.from_agent and e.from_agent != "orchestrator":
+                    sender = self.colony.get_agent(e.from_agent)
+                    if sender is None:
+                        print(f"  [stale-event] dropping {e.type} from retired agent {e.from_agent}.")
+                        continue
+                    tid = tid or getattr(sender, "task_id", None)
+                t_node = self.task_graph.tasks.get(tid) if tid else None
+                if t_node is not None:
+                    if t_node.status in (2, 3):
+                        print(f"  [stale-event] dropping {e.type} from {e.from_agent} "
+                              f"for closed task {tid} (status={t_node.status}).")
+                        continue
+                    if (e.from_agent and e.from_agent != "orchestrator"
+                            and t_node.agent_id is not None and t_node.agent_id != e.from_agent):
+                        print(f"  [stale-event] dropping {e.type} from stale owner {e.from_agent} "
+                              f"for task {tid} (owner={t_node.agent_id}).")
+                        continue
 
             if e.type == "spawn_request":
                 self.handle_spawn(e)
@@ -629,18 +643,32 @@ class Orchestrator:
                 self.handle_tool_request(e)
             elif e.type == "parent_notification":
                 self.handle_parent_notification(e)
-            # "tool_response" is an orchestrator -> nowhere-in-particular
-            # broadcast event; nothing needs to route it further since
-            # handle_tool_request already delivers the result straight to the
-            # live Agent via receive_tool_result().
+
+    def _refresh_unblocked_agents(self, unblocked_ids: list) -> None:
+        now = time.time()
+        for uid in unblocked_ids or ():
+            t = uid if isinstance(uid, TaskNode) else self.task_graph.tasks.get(uid)
+            if t is not None and t.status == 1 and t.agent_id:
+                ag = self.colony.get_agent(t.agent_id)
+                if ag is not None:
+                    ag.last_active = now
+
+    def _parent_agent_id_for_task(self, task: Optional[TaskNode]) -> Optional[str]:
+        if task is None or not getattr(task, "parent_task_id", None):
+            return None
+        parent_task = self.task_graph.tasks.get(task.parent_task_id)
+        pid = getattr(parent_task, "agent_id", None) if parent_task is not None else None
+        return pid if pid and self.colony.get_agent(pid) is not None else None
 
     def _process_unblocked_tasks(self):
         """Finds tasks whose dependencies are met and spawns agents for them."""
         ready_tasks = self.task_graph.get_ready_tasks()
         for task in ready_tasks:
-            # Spawn a new worker if the ready task doesn't have an agent assigned yet
             if getattr(task, 'agent_id', None) is None:
-                self.spawn_agent(role=task.required_role, task_id=task.task_id)
+                parent_id = self._parent_agent_id_for_task(task)
+                ghost_ctx = self._child_ghost_context(task.dependencies)
+                if self.spawn_agent(role=task.required_role, task_id=task.task_id, parent_id=parent_id, ghost_context=ghost_ctx) is None:
+                    self._close_unstartable_child(task.task_id, parent_id)
 
     def _run_live_agents(self):
         """
@@ -650,7 +678,9 @@ class Orchestrator:
         available_roles = ["decomposer", "executor", "verifier"]
         # Tools offered: tools.ADVERTISED_TOOLS (run_code, verify_math) --
         # PATCH 50 took the file tools off the menu.
-        available_tools = ToolRegistry.list_tools()
+        available_tools = (
+            ToolRegistry.list_tools() if getattr(self, "tools_enabled", True) else []
+        )
 
         for agent_id, live_agent in list(self.live_agents.items()):
             task_id = live_agent.task_id
@@ -715,25 +745,21 @@ class Orchestrator:
                 fail_reason = f"CRASH in run(): {e}"
                 give_up = True
 
+                crash_cost = self.energy_when_new_by_role.get(live_agent.role, self.energy_when_new)
+                self.colony.debit_energy(agent_id, crash_cost, category="crash")
+
                 if agent_node:
-                    # A crash still counts as activity -- without this the
-                    # deadlock watchdog sees a stale last_active and piles a
-                    # second, conflicting kill/respawn on top of this one.
                     agent_node.last_active = time.time()
-
-                    crash_cost = self.energy_when_new_by_role.get(live_agent.role, self.energy_when_new)
-                    self.colony.debit_energy(agent_id, crash_cost, category="crash")
-
                     agent_node.fail_reason = fail_reason
                     agent_node.crash_count += 1
                     give_up = agent_node.crash_count >= self.MAX_CONSECUTIVE_CRASHES
                     crash_label = f"{agent_node.crash_count} times in a row"
                 else:
-                    # No colony node: there's nowhere to keep a crash
-                    # count (the debit itself is no longer free -- it would
-                    # book under "orphaned" -- but an uncounted crash-loop
-                    # would still retry forever). Route it out on the first
-                    # crash.
+                    # Retire unregistered live_agent immediately so it cannot spin every tick.
+                    dropped_live = self.live_agents.pop(agent_id, None)
+                    if dropped_live is not None:
+                        dropped_live.KV_Cache = None
+                        dropped_live.last_hidden_state = None
                     crash_label = "with no registered colony node"
 
                 if give_up:
@@ -794,6 +820,15 @@ class Orchestrator:
             if action not in ("REPORT", "DIE") and not handed_off:
                 self._enforce_task_energy_ceiling(agent_id, task_id)
 
+        # Refresh timestamps at end of synchronous loop so earlier siblings are not penalized
+        # for inference time spent by later siblings in the same tick.
+        end_now = time.time()
+        for aid, live in list(self.live_agents.items()):
+            node = self.colony.get_agent(aid)
+            t = self.task_graph.tasks.get(live.task_id) if node is not None else None
+            if node is not None and t is not None and t.status == 1 and live.awaiting is None:
+                node.last_active = end_now
+
     def initialize_colony(self, problem_spec: str):
         """System entry point. Bootstraps the first task and the root agent."""
         # PATCH 33: the success cache lives for ONE colony run. The notebook
@@ -821,7 +856,7 @@ class Orchestrator:
             }
         self.spec = spec
 
-        self.colony.budget_remaining = spec.get("colony_budget", self.colony.budget_remaining)
+        self.colony.budget_remaining = spec.get("colony_budget") or self.colony.budget_remaining
         # The phaser's budget replaces whatever ColonyState was constructed
         # with, so the ledger's reconciliation baseline has to move with it.
         # Safe here: no debit has landed yet (the root spawn is below).
@@ -895,59 +930,47 @@ class Orchestrator:
         whose task_node.status != 1, so a dependency-gated agent simply sits
         idle in self.live_agents until TaskGraph flips its task to running.
         """
+        self._last_spawn_refusal_reason = None
         spawn_cost = self.energy_when_new_by_role.get(role, self.energy_when_new)
         if not self.colony.can_spawn(spawn_cost):
+            self._last_spawn_refusal_reason = "no_energy"
             print(
                 f"Cannot spawn {role} for task {task_id}: insufficient energy "
                 f"(budget={self.colony.budget_remaining}, cost={spawn_cost})."
             )
             return None
 
-        # Admission. A task's first agent was reserved when its parent's SPAWN
-        # batch was admitted, so only the root's bootstrap is checked here. A
-        # TASK TOO LARGE conversion was admitted in handle_failure. Any other
-        # spawn onto a task that already had an agent is a respawn: new work,
-        # so it reserves a whole attempt again (sunk := spend so far) and must
-        # fit like anything else.
+        admitted_conversion = task_id in self._admitted_conversions
+        self._admitted_conversions.discard(task_id)
         reservation = self._reservation(task_id)
         if reservation.attempts == 0:
             if task_id == self.root_task_id and not self._admits():
+                self._last_spawn_refusal_reason = "admission"
                 print(f"  [admission] root refused: its cheapest decomposition "
                       f"({self._remaining_reservation(task_id):.0f}) does not fit "
                       f"budget {self.colony.starting_budget} minus the "
                       f"{self.ADMISSION_FLOOR} floor.")
                 self.colony.record_verdict("admission_root_refused")
                 return None
-        elif task_id in self._admitted_conversions:
-            self._admitted_conversions.discard(task_id)
+        elif admitted_conversion:
+            pass
         else:
             saved = (reservation.k, reservation.spawned, reservation.sunk)
             if role == "decomposer":
                 if reservation.spawned:
-                    # The ceiling keeps pricing the batch this task already
-                    # paid for; only admission re-plans from k=0.
                     reservation.k_peak = max(reservation.k_peak, reservation.k)
                 kept = self._kept_children_count(task_id)
                 if kept:
-                    # PATCH 39: every existing subtask completed (or was
-                    # redone), so this respawn REPORTs the roll-up -- it
-                    # inherits has_spawned below -- and never plans again.
-                    # Priced as spawned with k=0: no SPAWN, and the child
-                    # injections are debited at spawn. A k=1 plan plus a
-                    # child it can never spawn, or RESERVE_PER_CHILD for
-                    # every kept child, got the respawn refused late in a
-                    # run and abandoned the root.
                     reservation.k, reservation.spawned = 0, True
                 else:
                     reservation.k, reservation.spawned = 0, False  # it plans again
             reservation.sunk = self.colony.task_energy_spent.get(task_id, 0)
             if not self._admits():
-                # Enough numbers to tell real exhaustion (spent + attempt
-                # alone over the limit) from other open work's reservations.
                 attempt = self._remaining_reservation(task_id)
                 committed = self.committed_energy()
                 spent = self.colony.starting_budget - self.colony.budget_remaining
                 reservation.k, reservation.spawned, reservation.sunk = saved
+                self._last_spawn_refusal_reason = "admission"
                 print(f"  [admission] respawn on {task_id} refused: another "
                       f"attempt does not fit the uncommitted budget (attempt "
                       f"{attempt:.0f}, spent {spent}, committed with it "
@@ -962,7 +985,7 @@ class Orchestrator:
         description = task_node.description if task_node else task_id
         requirements = task_node.requirements if task_node else []
 
-        if ghost_context is None and self.spec:
+        if not ghost_context and self.spec:
             overall_goal = self.spec.get("goal") or self.spec.get("raw_text")
             if overall_goal:
                 overall_goal = self._goal_line(overall_goal)
@@ -1304,6 +1327,7 @@ class Orchestrator:
     _VALID_ROLES = ("decomposer", "executor", "verifier")
 
     def _enforce_child_role(self, requested_role: str, parent_id: Optional[str]) -> str:
+        requested_role = requested_role or "executor"
         normalized_role = normalize_identifier(requested_role, self._VALID_ROLES, cutoff=0.75)
         if normalized_role:
             requested_role = normalized_role
@@ -1368,14 +1392,23 @@ class Orchestrator:
               f"with an explicit no-usable-output marker.")
         return self.DEGENERATE_RESULT_MARKER.format(reason=reasons[0])
 
+    def _supporting_task_ids(self, task_id: str) -> set:
+        """Task IDs this task builds on: dependencies, direct children, and borrowed tasks."""
+        task = self.task_graph.tasks.get(task_id)
+        deps = set(getattr(task, "dependencies", None) or ()) if task is not None else set()
+        borrowed = set(self.borrowed_tasks.get(task_id, []) or ())
+        children = {
+            tid for tid, t in self.task_graph.tasks.items()
+            if getattr(t, "parent_task_id", None) == task_id
+        }
+        ids = (deps | borrowed | children)
+        ids.discard(task_id)
+        return ids
+
     def _grounding_for(self, ref: Optional[str]) -> str:
         """What a task's result was allowed to draw on: the project goal, the
-        task's own description and requirements, and its prerequisites'
-        results. The status-report trim keeps a timestamp or metric found in
-        here and cuts one that is not. `ref` is a task_id, or an agent_id
-        (handle_parent_notification labels by child agent), resolved to its
-        task. Same text at promotion and at every injection of one task, so
-        the scrub stays idempotent across them."""
+        task's own description and requirements, prerequisites, direct children,
+        and borrowed reused tasks."""
         parts = []
         if self.spec:
             parts += [str(self.spec.get("raw_text") or ""), str(self.spec.get("goal") or "")]
@@ -1386,10 +1419,8 @@ class Orchestrator:
         if task is not None:
             parts.append(str(task.description or ""))
             parts += [str(r) for r in (task.requirements or [])]
-            for dep_id in task.dependencies or []:
-                dep = self.task_graph.tasks.get(dep_id)
-                if dep is not None and dep.result is not None:
-                    parts.append(str(dep.result))
+            for dep in self._supporting_completed_tasks(task.task_id):
+                parts.append(str(dep.result))
         return "\n".join(parts)
 
     def _build_dependency_context(self, dependencies: Optional[list]) -> str:
@@ -1494,47 +1525,36 @@ class Orchestrator:
     # PATCH 62. At most this many figures go into one critique prompt.
     MAX_UNGROUNDED_FIGURES = 8
 
-    def _built_on_results(self, task_id, excerpt=600):
-        """The accepted results a task builds on -- its dependencies and its
-        own children, as _ungrounded_figures reads them -- one line
-        each: "<their task>: <their result>"."""
-        task = self.task_graph.tasks.get(task_id)
-        deps = set(getattr(task, "dependencies", None) or ())
+    def _supporting_completed_tasks(self, task_id: Optional[str]) -> list:
+        """Completed supporting tasks (dependencies, children, borrowed) for `task_id`."""
+        support = self._supporting_task_ids(task_id) if task_id else set()
         out = []
-        for tid, t in self.task_graph.tasks.items():
-            if (tid != task_id and getattr(t, "status", None) == 2 and getattr(t, "result", None) is not None
-                    and (tid in deps or getattr(t, "parent_task_id", None) == task_id)):
-                text = " ".join(str(t.result).split())
-                out.append(f"{t.description}: {text[:excerpt]}{'...' if len(text) > excerpt else ''}")
+        for tid in sorted(support):
+            t = self.task_graph.tasks.get(tid)
+            if t is not None and getattr(t, "status", None) == 2 and getattr(t, "result", None) is not None:
+                out.append(t)
+        return out
+
+    def _built_on_results(self, task_id, excerpt=600):
+        """The accepted results a task builds on -- its dependencies, its
+        own children, and borrowed reused tasks."""
+        out = []
+        for t in self._supporting_completed_tasks(task_id):
+            text = " ".join(str(t.result).split())
+            out.append(f"{t.description}: {text[:excerpt]}{'...' if len(text) > excerpt else ''}")
         return out
 
     def _ungrounded_figures(self, result, task_id, estimates_out=None, tool_output=None):
         """PATCH 62. Figures `result` states that are neither in the request,
         the task's own description or an accepted result, nor simple
-        arithmetic on theirs -- the ledger's "neither" class, until now
-        measure-only. Run 20's critique accepted "2x6=12 watering events,
-        24 watering hours" and "21 possible combinations" because it read
-        prose and never saw which figures came from nowhere. [] when the
-        request supplies no data (every figure is then the model's own)."""
+        arithmetic on theirs."""
         spec = self.spec or {}
         request = spec.get("raw_text") or ""
         if not request or not spec.get("supplies_data"):
             return []
         task = self.task_graph.tasks.get(task_id)
-        # PATCH 62 (review). Only what this task builds on: its dependencies
-        # and its own children. Every accepted result in the run made the
-        # pair check quadratic late in a run and let random values pass as
-        # derivable.
-        deps = set(getattr(task, "dependencies", None) or ())
         parts = [request, str(getattr(task, "description", "") or "")]
-        parts += [str(t.result) for tid, t in self.task_graph.tasks.items()
-                  if tid != task_id and getattr(t, "status", None) == 2
-                  and getattr(t, "result", None) is not None
-                  and (tid in deps or getattr(t, "parent_task_id", None) == task_id)]
-        # v2: the agent's own successful tool output is a source, as in the
-        # adapter's training and eval data (TOOL, then REPORT the printed
-        # figure). Gate run T3-01 rejected a printed, correct 3.2 three times
-        # as "from nowhere". The critique still sees the output, inputs unchecked.
+        parts += [str(t.result) for t in self._supporting_completed_tasks(task_id)]
         if tool_output and serving.is_v2():
             parts.append(str(tool_output))
         try:
@@ -1543,11 +1563,6 @@ class Orchestrator:
                                     request_figure_labels)
             source = chr(10).join(parts)
             first = classify_figures(source, str(result))
-            # Up to two more passes with the output's passed figures added, so
-            # "40,000 + 45,000 = 85,000, leaving 95,000" is a chain. A figure
-            # that only passes that way is arithmetic on the output's own
-            # numbers -- run 21's "135,000 remaining" used the rejected train
-            # -- so its working goes to the critique.
             passed = {e["value"] for e in first if e["class"] != FIGURE_NEITHER}
             chained = {}
             for _ in range(2):
@@ -1559,39 +1574,37 @@ class Orchestrator:
                 for e in newly:
                     passed.add(e["value"])
                     chained[e["value"]] = e["detail"]
-            # A whole number up to 10 is a count ("1 teacher" for the
-            # request's "one", "2 waterings"), too common to call invented.
             small = {e["value"] for e in first
                      if float(e["value"]).is_integer() and abs(float(e["value"])) <= 10}
-            # PATCH 77. A "neither" figure the REPORT hedges ("about Rs. 700
-            # per meal") is a labelled estimate, shown to the critique as one.
-            # In REPORT order, a later figure one step from an earlier
-            # estimate ("2100" = 3 x 700) goes to DERIVATIONS TO CHECK with
-            # its working, so an over-limit total stays in view. Only
-            # "neither" figures move: a request-derivable "approximately
-            # 40,500" (45 x 900) never does.
             moved, built = set(), []
             hedged = (hedged_figure_values(str(result))
                       if estimates_out is not None else set())
             if hedged:
-                pool = set(figure_values(source)) | passed | small
+                pool = {x for x in (set(figure_values(source)) | passed | small) if x not in (0, 1)}
                 est = []
                 for e in first:
                     v = e["value"]
                     if v in passed | small:
                         continue
-                    # Built on an estimate: one operand is an estimate or built.
-                    hit = _one_op_match(v, [(a, b) for a in pool for b in pool
-                                            if a != b and (a in moved or b in moved)])
+                    est_pairs = (
+                        [(a, b) for a in pool for b in pool if a != b and (a in moved or b in moved)]
+                        + [(a, a) for a in moved]
+                    )
+                    hit = _one_op_match(v, est_pairs)
                     if hit is not None:
                         built.append(f"{compact_figure(v)} = {compact_figure(hit[0])} "
                                      f"{hit[1]} {compact_figure(hit[2])}")
-                    elif v in hedged and len(est) < self.MAX_UNGROUNDED_FIGURES:
-                        est.append(e)
-                    else:
+                        if v not in (0, 1):
+                            pool.add(v)
+                        moved.add(v)
                         continue
-                    pool.add(v)
-                    moved.add(v)
+                    if v in hedged:
+                        if len(est) < self.MAX_UNGROUNDED_FIGURES:
+                            est.append(e)
+                        if v not in (0, 1):
+                            pool.add(v)
+                        moved.add(v)
+                        continue
                 labels = request_figure_labels(str(result))
                 estimates_out.extend(labels.get(e["value"], e["written"]) for e in est)
             # Loose figures before `built`, so the cap never hides an invented one.
@@ -1918,7 +1931,8 @@ class Orchestrator:
         self.colony.store_result(task_id, result)
         self._release_dependents(task_node)
         self._thread_results_to_unblocked_dependents(task_node)
-        self._drain_pending_overflow(parent_id)
+        if self._is_direct_child_of_parent(task_node, parent_id):
+            self._drain_pending_overflow(parent_id)
         self._notify_borrowers(task_id, result)
         if parent_id:
             self.messenger.push_event(
@@ -1929,18 +1943,34 @@ class Orchestrator:
             )
 
     def _release_dependents(self, task_node: Optional[TaskNode]):
-        """Unblocks the dependents of a task closed as failed. complete_task()
-        does this as a side effect of marking status=2, which would be a lie
-        here, so the in_degree bookkeeping is repeated explicitly."""
+        """Unblocks the dependents of a task closed as failed using TaskGraph helpers."""
         if task_node is None:
             return
+        now = time.time()
         for dependent_id in task_node.dependents:
             dep_task = self.task_graph.tasks.get(dependent_id)
             if dep_task is None:
                 continue
-            dep_task.in_degree -= 1
-            if dep_task.in_degree == 0 and dep_task.agent_id is not None:
-                dep_task.status = 1
+            self.task_graph._lower_in_degree(dep_task, 1)
+            was_pending = dep_task.status == 0
+            self.task_graph._release(dep_task)
+            if was_pending and dep_task.status == 1 and dep_task.agent_id:
+                ag = self.colony.get_agent(dep_task.agent_id)
+                if ag is not None:
+                    ag.last_active = now
+
+    def _is_direct_child_of_parent(self, task_node: Optional[TaskNode], parent_id: Optional[str]) -> bool:
+        if not parent_id or task_node is None:
+            return False
+        colony = getattr(self, "colony", None)
+        parent_agent = colony.get_agent(parent_id) if colony is not None else None
+        if parent_agent is None:
+            return False
+        parent_task_id = getattr(parent_agent, "task_id", None)
+        task_parent_id = getattr(task_node, "parent_task_id", None)
+        if parent_task_id is not None and task_parent_id is not None:
+            return task_parent_id == parent_task_id
+        return True
 
     def _drain_pending_overflow(self, parent_id: Optional[str]):
         """
@@ -2375,10 +2405,10 @@ class Orchestrator:
             # None rather than measured: the gate does not read it, and
             # computing it would mean resolving a parent task for a node that
             # is never going to exist.
-            self._flag_artifact_shaped_task(
-                prepared[i][2], prepared[i][1],
-                drift_dropped=GOAL_DRIFT_GATE_ACTS)
             if GOAL_DRIFT_GATE_ACTS:
+                self._flag_artifact_shaped_task(
+                    prepared[i][2], prepared[i][1],
+                    drift_dropped=True)
                 clause_drift, clause_index = self._clause_drift(
                     self._gate_description_embeddings.get(prepared[i][2]))
                 self.goal_drift_samples.append({
@@ -2825,25 +2855,20 @@ class Orchestrator:
 
     def _reuse_existing_task(self, parent_id: Optional[str],
                              spawner_task_id: Optional[str], match_id: str):
-        """Link `match_id` to the spawner in place of a new subtask. A task
-        that is not already one of the spawner's direct children is recorded
-        as borrowed (waited on while open, listed under YOUR SUBTASKS). A
-        completed one's result is delivered now through the ordinary
-        parent_notification path."""
+        """Link `match_id` to the spawner in place of a new subtask."""
         match = self.task_graph.tasks.get(match_id)
         if match is None:
             return
-        if spawner_task_id and match.parent_task_id != spawner_task_id:
-            borrowed = self.borrowed_tasks.setdefault(spawner_task_id, [])
-            if match_id not in borrowed:
-                borrowed.append(match_id)
+        already_linked = False
+        if spawner_task_id:
+            existing = self.borrowed_tasks.get(spawner_task_id, [])
+            already_linked = (match.parent_task_id == spawner_task_id or match_id in existing)
+            if match.parent_task_id != spawner_task_id and match_id not in existing:
+                self.borrowed_tasks.setdefault(spawner_task_id, []).append(match_id)
         parent_node = self.colony.get_agent(parent_id) if parent_id else None
         if parent_node is not None:
-            # A linked subtask counts as "has children" for final_actions: a
-            # decomposer whose whole batch was reused finishes by REPORTing,
-            # not by SPAWNing the same batch again.
             parent_node.has_spawned = True
-        if match.status == 2 and parent_id:
+        if match.status == 2 and parent_id and not already_linked:
             self.messenger.push_event(
                 "parent_notification",
                 "orchestrator",
@@ -2990,9 +3015,16 @@ class Orchestrator:
         spawner = self.colony.get_agent(parent_id) if parent_id else None
         if getattr(spawner, "task_id", None) != self.root_task_id or not self.root_task_id:
             return prepared
-        abandoned = {self._request_part_for(n.description, n.description_embedding)
-                     for n in self.task_graph.tasks.values()
-                     if n.status == 3 and n.parent_task_id == self.root_task_id}
+        completed_parts = {
+            self._request_part_for(n.description, n.description_embedding)
+            for n in self.task_graph.tasks.values()
+            if n.status == 2 and n.parent_task_id == self.root_task_id
+        }
+        abandoned = {
+            self._request_part_for(n.description, n.description_embedding)
+            for n in self.task_graph.tasks.values()
+            if n.status == 3 and n.parent_task_id == self.root_task_id
+        } - completed_parts
         abandoned.discard(None)
         out = []
         for sub, description, task_id in prepared:
@@ -3292,6 +3324,22 @@ class Orchestrator:
         # failed SPAWN -- hand it back to REPORT (or SPAWN only what is
         # still uncovered).
         if self._last_spawn_reused and has_completed_child and not out_of_energy:
+            # Partition and update messenger queue before delivering synchronously
+            # so any events emitted during notification delivery are preserved.
+            pending_events = list(getattr(self.messenger, "_events", []))
+            if pending_events:
+                to_deliver, kept_events = [], []
+                for ev in pending_events:
+                    if ev.type == "parent_notification" and ev.payload.get("parent_id") == parent_id:
+                        to_deliver.append(ev)
+                    else:
+                        kept_events.append(ev)
+                if to_deliver:
+                    self.messenger._events = kept_events
+                    for ev in to_deliver:
+                        self.handle_parent_notification(ev)
+            if parent_id not in self.live_agents:
+                return
             print(f"  [handle_spawn] {parent_id}'s SPAWN matched only "
                   f"completed subtasks -- results linked, releasing it to "
                   f"REPORT instead of re-running them.")
@@ -3379,9 +3427,17 @@ class Orchestrator:
                 "DIE if the task cannot be decomposed."
             )
         live_parent.awaiting = None
-        if hasattr(live_parent, "non_terminal_cycles"):
-            live_parent.non_terminal_cycles += 1
-            if live_parent.cycles_capped:
+        self._bump_non_terminal_cycle(live_parent, agent_node=parent_node)
+
+    def _bump_non_terminal_cycle(self, live_agent, agent_node=None, refresh_active: bool = True) -> None:
+        if refresh_active:
+            node = agent_node if agent_node is not None else self.colony.get_agent(getattr(live_agent, "agent_id", None))
+            if node is not None:
+                node.last_active = time.time()
+        if hasattr(live_agent, "non_terminal_cycles"):
+            was_capped = getattr(live_agent, "cycles_capped", False)
+            live_agent.non_terminal_cycles += 1
+            if not was_capped and live_agent.cycles_capped and getattr(self, "colony", None) is not None:
                 self.colony.record_verdict("cycle_cap_reached")
 
     def _release_to_report(self, live_parent, reason: str):
@@ -3389,18 +3445,11 @@ class Orchestrator:
         charging the cycle (request_spawn's `awaiting` meant run() did not)."""
         live_parent.fail_reason = reason
         live_parent.awaiting = None
-        if hasattr(live_parent, "non_terminal_cycles"):
-            live_parent.non_terminal_cycles += 1
-            if live_parent.cycles_capped:
-                self.colony.record_verdict("cycle_cap_reached")
+        self._bump_non_terminal_cycle(live_parent)
 
     def _refuse_root_replan(self, event: Event) -> bool:
-        """PATCH 76. True (and the root decomposer released to REPORT) when
-        the root SPAWNs again although every request part already has a
-        completed root child and none is still open. Run 25's root SPAWNed 7
-        more times after 4/4 parts were answered (~10 min, most of its
-        energy). The first SPAWN (no root children) and a part whose only
-        child was abandoned (the P63/P65 recovery) are left alone."""
+        """PATCH 76. True (and release root to REPORT) when the root SPAWNs
+        again after every request part has a completed root child (none open)."""
         spawner = self.colony.get_agent(event.from_agent) if event.from_agent else None
         parent_id = event.payload.get("parent_id")
         live = self.live_agents.get(parent_id)
@@ -3409,14 +3458,104 @@ class Orchestrator:
                 or self._open_child_task_ids(parent_id)
                 or not self._all_parts_answered()):
             return False
+        root_children = [
+            t for t in self.task_graph.tasks.values()
+            if t.parent_task_id == self.root_task_id
+        ]
+        completed = [t for t in root_children if t.status == 2]
+        completed.extend(
+            self.task_graph.tasks[tid]
+            for tid in self.borrowed_tasks.get(self.root_task_id, [])
+            if tid in self.task_graph.tasks and self.task_graph.tasks[tid].status == 2
+        )
+        completed_descs = {
+            " ".join(str(t.description or "").split()).lower()
+            for t in completed
+        }
+        completed_parts = {
+            self._request_part_for(t.description, t.description_embedding)
+            for t in completed
+        }
+        completed_parts.discard(None)
+        abandoned = getattr(self, "abandoned_tasks", set()) or set()
+        for t in root_children:
+            if t.status != 3 or t.task_id not in abandoned:
+                continue
+            part = self._request_part_for(t.description, t.description_embedding)
+            if part is not None:
+                if part not in completed_parts:
+                    return False
+            elif " ".join(str(t.description or "").split()).lower() not in completed_descs and not completed_parts:
+                return False
         self.colony.record_verdict("root_replan_refused")
         print("[root-replan] every request part has an accepted answer -- root "
               "SPAWN refused, released to REPORT (PATCH 76).")
+        if hasattr(live, "spawn_closed"):
+            live.spawn_closed = True
         self._release_to_report(live, (
             "Every part of the request already has a completed subtask, listed "
             "under YOUR SUBTASKS. Do not SPAWN again. REPORT what they produced."
         ))
         return True
+
+    @staticmethod
+    def _topo_sort_spawn_entries(entries: list) -> list:
+        """Order spawn kwargs chronologically by dependencies so prerequisites
+        always appear ahead of dependents and ahead of any fan-out overflow cut."""
+        import heapq
+
+        n = len(entries)
+        if n <= 1:
+            return entries
+        idx_by_id = {entry["task_id"]: idx for idx, entry in enumerate(entries)}
+        batch_deps = []
+        dependents = [[] for _ in range(n)]
+        in_deg = [0] * n
+        for idx, entry in enumerate(entries):
+            seen = set()
+            for dep_id in entry.get("dependencies") or ():
+                dep_idx = idx_by_id.get(dep_id)
+                if dep_idx is not None and dep_idx != idx and dep_idx not in seen:
+                    seen.add(dep_idx)
+                    dependents[dep_idx].append(idx)
+            batch_deps.append(seen)
+            in_deg[idx] = len(seen)
+
+        heap = [idx for idx in range(n) if in_deg[idx] == 0]
+        heapq.heapify(heap)
+        placed = [False] * n
+        ordered = []
+
+        while len(ordered) < n:
+            if not heap:
+                # Break an intra-batch cycle deterministically at the earliest remaining item.
+                for idx in range(n):
+                    if not placed[idx]:
+                        dropped_ids = {
+                            entries[dep_idx]["task_id"]
+                            for dep_idx in batch_deps[idx]
+                            if not placed[dep_idx]
+                        }
+                        if dropped_ids:
+                            entries[idx]["dependencies"] = [
+                                d for d in (entries[idx].get("dependencies") or ())
+                                if d not in dropped_ids
+                            ]
+                        in_deg[idx] = 0
+                        heapq.heappush(heap, idx)
+                        break
+            u = heapq.heappop(heap)
+            if placed[u]:
+                continue
+            placed[u] = True
+            ordered.append(entries[u])
+            for v in dependents[u]:
+                if not placed[v]:
+                    in_deg[v] -= 1
+                    if in_deg[v] <= 0:
+                        heapq.heappush(heap, v)
+
+        return ordered
 
     def _handle_spawn_request(self, event: Event) -> bool:
         """Body of handle_spawn. Returns False only when the request was
@@ -3428,266 +3567,210 @@ class Orchestrator:
         parent_id = payload.get("parent_id")
         self._last_spawn_reused = 0
 
-        # Only a decomposer may spawn. The prompt already says so in bold,
-        # and _enforce_child_role only constrains WHICH role a child gets --
-        # not whether this agent was entitled to ask for one. Prompt-only
-        # enforcement of a structural rule does not hold: an executor that
-        # decides its task is too big spawns instead of DIEing, and the
-        # children it invents carry whatever text its generation happened to
-        # be mid-sentence on. Converted here to the DIE / "TASK TOO LARGE"
-        # path the prompt already describes, which handle_failure respawns
-        # as a decomposer on the same task.
         if not self._reject_spawn_from_non_decomposer(event):
             return False
         if self._refuse_root_replan(event):
             return False
 
         subtasks = payload.get("subtasks")
-
-        if subtasks:
-            parent_node = self.colony.get_agent(parent_id) if parent_id else None
-            cap = None
-            if parent_node is not None and parent_node.role == "decomposer":
-                cap = (
-                    self.MAX_SUBTASKS_ROOT if parent_node.generation == 0
-                    else self.MAX_SUBTASKS_NON_ROOT
-                )
-
-            prepared = []
-            originals = []
-            label_to_id = {}
-            for i, sub in enumerate(subtasks):
-                # FIX (#1, crash-the-whole-run bug): a malformed subtask can
-                # arrive as a bare string (or any non-dict) instead of the
-                # expected {"role":..., "task":...} object. Without this
-                # guard, _normalize_subtask_keys's sub.items() call throws
-                # and takes the entire tick (and therefore the whole colony
-                # run) down with it.
-                if not isinstance(sub, dict):
-                    print(f"Warning: subtask entry at index {i} is not a dict ({sub!r}), skipping.")
-                    continue
-                sub = self._normalize_subtask_keys(sub)
-                description = sub.get("task", sub.get("description", ""))
-                if not description:
-                    print("Warning: subtask entry missing 'task'/'description', skipping.")
-                    continue
-                original_description = description
-                description = self._plain_subtask_description(description)
-                sub["role"] = self._enforce_child_role(sub.get("role", "worker"), parent_id)
-                task_id = self._generate_task_id()
-                label = sub.get("label")
-                label_to_id[str(i)] = task_id  # positional reference always works
-                if label:
-                    label_to_id[str(label)] = task_id
-                prepared.append((sub, description, task_id))
-                originals.append(original_description)
-
-            # Derived-subtask guard, run on the whole prepared batch BEFORE
-            # any child is created: one copied subtask invalidates the plan,
-            # not just itself; a subtask that merely shares no vocabulary
-            # with the project is left out on its own (see
-            # _screen_derived_subtask_batch).
-            proceed, off_topic = self._screen_derived_subtask_batch(
-                event, [description for _, description, _ in prepared], originals
+        if not subtasks:
+            single_desc = (
+                payload.get("task")
+                or payload.get("description")
+                or payload.get("task_id")
             )
-            if not proceed:
-                return False
-            if off_topic:
-                self._drop_off_topic_subtasks(
-                    parent_id, [prepared[i][1] for i in off_topic])
-                prepared = [entry for i, entry in enumerate(prepared)
-                            if i not in set(off_topic)]
+            if not isinstance(single_desc, str) or not single_desc.strip():
+                print("Warning: Spawn request ignored due to missing task description in payload.")
+                return True
+            single_sub = {
+                "task": single_desc,
+                "role": payload.get("role") or "worker",
+                "dependencies": payload.get("dependencies", []),
+            }
+            if payload.get("label"):
+                single_sub["label"] = payload.get("label")
+            subtasks = [single_sub]
 
-            # PATCH 12. Goal-drift gate, run on what is left of the batch and
-            # BEFORE admission and the fan-out cap -- so a dropped subtask
-            # never reserves budget, never becomes a queued overflow item,
-            # and never becomes a dependency target that the loop below has
-            # to unwire later. This is also the only point where an overflow
-            # item can be gated at all: by the time it drains it has siblings
-            # already depending on it.
-            drifted = self._screen_goal_drift_batch(prepared)
-            if drifted:
-                self._drop_drifted_subtasks(
-                    parent_id, [prepared[i][1] for i in drifted])
-                for i in drifted:
-                    self._gate_description_embeddings.pop(prepared[i][2], None)
-                prepared = [entry for i, entry in enumerate(prepared)
-                            if i not in set(drifted)]
-
-            # PATCH 44. The root's plan must cover every part of the request.
-            # After the gates (they never drop a request part added here) and
-            # before the duplicate check and admission (an added part is
-            # deduped, priced and fan-out queued like any other subtask).
-            prepared = self._fill_uncovered_asks(parent_id, prepared, label_to_id)
-
-            # PATCH 35. Duplicate check, after the gates (a dropped subtask
-            # never links anything) and BEFORE admission and the fan-out cap
-            # (a duplicate reserves no budget and takes no fan-out slot). A
-            # subtask matching a live or completed task is not spawned; that
-            # task becomes the dependency in its place.
-            prepared, reused_ids = self._dedupe_spawn_batch(
-                parent_id, prepared, label_to_id)
-            self._last_spawn_reused = len(reused_ids)
-            prepared = self._anchor_replanned_parts(parent_id, prepared)  # PATCH 63
-
-            # Admission: the batch is cut to the largest k whose reservation
-            # fits (queued overflow included -- it is reserved now, spawned
-            # later). The rest is dropped, not bundled, and the decomposer is
-            # told. Not even one fitting sends it down the DIE path.
-            spawner = self.colony.get_agent(parent_id) if parent_id else None
-            if spawner is not None and prepared:
-                admitted = self._admit_spawn_batch(
-                    spawner.task_id, [sub.get("role") for sub, _, _ in prepared])
-                if admitted == 0:
-                    self._refuse_spawn_for_budget(parent_id, spawner)
-                    return False
-                if admitted < len(prepared):
-                    self._tell_parent_about_dropped_subtasks(
-                        parent_id, [d for _, d, _ in prepared[admitted:]])
-                    for _, _, dropped_id in prepared[admitted:]:
-                        self._gate_description_embeddings.pop(dropped_id, None)
-                    prepared = prepared[:admitted]
-            admitted_ids = {task_id for _, _, task_id in prepared} | reused_ids
-
-            # Fan-out cap: resolved against the FULL original batch's labels
-            # above (so an item past the cap can still be a valid dependency
-            # target/source), but only the first `cap` are spawned now --
-            # the rest are queued (see pending_overflow's docstring in
-            # __init__) instead of force-merged into one oversized child.
-            if cap is not None and len(prepared) > cap:
-                print(
-                    f"  [handle_spawn] batch of {len(prepared)} subtasks "
-                    f"from a generation-{parent_node.generation} decomposer "
-                    f"exceeds the fan-out cap ({cap}) -- spawning the first "
-                    f"{cap} now and queueing the remaining "
-                    f"{len(prepared) - cap} to spawn one at a time as this "
-                    f"decomposer's other children complete, instead of "
-                    f"bundling them into one child that's reliably too "
-                    f"large for a single agent."
-                )
-
-            for i, (sub, description, task_id) in enumerate(prepared):
-                if "dependencies" in sub:
-                    deps_raw = sub.get("dependencies") or []
-                elif i > 0:
-                    print(
-                        f"  [handle_spawn] subtask '{description[:60]}...' "
-                        f"omitted the required 'dependencies' field -- "
-                        f"falling back to sequential-default (depends on "
-                        f"the previous subtask in this batch)."
-                    )
-                    # PATCH 44: the previous DECOMPOSER item in the final
-                    # batch, by task id. The positional label str(i - 1)
-                    # names the decomposer's ORIGINAL position, which no
-                    # longer lines up once a request part is put first or a
-                    # gate dropped an earlier item -- it then named the task
-                    # itself and left it pending forever.
-                    prev = next((tid for s, _, tid in reversed(prepared[:i])
-                                 if not s.get("_request_part")), None)
-                    if prev is not None:
-                        label_to_id.setdefault(prev, prev)
-                    deps_raw = [prev] if prev is not None else []
-                else:
-                    deps_raw = []
-
-                resolved_deps = []
-                for dep in deps_raw:
-                    dep_id = label_to_id.get(str(dep))
-                    if dep_id is None:
-                        # FIX: a dependency label can arrive slightly mangled
-                        # relative to how it was declared (e.g.
-                        # "__coating_thicknes__" vs "__coating_thickness__").
-                        # strip_chars="" here deliberately -- unlike an
-                        # action/role/tool name, underscores in a label are
-                        # part of its identity, not LLM decoration, so both
-                        # sides are normalized (whitespace + casefold only)
-                        # and compared as-is rather than trimmed.
-                        normalized_dep = normalize_identifier(
-                            str(dep), list(label_to_id.keys()), cutoff=0.75, strip_chars=""
-                        )
-                        if normalized_dep:
-                            dep_id = label_to_id.get(normalized_dep)
-                    if dep_id and dep_id not in admitted_ids:
-                        # Its target was dropped (by admission, or as off-topic
-                        # by the derived-subtask guard) and will never exist;
-                        # waiting on it would leave this task pending.
-                        print(
-                            f"  [admission] subtask '{description[:60]}...' "
-                            f"depended on a subtask that was dropped -- "
-                            f"dependency removed."
-                        )
-                    elif dep_id:
-                        resolved_deps.append(dep_id)
-                    else:
-                        print(
-                            f"Warning: subtask '{description[:60]}...' lists "
-                            f"dependency '{dep}' which doesn't match any "
-                            f"label/index in this SPAWN batch -- dropped."
-                        )
-
-                spawn_kwargs = dict(
-                    description=description,
-                    role=sub.get("role", "worker"),
-                    parent_id=parent_id,
-                    dependencies=resolved_deps,
-                    task_id=task_id,
-                    label=sub.get("label"),
-                )
-                if cap is not None and i >= cap:
-                    # Queued rather than spawned now. NOTE (known edge case,
-                    # matching TaskGraph.add_task's own "depends on unknown
-                    # task_id" limitation): if this item depends on ANOTHER
-                    # still-queued overflow item rather than an
-                    # already-kept/spawned one, its in_degree will never
-                    # resolve until that sibling is drained first -- fine
-                    # for the common case this replaces (independent
-                    # overflow items), not handled for a genuine chain of
-                    # dependent overflow items.
-                    self.pending_overflow.setdefault(parent_id, []).append(spawn_kwargs)
-                else:
-                    self._spawn_child_task(**spawn_kwargs)
+        if not isinstance(subtasks, (list, tuple)):
+            print(f"Warning: Spawn request ignored due to non-list subtasks payload ({type(subtasks).__name__}).")
             return True
 
-        # Single-subtask case.
-        description = payload.get("task_id") or payload.get("description")
-        role = payload.get("role", "worker")
-        role = self._enforce_child_role(role, parent_id)
+        parent_node = self.colony.get_agent(parent_id) if parent_id else None
+        cap = None
+        if parent_node is not None and parent_node.role == "decomposer":
+            cap = (
+                self.MAX_SUBTASKS_ROOT if parent_node.generation == 0
+                else self.MAX_SUBTASKS_NON_ROOT
+            )
 
-        if not description:
-            print("Warning: Spawn request ignored due to missing task description in payload.")
+        prepared = []
+        originals = []
+        label_to_id = {}
+        for i, sub in enumerate(subtasks):
+            if not isinstance(sub, dict):
+                print(f"Warning: subtask entry at index {i} is not a dict ({sub!r}), skipping.")
+                continue
+            sub = self._normalize_subtask_keys(sub)
+            description = sub.get("task", sub.get("description", ""))
+            if not isinstance(description, str) or not description.strip():
+                print("Warning: subtask entry missing non-empty string 'task'/'description', skipping.")
+                continue
+            original_description = description
+            description = self._plain_subtask_description(description)
+            sub["role"] = self._enforce_child_role(sub.get("role") or "worker", parent_id)
+            task_id = self._generate_task_id()
+            label = sub.get("label")
+            label_to_id[str(i)] = task_id  # positional reference always works
+            if label:
+                label_to_id[str(label)] = task_id
+            prepared.append((sub, description, task_id))
+            originals.append(original_description)
+
+        if not prepared:
             return True
 
-        original_description = description
-        description = self._plain_subtask_description(description)
-        # A lone subtask that fails the overlap check is the whole batch, so
-        # _screen_derived_subtask_batch rejects it outright; `dropped` is
-        # always empty here.
-        proceed, _ = self._screen_derived_subtask_batch(
-            event, [description], [original_description])
+        proceed, off_topic = self._screen_derived_subtask_batch(
+            event, [description for _, description, _ in prepared], originals
+        )
         if not proceed:
             return False
+        if off_topic:
+            self._drop_off_topic_subtasks(
+                parent_id, [prepared[i][1] for i in off_topic])
+            for i in off_topic:
+                self._gate_description_embeddings.pop(prepared[i][2], None)
+            prepared = [entry for i, entry in enumerate(prepared)
+                        if i not in set(off_topic)]
 
-        # PATCH 35. Same duplicate check as the batch path.
-        kept, reused_ids = self._dedupe_spawn_batch(
-            parent_id, [({}, description, self._generate_task_id())], {})
+        drifted = self._screen_goal_drift_batch(prepared)
+        if drifted:
+            self._drop_drifted_subtasks(
+                parent_id, [prepared[i][1] for i in drifted])
+            for i in drifted:
+                self._gate_description_embeddings.pop(prepared[i][2], None)
+            prepared = [entry for i, entry in enumerate(prepared)
+                        if i not in set(drifted)]
+
+        prepared = self._fill_uncovered_asks(parent_id, prepared, label_to_id)
+
+        prepared, reused_ids = self._dedupe_spawn_batch(
+            parent_id, prepared, label_to_id)
         self._last_spawn_reused = len(reused_ids)
-        if not kept:
-            return True
-        kept = self._anchor_replanned_parts(parent_id, kept)  # PATCH 63
+        prepared = self._anchor_replanned_parts(parent_id, prepared)  # PATCH 63
 
         spawner = self.colony.get_agent(parent_id) if parent_id else None
-        if spawner is not None and self._admit_spawn_batch(spawner.task_id, [role]) == 0:
-            self._refuse_spawn_for_budget(parent_id, spawner)
-            return False
+        if spawner is not None and prepared:
+            admitted = self._admit_spawn_batch(
+                spawner.task_id, [sub.get("role") for sub, _, _ in prepared])
+            if admitted == 0:
+                dropped_descs = [d for _, d, _ in prepared]
+                for _, _, dropped_id in prepared:
+                    self._gate_description_embeddings.pop(dropped_id, None)
+                self._refuse_spawn_for_budget(parent_id, spawner, dropped=dropped_descs)
+                return False
+            if admitted < len(prepared):
+                self._tell_parent_about_dropped_subtasks(
+                    parent_id, [d for _, d, _ in prepared[admitted:]])
+                for _, _, dropped_id in prepared[admitted:]:
+                    self._gate_description_embeddings.pop(dropped_id, None)
+                prepared = prepared[:admitted]
+        admitted_ids = {task_id for _, _, task_id in prepared} | reused_ids
 
-        self._spawn_child_task(
-            description=kept[0][1],
-            role=role,
-            parent_id=parent_id,
-            dependencies=payload.get("dependencies", []),
-            task_id=kept[0][2],
+        resolved_entries = self._resolve_batch_dependencies(
+            prepared, label_to_id, admitted_ids, parent_id
         )
+
+        resolved_entries = self._topo_sort_spawn_entries(resolved_entries)
+
+        if cap is not None and len(resolved_entries) > cap:
+            print(
+                f"  [handle_spawn] batch of {len(resolved_entries)} subtasks "
+                f"from a generation-{parent_node.generation} decomposer "
+                f"exceeds the fan-out cap ({cap}) -- spawning the first "
+                f"{cap} now and queueing the remaining "
+                f"{len(resolved_entries) - cap} to spawn one at a time as this "
+                f"decomposer's other children complete, instead of "
+                f"bundling them into one child that's reliably too "
+                f"large for a single agent."
+            )
+
+        for i, spawn_kwargs in enumerate(resolved_entries):
+            if cap is not None and i >= cap:
+                self.pending_overflow.setdefault(parent_id, []).append(spawn_kwargs)
+            else:
+                self._spawn_child_task(**spawn_kwargs)
         return True
+
+    def _resolve_batch_dependencies(self, prepared: list, label_to_id: dict,
+                                    admitted_ids: set, parent_id: Optional[str]) -> list:
+        resolved_entries = []
+        for i, (sub, description, task_id) in enumerate(prepared):
+            if "dependencies" in sub:
+                raw_deps = sub.get("dependencies")
+                if isinstance(raw_deps, str):
+                    deps_raw = [raw_deps] if raw_deps.strip() else []
+                elif isinstance(raw_deps, (list, tuple)):
+                    deps_raw = list(raw_deps)
+                else:
+                    deps_raw = []
+            elif i > 0:
+                print(
+                    f"  [handle_spawn] subtask '{description[:60]}...' "
+                    f"omitted the required 'dependencies' field -- "
+                    f"falling back to sequential-default (depends on "
+                    f"the previous subtask in this batch)."
+                )
+                prev = next((tid for s, _, tid in reversed(prepared[:i])
+                             if not s.get("_request_part")), None)
+                if prev is not None:
+                    label_to_id.setdefault(prev, prev)
+                deps_raw = [prev] if prev is not None else []
+            else:
+                deps_raw = []
+
+            resolved_deps = []
+            for dep in deps_raw:
+                if not isinstance(dep, (str, int)):
+                    continue
+                dep_key = str(dep).strip()
+                if not dep_key:
+                    continue
+                dep_id = label_to_id.get(dep_key)
+                if dep_id is None:
+                    normalized_dep = normalize_identifier(
+                        dep_key, list(label_to_id.keys()), cutoff=0.75, strip_chars=""
+                    )
+                    if normalized_dep:
+                        dep_id = label_to_id.get(normalized_dep)
+                if dep_id is None and dep_key in self.task_graph.tasks:
+                    dep_id = dep_key
+                    admitted_ids.add(dep_id)
+                if dep_id and dep_id == task_id:
+                    continue
+                if dep_id and dep_id not in admitted_ids:
+                    print(
+                        f"  [admission] subtask '{description[:60]}...' "
+                        f"depended on a subtask that was dropped -- "
+                        f"dependency removed."
+                    )
+                elif dep_id and dep_id not in resolved_deps:
+                    resolved_deps.append(dep_id)
+                elif not dep_id:
+                    print(
+                        f"Warning: subtask '{description[:60]}...' lists "
+                        f"dependency '{dep}' which doesn't match any "
+                        f"label/index in this SPAWN batch -- dropped."
+                    )
+
+            resolved_entries.append(dict(
+                description=description,
+                role=sub.get("role") or "worker",
+                parent_id=parent_id,
+                dependencies=resolved_deps,
+                task_id=task_id,
+                label=sub.get("label"),
+            ))
+        return resolved_entries
 
     def handle_parent_notification(self, event: Event):
         """
@@ -3755,6 +3838,8 @@ class Orchestrator:
                   f"result; still waiting on {len(still_open)} child task(s).")
             return
         live_parent.awaiting = None
+        if parent_node is not None:
+            parent_node.last_active = time.time()
 
     def _open_child_task_ids(self, parent_id: str) -> list:
         """Task ids still IN FLIGHT under this agent -- status 0 (pending) or
@@ -3907,7 +3992,12 @@ class Orchestrator:
                 continue
             label = str(row.get("label") or "").strip().lower()
             stems = content_stems(row["task"])
-            for later in rows[i + 1:]:
+            later_candidates = (
+                [r for j, r in enumerate(rows) if j != i]
+                if row.get("reused")
+                else rows[i + 1:]
+            )
+            for later in later_candidates:
                 if later["status"] != "completed":
                     continue
                 later_label = str(later.get("label") or "").strip().lower()
@@ -4295,6 +4385,8 @@ class Orchestrator:
                                                tool_output=self._clean_tool_output(tool_holder))
             figures_follow = (figures == [] and supplies_data and not estimates
                               and any(v > 10 for v in figure_values(str(result))))
+            tool_out_critique = self._tool_output_for_critique(
+                tool_holder, result, agent_id, task_id)
             verdict = ({"verdict": "warn", "tier": 2, "resubmission": True,
                         "reason": "identical REPORT resubmitted after a WARN"}
                        if previous_warned is not None and previous_warned == str(result)
@@ -4333,9 +4425,9 @@ class Orchestrator:
                 derivations_checked=derivations or None,
                 request_labels=request_labels,
                 # Evaluated only when decide is actually called.
-                tool_output=self._tool_output_for_critique(tool_holder, result,
-                                                           agent_id, task_id),
-                critique_check=((lambda reason: self._critique_unfounded(reason, result))
+                tool_output=tool_out_critique,
+                critique_check=((lambda reason, _tid=task_id, _to=tool_out_critique:
+                                 self._critique_unfounded(reason, result, task_id=_tid, tool_output=_to))
                                 if supplies_data else None),
                 # P3 (v2): what the output builds on, shown to the critique,
                 # and the code behind a printout (gate run T4-01 shipped a
@@ -4609,7 +4701,8 @@ class Orchestrator:
                   f"{spent} energy against a ceiling of {ceiling} -- result "
                   f"kept, flagged as completed over ceiling.")
 
-        self.task_graph.complete_task(task_id)
+        unblocked = self.task_graph.complete_task(task_id)
+        self._refresh_unblocked_agents(unblocked)
         self.colony.store_result(task_id, result)
 
         task_node = self.task_graph.tasks.get(task_id)
@@ -4622,6 +4715,7 @@ class Orchestrator:
         # still live (reserved VRAM 4.8 -> 6.3 GB). Not _retire_agent: that
         # writes a failure ghost and unregisters the agent, which is for an
         # agent that died. The colony registry keeps it for the ledger.
+        self.last_warned_report.pop(agent_id, None)
         finished = self.live_agents.pop(agent_id, None)
         if finished is not None:
             finished.KV_Cache = None
@@ -4674,10 +4768,10 @@ class Orchestrator:
         parent_id = getattr(agent_node, 'parent_id', None) if agent_node else None
 
         # This child just genuinely completed -- a real fan-out slot under
-        # its decomposer parent opened up (unlike _kill_and_respawn, which
-        # reuses the same task_id/slot). Drain one queued overflow subtask
-        # into it, if that parent has any waiting.
-        self._drain_pending_overflow(parent_id)
+        # its direct decomposer parent opened up. Drain one queued overflow
+        # subtask into it only when this task was its direct child.
+        if self._is_direct_child_of_parent(task_node, parent_id):
+            self._drain_pending_overflow(parent_id)
         self._notify_borrowers(task_id, result)
 
         if agent_node and parent_id:
@@ -4737,7 +4831,7 @@ class Orchestrator:
         payload = event.payload
         agent_id = event.from_agent
         task_id = payload.get("task_id")
-        role = payload.get("role", "worker")
+        role = payload.get("role") or "worker"
         parent_id = payload.get("parent_id")
         verdict = payload.get("judge_verdict")
         if payload.get("tool_cap_fallback"):
@@ -4799,26 +4893,10 @@ class Orchestrator:
                 print(f"  [depth] {agent_id} (generation {dead_generation}) said "
                       f"TASK TOO LARGE at the depth cap -- respawning as an "
                       f"executor, not converting.")
-        if (verdict is None and role == "executor" and not too_deep
-                and die_text.startswith("TASK TOO LARGE:")):
-            if task_id and not self._admit_conversion(task_id):
-                # No budget to decompose: the executor's DIE stands, and the
-                # parent gets whatever it left instead of a re-plan.
-                print(f"Agent {agent_id} reported its task as too large, but the "
-                      f"uncommitted budget cannot fund decomposing it -- closing "
-                      f"the task instead of converting.")
-                self._retire_agent(agent_id, task_id, verdict)
-                self._write_cache_outcome(self.task_graph.tasks.get(task_id), task_id, None, "die")
-                self._abandon_task(
-                    task_id, parent_id, agent_id, self.respawn_counts.get(task_id, 0),
-                    reason=("it was too large for one agent and there was not "
-                            "enough uncommitted energy to decompose it further"),
-                    reason_label="admission",
-                )
-                return
-            print(f"Agent {agent_id} reported its task as too large -- "
-                  f"respawning as a decomposer for the same task instead of an executor.")
-            role = "decomposer"
+        converting_to_decomposer = (
+            verdict is None and role == "executor" and not too_deep
+            and die_text.startswith("TASK TOO LARGE:")
+        )
 
         count_attempt = True
         if payload.get("derived_subtask_rejection") and task_id:
@@ -4829,7 +4907,8 @@ class Orchestrator:
                 count_attempt = False
 
         self._kill_and_respawn(agent_id, task_id, role, parent_id, verdict=verdict,
-                               count_attempt=count_attempt)
+                               count_attempt=count_attempt,
+                               converting_to_decomposer=converting_to_decomposer)
 
     def _drop_unverified_judge_equations(self, reason, report):
         """PATCH 74. (reason without its unverified equations, number dropped).
@@ -4862,6 +4941,7 @@ class Orchestrator:
         Returns the ghost context, which only the respawn path uses.
         """
         live_agent = self.live_agents.pop(agent_id, None)
+        self.last_warned_report.pop(agent_id, None)
 
         # Overflow queued under this agent dies with it. It is keyed by
         # agent_id, so nothing else ever consumes it: a respawn on the same
@@ -4872,7 +4952,8 @@ class Orchestrator:
         if dropped:
             print(f"  [admission] {agent_id} retired with {len(dropped)} queued "
                   f"overflow subtask(s) -- dropped, releasing their reservation.")
-            for _ in dropped:
+            for item in dropped:
+                self._gate_description_embeddings.pop(item.get("task_id"), None)
                 self.colony.record_verdict("overflow_dropped_parent_retired")
 
         if self.memory_store is not None:
@@ -4971,7 +5052,8 @@ class Orchestrator:
 
     def _kill_and_respawn(self, agent_id: str, task_id: Optional[str], role: str,
                            parent_id: Optional[str], verdict: Optional[Dict[str, Any]] = None,
-                           count_attempt: bool = True):
+                           count_attempt: bool = True,
+                           converting_to_decomposer: bool = False):
         """
         Shared kill/ghost/respawn path used by both a self-reported DIE
         (handle_failure) and a judge-triggered EXECUTE (handle_completion).
@@ -5029,25 +5111,15 @@ class Orchestrator:
                 print(f"Success cache hit for task {task_id} -- skipping respawn "
                       f"(donor {cached.get('task_id')}, score "
                       f"{getattr(lookup, 'hit_score', 0.0):.2f}).")
-                self.task_graph.complete_task(task_id)
+                unblocked = self.task_graph.complete_task(task_id)
+                self._refresh_unblocked_agents(unblocked)
                 cached_result = cached.get("result")
                 self.colony.store_result(task_id, cached_result)
                 task_node.result = cached_result
                 self._thread_results_to_unblocked_dependents(task_node)
 
-                # FIX (#3, silent-stall bug): this branch previously marked
-                # the task complete and stored the result but never pushed
-                # parent_notification, unlike handle_completion's normal
-                # success path. If this child was the only (or last) thing
-                # a parent was `awaiting`, the parent never resumed -- and
-                # since awaiting agents are exempt from the deadlock
-                # watchdog, nothing else caught it either. Mirrors the
-                # normal-path notification exactly.
-                # A completion frees a fan-out slot on this path too. Without
-                # the drain, a queued overflow subtask was never started --
-                # and since queued subtasks count as unfinished children in
-                # _open_child_task_ids, the parent then waited forever.
-                self._drain_pending_overflow(parent_id)
+                if self._is_direct_child_of_parent(task_node, parent_id):
+                    self._drain_pending_overflow(parent_id)
                 self._notify_borrowers(task_id, cached_result)
                 if parent_id:
                     self.messenger.push_event(
@@ -5085,12 +5157,37 @@ class Orchestrator:
             )
             return
 
+        # A2: run TASK TOO LARGE conversion admission only after cache, attempt cap,
+        # and pre-conversion ceiling gates have passed.
+        saved_conv_res = None
+        if converting_to_decomposer and task_id:
+            res_obj = self._reservation(task_id)
+            saved_conv_res = (
+                res_obj.kind, res_obj.k, res_obj.spawned, res_obj.sunk, res_obj.conv_sunk
+            )
+            if not self._admit_conversion(task_id):
+                print(f"Agent {agent_id} reported its task as too large, but the "
+                      f"uncommitted budget cannot fund decomposing it -- closing "
+                      f"the task instead of converting.")
+                self._abandon_task(
+                    task_id, parent_id, agent_id, attempts,
+                    reason=("it was too large for one agent and there was not "
+                            "enough uncommitted energy to decompose it further"),
+                    reason_label="admission",
+                )
+                return
+            print(f"Agent {agent_id} reported its task as too large -- "
+                  f"respawning as a decomposer for the same task instead of an executor.")
+            role = "decomposer"
+
         # PATCH 33: ghost read-back, measure-only. Counted once per respawn,
         # here where the respawn is certain to be attempted (cache hits and
         # abandonments above return first). ghost_context is not touched.
         if self.memory_store is not None and task_node is not None:
             self._measure_ghost_lessons(agent_id, task_id, task_node)
 
+        prev_desc = task_node.description if task_node is not None else None
+        prev_emb = task_node.description_embedding if task_node is not None else None
         if count_attempt and role != "decomposer":
             self._anchor_task_to_request(task_node, "retry after a failed attempt")  # PATCH 63
         if count_attempt:
@@ -5104,13 +5201,25 @@ class Orchestrator:
                   f"{self.MAX_DERIVED_REJECTIONS}; not counted as a task attempt).")
         if self.spawn_agent(role=role, task_id=task_id, parent_id=parent_id,
                             ghost_context=ghost_context) is None:
-            # No energy for the replacement. The old agent is already gone,
-            # so the task sat at "running" with no agent: never ticked, never
-            # finished, and its parent was never told. Energy does not come
-            # back, so close it now with whatever the earlier attempts left.
+            if count_attempt:
+                if attempts == 0:
+                    self.respawn_counts.pop(task_id, None)
+                else:
+                    self.respawn_counts[task_id] = attempts
+            if task_node is not None:
+                task_node.description = prev_desc
+                task_node.description_embedding = prev_emb
+            if saved_conv_res is not None:
+                res_obj.kind, res_obj.k, res_obj.spawned, res_obj.sunk, res_obj.conv_sunk = saved_conv_res
+                self._admitted_conversions.discard(task_id)
+            refusal = getattr(self, "_last_spawn_refusal_reason", None)
+            if refusal == "admission":
+                reason_text = "the colony had no uncommitted budget to respawn an agent for it"
+            else:
+                reason_text = "the colony had no energy left to respawn an agent for it"
             self._abandon_task(
                 task_id, parent_id, agent_id, attempts,
-                reason="the colony had no energy left to respawn an agent for it",
+                reason=reason_text,
                 reason_label="no energy to respawn",
             )
 
@@ -5130,7 +5239,7 @@ class Orchestrator:
                  if task is not None and task.agent_id else None)
         role = (getattr(agent, "role", None)
                 or getattr(task, "required_role", None) or "executor")
-        if task_id == self.root_task_id:
+        if task_id == self.root_task_id and self.root_role != "executor" and role != "executor":
             kind = "root"
         elif role == "decomposer":
             kind = "decomposer"
@@ -5216,9 +5325,10 @@ class Orchestrator:
         the parent's reservation is re-priced at that k."""
         res = self._reservation(parent_task_id)
         saved = (res.k, res.spawned)
+        base_k = saved[0] if saved[1] else 0
         extras = [self._new_task_reservation(self._reservation_kind(r)) for r in child_roles]
         for k in range(len(child_roles), 0, -1):
-            res.k, res.spawned = k, True
+            res.k, res.spawned = base_k + k, True
             if self._admits(sum(extras[:k])):
                 return k
         res.k, res.spawned = saved
@@ -5270,6 +5380,8 @@ class Orchestrator:
             "ledger": dict(self.colony.energy_ledger),
             "tasks": self.run_trace.get("task_energy", []),
         }
+        if getattr(self, "item_id", None) is not None:
+            line["item_id"] = self.item_id
         try:
             with open(self.energy_trace_path, "a", encoding="utf-8") as f:
                 f.write(json.dumps(line) + "\n")
@@ -5293,19 +5405,27 @@ class Orchestrator:
         self.colony.record_verdict("admission_conversion_refused")
         return False
 
-    def _refuse_spawn_for_budget(self, parent_id: str, spawner) -> None:
+    def _refuse_spawn_for_budget(self, parent_id: str, spawner, dropped: Optional[list] = None) -> None:
         """Not even one child fits. Handled exactly like a batch whose
         children could not be started for lack of energy: a decomposer with
-        finished children is released to REPORT them, one without goes down
-        the DIE path (where respawn admission decides whether anything more
-        is spent on the task)."""
+        finished children is released to REPORT them, one with open children is
+        notified and has spawn_closed set, and one without goes down the DIE
+        path (where respawn admission decides whether anything more is spent on the task)."""
         print(f"  [admission] {parent_id}'s SPAWN refused: not one subtask fits "
               f"the uncommitted budget (committed "
               f"{self.committed_energy():.0f} against a limit of "
               f"{self.colony.starting_budget - self.ADMISSION_FLOOR}: budget "
               f"{self.colony.starting_budget} minus the {self.ADMISSION_FLOOR} floor).")
         self.colony.record_verdict("admission_spawn_refused")
-        if self.live_agents.get(parent_id) is not None:
+        live_parent = self.live_agents.get(parent_id)
+        if live_parent is not None:
+            if self._open_child_task_ids(parent_id):
+                if dropped:
+                    self._tell_parent_about_dropped_subtasks(parent_id, dropped)
+                if hasattr(live_parent, "spawn_closed") and not live_parent.spawn_closed:
+                    live_parent.spawn_closed = True
+                    self.colony.record_verdict("spawn_closed_no_energy")
+                return
             self._release_spawner_if_nothing_started(parent_id, out_of_energy=True)
             return
         spawner.fail_reason = ("SPAWN refused: the colony has no uncommitted "
@@ -5390,7 +5510,9 @@ class Orchestrator:
         Returns True if the task was abandoned (the caller must stop
         touching this agent).
         """
-        if not task_id or task_id in self.abandoned_tasks:
+        if not task_id or task_id in getattr(self, "abandoned_tasks", ()):
+            return False
+        if getattr(self, "task_graph", None) is None or getattr(self, "colony", None) is None:
             return False
         task_node = self.task_graph.tasks.get(task_id)
         if task_node is None or task_node.status != 1:
@@ -5516,7 +5638,8 @@ class Orchestrator:
         # A freed fan-out slot is a freed slot whether the child succeeded or
         # was abandoned -- otherwise a decomposer's queued overflow never
         # spawns at all once one of its children dies permanently.
-        self._drain_pending_overflow(parent_id)
+        if self._is_direct_child_of_parent(task_node, parent_id):
+            self._drain_pending_overflow(parent_id)
         self._notify_borrowers(task_id, abandoned_result)
 
         if parent_id:
@@ -5584,6 +5707,18 @@ class Orchestrator:
         agent_id = event.from_agent
         live_agent = self.live_agents.get(agent_id)
         colony = getattr(self, "colony", None)
+        if not getattr(self, "tools_enabled", True):
+            tool_name = event.payload.get("tool_name")
+            print(f"REJECT (tool_policy=forbidden) on {agent_id}: tools disabled for this run.")
+            if colony is not None:
+                colony.record_verdict("tool_refused_disabled")
+            if live_agent is not None:
+                live_agent.fail_reason = (
+                    f"TOOL is disabled for this run (tool_policy=forbidden; requested '{tool_name}'). "
+                    f"Solve without calling tools and REPORT/DIE."
+                )
+                self._bump_non_terminal_cycle(live_agent, refresh_active=False)
+            return False
         record = colony.get_agent(agent_id) if colony is not None and agent_id else None
         role = live_agent.role if live_agent is not None else getattr(record, "role", None)
         # Orchestrator-originated requests have no agent record to check.
@@ -5599,6 +5734,7 @@ class Orchestrator:
                 f"but a {role} never calls tools -- it SPAWNs the work to "
                 f"executors. SPAWN a subtask for it, or REPORT/DIE."
             )
+            self._bump_non_terminal_cycle(live_agent, refresh_active=False)
         return False
 
     # A tool round's cost is the think round that reads its result, billed
@@ -5638,12 +5774,14 @@ class Orchestrator:
 
         print(f"Executing tool '{tool_name}' for agent {agent_id}...")
 
+        self.tool_calls_executed = getattr(self, "tool_calls_executed", 0) + 1
         result = ToolRegistry.execute(tool_name, args, domain=domain, agent_id=agent_id)
 
-        output_type = "text"
-        if tool_name == "run_code":
+        canon_tool = normalize_identifier(tool_name, TOOL_ALLOWLIST, cutoff=0.75) or tool_name
+        output_type = "tool_result" if isinstance(result, dict) else "text"
+        if canon_tool == "run_code":
             output_type = "code_result"
-        elif tool_name == "verify_math":
+        elif canon_tool == "verify_math":
             output_type = "math_result"
 
         fast_result = {"pass": True, "error": None}
@@ -5672,26 +5810,20 @@ class Orchestrator:
             # skips above never ran, so its code must not sit beside the
             # earlier printout the critique sees.
             live_agent.last_tool_args = args
+            prev_len = len(getattr(live_agent, "thought_process", "") or "")
             live_agent.receive_tool_result(tool_name, summary, success)
-
-        self.messenger.push_event(
-            "tool_response",
-            "orchestrator",
-            {"agent_id": agent_id, "result": result, "tool_name": tool_name}
-        )
+            added_chars = max(0, len(getattr(live_agent, "thought_process", "") or "") - prev_len)
+            colony = getattr(self, "colony", None)
+            if added_chars > 0 and colony is not None:
+                tool_inj_cost = max(1, added_chars // 100)
+                colony.debit_energy(agent_id, tool_inj_cost, category="tool_injection")
+                if hasattr(self, "task_energy_ceiling"):
+                    self._enforce_task_energy_ceiling(
+                        agent_id, getattr(live_agent, "task_id", None))
 
     def merge_agents(self):
-        """MERGE: Consolidation mechanism to survive low-energy bottlenecks."""
-        print("System strain detected! Consolidating idle / overlapping agents...")
-        culled_ids = self.colony.consolidate_idle_agents()
-
-        for agent_id in culled_ids:
-            live_agent = self.live_agents.pop(agent_id, None)
-            if live_agent is not None:
-                live_agent.KV_Cache = None
-                live_agent.last_hidden_state = None
-
-        print(f"Consolidated {len(culled_ids)} idle agents and reclaimed energy.")
+        """MERGE: Consolidation placeholder (no-op until redesigned with TaskGraph)."""
+        return []
 
     def handle_deadlock(self):
         """
@@ -5699,12 +5831,12 @@ class Orchestrator:
         """
         ready_tasks = self.task_graph.get_ready_tasks()
         root_task = self.task_graph.tasks.get(self.root_task_id)
-        root_incomplete = root_task is not None and root_task.status != 2
+        root_incomplete = root_task is not None and root_task.status not in (2, 3)
 
         if self.messenger.peek() == 0 and len(ready_tasks) == 0 and root_incomplete:
             now = time.time()
             running_tasks = [t for t in self.task_graph.tasks.values() if t.status == 1]
-            
+
             active_agents = []
             stuck_agents = []
 
@@ -5735,21 +5867,12 @@ class Orchestrator:
 
             if stuck_agents:
                 for agent, task in stuck_agents:
+                    silence = now - agent.last_active
                     print(f"Deadlock Watchdog: Agent {agent.agent_id} on Task {task.task_id} "
-                          f"is non-responsive for {now - agent.last_active:.2f}s. Forcing respawn.")
-                    # FIX (#2, wrong-agent-killed bug): this previously
-                    # pushed with from_agent="orchestrator" and put the real
-                    # target in payload["agent_id"] -- but handle_failure
-                    # reads its target from event.from_agent, not from the
-                    # payload. That meant the watchdog was always calling
-                    # _kill_and_respawn("orchestrator", ...): a no-op pop/
-                    # unregister (nothing registered under that id), so the
-                    # actually-stuck agent was never removed from
-                    # live_agents/the colony, and a duplicate agent got
-                    # spawned onto the same task alongside it. Setting
-                    # from_agent to the real agent id matches the
-                    # self-reported-DIE convention handle_failure already
-                    # expects.
+                          f"is non-responsive for {silence:.2f}s. Forcing respawn.")
+                    agent.fail_reason = (
+                        f"Deadlock watchdog: agent non-responsive for {silence:.1f}s"
+                    )
                     self.messenger.push_event(
                         "failure_request",
                         agent.agent_id,
@@ -5761,15 +5884,70 @@ class Orchestrator:
                     )
             else:
                 pending_unassigned_tasks = [
-                    t for t in self.task_graph.tasks.values() 
-                    if t.status == 0 and t.agent_id is None
+                    t for t in self.task_graph.tasks.values()
+                    if t.status == 0 and t.agent_id is None and t.in_degree == 0
                 ]
                 if pending_unassigned_tasks:
                     print(f"Deadlock Watchdog: Recovered {len(pending_unassigned_tasks)} unassigned pending tasks. Spawning workers...")
                     for task in pending_unassigned_tasks:
-                        self.spawn_agent(role=task.required_role, task_id=task.task_id)
-                else:
-                    print("Deadlock Watchdog: System is stable. No actionable stalls detected.")
+                        pid = self._parent_agent_id_for_task(task)
+                        ghost_ctx = self._child_ghost_context(task.dependencies)
+                        if self.spawn_agent(role=task.required_role, task_id=task.task_id,
+                                            parent_id=pid, ghost_context=ghost_ctx) is None:
+                            self._close_unstartable_child(task.task_id, pid)
+                    return
+
+                unstuck_parents = []
+                for aid, live in list(self.live_agents.items()):
+                    if getattr(live, "awaiting", None) == "children" and not self._open_child_task_ids(aid):
+                        live.awaiting = None
+                        ag = self.colony.get_agent(aid)
+                        if ag is not None:
+                            ag.last_active = now
+                        unstuck_parents.append(aid)
+                if unstuck_parents:
+                    print(f"Deadlock Watchdog: Cleared stale awaiting gate on parent(s) {unstuck_parents} with no open children.")
+                    return
+
+                if self.pending_overflow:
+                    drained = False
+                    for pid in list(self.pending_overflow.keys()):
+                        if pid not in self.live_agents:
+                            dropped = self.pending_overflow.pop(pid, None) or ()
+                            for item in dropped:
+                                self._gate_description_embeddings.pop(item.get("task_id"), None)
+                        else:
+                            self._drain_pending_overflow(pid)
+                            drained = True
+                            break
+                    if drained or not self.pending_overflow:
+                        print("Deadlock Watchdog: Advanced stalled pending_overflow queue.")
+                        return
+
+                blocked_pending = [
+                    t for t in self.task_graph.tasks.values()
+                    if t.status == 0 and t.in_degree > 0
+                ]
+                if blocked_pending:
+                    print(f"Deadlock Watchdog: Abandoning {len(blocked_pending)} permanently blocked task(s) with unsatisfied dependencies.")
+                    for task in blocked_pending:
+                        if task.status != 0 or task.in_degree <= 0:
+                            continue
+                        pid = self._parent_agent_id_for_task(task)
+                        aid = task.agent_id
+                        if aid:
+                            self._retire_agent(aid, task.task_id)
+                        self._abandon_task(
+                            task.task_id,
+                            pid,
+                            aid or "orchestrator",
+                            self.respawn_counts.get(task.task_id, 0),
+                            reason="task remained permanently blocked with unsatisfied dependencies",
+                            reason_label="deadlock",
+                        )
+                    return
+
+                print("Deadlock Watchdog: System is stable. No actionable stalls detected.")
 
     def tick(self) -> bool:
         """Processes a single heartbeat of the orchestrator loop."""
@@ -5793,8 +5971,6 @@ class Orchestrator:
         if status == "death":
             print(f"Critical failure. Colony energy depleted ({rem_energy} remaining).")
             return False
-        elif status == "stressed":
-            self.merge_agents()
 
         self.handle_deadlock()
 
@@ -6123,7 +6299,10 @@ class Orchestrator:
                 for task_id, spent in sorted(task_energy.items(), key=lambda kv: -kv[1])[:10]:
                     task = self.task_graph.tasks.get(task_id)
                     status = task.status if task is not None else "?"
-                    agents = 1 + respawns.get(task_id, 0)
+                    agents = max(
+                        1 + respawns.get(task_id, 0),
+                        getattr(self.task_reservations.get(task_id), "attempts", 0),
+                    )
                     # OVER is expected on a task the ceiling stopped: the
                     # check runs after a cycle's energy is debited, so a task
                     # always crosses the line before it can be caught -- by
@@ -6287,7 +6466,8 @@ class Orchestrator:
             kept, artifact_reasons = trim_artifact_tail(
                 kept, allow_code=bool(raw_text) and asks_for_software(raw_text))
             for artifact in artifact_reasons:
-                self.colony.record_verdict(self._ARTIFACT_VERDICTS[artifact])
+                self.colony.record_verdict(
+                    self._ARTIFACT_VERDICTS.get(artifact, f"final_answer_artifact_{artifact}"))
             reasons += artifact_reasons
         # The walk-back again, now that something was cut. It used to run
         # only on the raw decode, before any cut, and a cut can end the text
@@ -6507,8 +6687,14 @@ class Orchestrator:
             if partial_results:
                 goal_text = self._synthesis_problem_text()
                 try:
-                    not_completed = self.synthesizer.collect_not_completed(
-                        self.task_graph, set(self._unanswered_abandoned()), partial_results)
+                    abandoned = set(self._unanswered_abandoned())
+                    try:
+                        not_completed = self.synthesizer.collect_not_completed(
+                            self.task_graph, abandoned, partial_results,
+                            root_task_id=self.root_task_id)
+                    except TypeError:
+                        not_completed = self.synthesizer.collect_not_completed(
+                            self.task_graph, abandoned, partial_results)
                     best_result = self.synthesizer.format_output(
                         partial_results, goal_text, not_completed=not_completed)
                     synthesized = partial_synthesis = True
@@ -6522,20 +6708,29 @@ class Orchestrator:
             # was not accepted.
             best_result = getattr(self, "last_partial_result", {}).get(self.root_task_id)
 
-        if not best_result and root_task:
+        if not best_result and root_task and not (
+                self.root_role == "executor" and self.root_task_id in self.abandoned_tasks):
             best_result = getattr(root_task, 'result', None)
 
         if not best_result:
             if not is_successful:
                 rem_energy = self._check_energy()
-                best_result = (
-                    f"The colony was unable to produce any completed subtask "
-                    f"before exhausting its energy budget (remaining: "
-                    f"{rem_energy}). No partial result is available to "
-                    f"synthesize. Consider increasing the energy budget or "
-                    f"breaking the problem into a more explicit, narrower "
-                    f"prompt."
-                )
+                if self.hit_tick_ceiling:
+                    best_result = (
+                        f"The colony reached the {self.MAX_TICKS}-tick ceiling with no "
+                        f"completed subtask available to synthesize (remaining energy: "
+                        f"{rem_energy}). Consider increasing MAX_TICKS or simplifying "
+                        f"the prompt."
+                    )
+                else:
+                    best_result = (
+                        f"The colony was unable to produce any completed subtask "
+                        f"before exhausting its energy budget (remaining: "
+                        f"{rem_energy}). No partial result is available to "
+                        f"synthesize. Consider increasing the energy budget or "
+                        f"breaking the problem into a more explicit, narrower "
+                        f"prompt."
+                    )
             else:
                 best_result = self.colony.results
 
@@ -6553,11 +6748,22 @@ class Orchestrator:
 
     def _all_parts_answered(self):
         """PATCH 68/75/76. The request's parts when it has at least two and
-        every one has a completed root child, else an empty list."""
+        every one has a completed root child (including borrowed tasks), else []."""
         parts = request_asks((self.spec or {}).get("raw_text") or "")
-        done = {self._request_part_for(t.description, t.description_embedding)
-                for t in self.task_graph.tasks.values()
-                if t.status == 2 and t.parent_task_id == self.root_task_id}
+        root_children = [
+            t for t in self.task_graph.tasks.values()
+            if t.parent_task_id == self.root_task_id
+        ]
+        borrowed = [
+            self.task_graph.tasks[tid]
+            for tid in self.borrowed_tasks.get(self.root_task_id, [])
+            if tid in self.task_graph.tasks
+        ]
+        done = {
+            self._request_part_for(t.description, t.description_embedding)
+            for t in root_children + borrowed
+            if t.status == 2
+        }
         return parts if len(parts) >= 2 and set(parts) <= done else []
 
     def _root_gate_verdict(self, task_id):
@@ -6580,8 +6786,7 @@ class Orchestrator:
 
     # PATCH 69. An equation in the critique's own reasoning: "900 * 45 = 40,500".
     _ARITH_CLAIM_RE = re.compile(
-        r"\d[\d,]*(?:\.\d+)?\s*[x×*/+\-]\s*\(?\d[\d,]*(?:\.\d+)?\)?"
-        r"(?:\s*[x×*/+\-]\s*\(?\d[\d,]*(?:\.\d+)?\)?)*\s*=\s*(?:\$|₹|Rs\.?|INR)?\s*(\d[\d,]*(?:\.\d+)?)")
+        r"\(?\d[\d,]*(?:\.\d+)?(?:\s*[x×*/+\-]\s*\(?\d[\d,]*(?:\.\d+)?\)?)+\s*=\s*(?:\$|₹|Rs\.?|INR)?\s*(\d[\d,]*(?:\.\d+)?)")
 
     def _critique_disputes_arithmetic(self, reason, result):
         """PATCH 69. True when the critique's reason states its own
@@ -6654,7 +6859,13 @@ class Orchestrator:
         import operator
         ops = {ast.Add: operator.add, ast.Sub: operator.sub,
                ast.Mult: operator.mul, ast.Div: operator.truediv}
-        expr = lhs.replace(",", "").replace("×", "*").replace("x", "*").replace("X", "*")
+        expr = lhs.replace(",", "").replace("×", "*").replace("x", "*").replace("X", "*").strip()
+        while expr.count("(") > expr.count(")") and expr.startswith("("):
+            expr = expr[1:].strip()
+        while expr.count(")") > expr.count("(") and expr.endswith(")"):
+            expr = expr[:-1].strip()
+        if expr.count("(") != expr.count(")"):
+            return []
 
         def ev(node):
             if isinstance(node, ast.Constant) and type(node.value) in (int, float):
@@ -6666,7 +6877,7 @@ class Orchestrator:
             raise ValueError("not plain arithmetic")
 
         try:
-            tree = ast.parse(expr.strip(), mode="eval").body
+            tree = ast.parse(expr, mode="eval").body
         except (SyntaxError, ValueError):
             return []
         out = []
@@ -6696,7 +6907,15 @@ class Orchestrator:
     @staticmethod
     def _claim_matches(claimed, value):
         """PATCH 71. Whether a stated result matches a computed one."""
-        return abs(claimed - value) <= max(1.0, 0.005 * abs(value))
+        diff = abs(claimed - value)
+        if diff <= max(0.01, 0.005 * abs(value)):
+            return True
+        return (
+            abs(value) >= 10
+            and float(claimed).is_integer()
+            and not float(value).is_integer()
+            and diff <= 0.5
+        )
 
     def _arith_claims(self, text):
         """PATCH 71. (lhs, stated result, operands, computed values,
@@ -6719,7 +6938,7 @@ class Orchestrator:
             out.append((lhs, claimed, operands, values, percent))
         return out
 
-    def _critique_unfounded(self, reason, result):
+    def _critique_unfounded(self, reason, result, task_id: Optional[str] = None, tool_output: Optional[str] = None):
         """PATCH 71. A short note when a reject's stated ground is checkably
         false, else None: a wrong equation, or an operand over 10 not grounded
         nor one step from two grounded figures ("900*46" on 45 + 5). Two
@@ -6737,6 +6956,10 @@ class Orchestrator:
                         f"but {lhs} = {_format_figure(round(nearest, 2))}{unit}")
         grounded = (set(figure_values(str(result)))
                     | set(figure_values((self.spec or {}).get("raw_text") or "")))
+        if task_id:
+            grounded |= set(figure_values(self._grounding_for(task_id)))
+        if tool_output:
+            grounded |= set(figure_values(str(tool_output)))
         own = {c for _, c, _, _, _ in claims}  # "45 + 5 = 50" then "900 * 50"
         # Steps only between grounded figures: with its own results in, 46 is
         # 41400 / 900. 0 and 1 make every neighbour one step away (45 + 1).
@@ -6765,9 +6988,17 @@ class Orchestrator:
             return []
         # Root children only: a completed leaf ("plan day 1 meals") is a
         # piece of a part, not an answer to it.
+        root_completed = [
+            t for t in self.task_graph.tasks.values()
+            if t.status == 2 and t.parent_task_id == self.root_task_id
+        ]
+        root_completed.extend(
+            self.task_graph.tasks[tid]
+            for tid in self.borrowed_tasks.get(self.root_task_id, [])
+            if tid in self.task_graph.tasks and self.task_graph.tasks[tid].status == 2
+        )
         done = {self._request_part_for(t.description, t.description_embedding)
-                for t in self.task_graph.tasks.values()
-                if t.status == 2 and t.parent_task_id == self.root_task_id}
+                for t in root_completed}
         done.discard(None)
         out = []
         for tid in self.abandoned_tasks:
@@ -6791,13 +7022,17 @@ class Orchestrator:
         )
         if not completed:
             return answer
-        cause = (
-            "one or more subtasks were abandoned ("
-            + ", ".join(sorted(set(self.abandon_reasons.values())))
-            + ")"
-            if self.abandoned_tasks
-            else "the colony ran out of its energy budget"
-        )
+        unanswered = self._unanswered_abandoned()
+        if unanswered:
+            reasons = sorted({
+                self.abandon_reasons.get(tid, "attempt cap")
+                for tid in unanswered
+            })
+            cause = "one or more subtasks were abandoned (" + ", ".join(reasons) + ")"
+        elif self.hit_tick_ceiling:
+            cause = f"the colony hit its {self.MAX_TICKS}-tick ceiling"
+        else:
+            cause = "the colony ran out of its energy budget"
         below = ("are synthesized below" if synthesized
                  else "the answer below is the colony's own final report")
         self.colony.record_verdict("final_answer_partial_banner")
@@ -6816,6 +7051,7 @@ class Orchestrator:
         (an OOM, say) falls through to the colony with no plan -- an item
         recorded as an error would be skipped for good on resume."""
         self.resolved_by = "colony"
+        self.shared_plan = None
         try:
             result = self.thinker.solve(problem_spec)
         except Exception as e:
@@ -6842,6 +7078,7 @@ class Orchestrator:
         3. Terminates the cycle and retrieves results.
         """
         self.running = True
+        self.resolved_by = "colony"
         if self.thinker is not None:
             answer = self._think_first(problem_spec)
             if answer is not None:

@@ -6,21 +6,12 @@ spawned beside completed siblings has its closest-sibling cosine measured.
 PATCH 43: when the goal falls back to the request text, the budget's semantic
 gap is taken from the rejected goal drafts.
 """
-import importlib.machinery
-import importlib.util
 import os
 import sys
-import types
 
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-
-if importlib.util.find_spec("sentence_transformers") is None:
-    _stub = types.ModuleType("sentence_transformers")
-    _stub.__spec__ = importlib.machinery.ModuleSpec("sentence_transformers", None)
-    _stub.SentenceTransformer = object
-    sys.modules.setdefault("sentence_transformers", _stub)
 
 import judge as judge_mod
 from colony_state import AgentNode, ColonyState

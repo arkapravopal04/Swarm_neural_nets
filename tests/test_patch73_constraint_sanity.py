@@ -3,17 +3,6 @@
 A constraint over CONSTRAINT_MAX_WORDS words is dropped (and recorded) before
 the figure check, and counts against its draw when the greedy and sampled
 draws are compared."""
-import importlib.machinery
-import importlib.util
-import sys
-import types
-
-if importlib.util.find_spec("sentence_transformers") is None:
-    _stub = types.ModuleType("sentence_transformers")
-    _stub.__spec__ = importlib.machinery.ModuleSpec("sentence_transformers", None)
-    _stub.SentenceTransformer = object
-    sys.modules.setdefault("sentence_transformers", _stub)
-
 from problem_phaser import Problem_Phaser  # noqa: E402
 
 TRIP = ("A school is taking 45 students and 5 teachers on a 3-day trip with a budget "

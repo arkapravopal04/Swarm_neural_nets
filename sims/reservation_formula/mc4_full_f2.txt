@@ -1,15 +1,15 @@
 
 ### root completed   [full_n200_f2.0_implemented]
    config                     B=100   B=150   B=200   B=300   B=500   B=800  B=1500  B=3000
-   implemented (live code)      92%     98%     97%     98%    100%    100%    100%    100%
+   implemented (live code)      35%     72%     84%     96%     98%     98%     98%     98%
 
 ### useful = coverage if root completed else 0   [full_n200_f2.0_implemented]
    config                     B=100   B=150   B=200   B=300   B=500   B=800  B=1500  B=3000
-   implemented (live code)     0.08    0.19    0.29    0.52    0.76    0.79    0.79    0.79
+   implemented (live code)     0.08    0.20    0.31    0.54    0.77    0.80    0.80    0.80
 
 ### energy death   [full_n200_f2.0_implemented]
    config                     B=100   B=150   B=200   B=300   B=500   B=800  B=1500  B=3000
-   implemented (live code)       8%      2%      3%      2%      0%      0%      0%      0%
+   implemented (live code)       1%      0%      0%      0%      0%      0%      0%      0%
 
 ### root refused at bootstrap   [full_n200_f2.0_implemented]
    config                     B=100   B=150   B=200   B=300   B=500   B=800  B=1500  B=3000
@@ -17,7 +17,7 @@
 
 ### false ceiling kills per run (task would have succeeded)   [full_n200_f2.0_implemented]
    config                     B=100   B=150   B=200   B=300   B=500   B=800  B=1500  B=3000
-   implemented (live code)     0.00    0.00    0.01    0.01    0.02    0.03    0.03    0.03
+   implemented (live code)     0.00    0.00    0.00    0.00    0.00    0.00    0.00    0.00
 
 ### runs whose ROOT was false-killed   [full_n200_f2.0_implemented]
    config                     B=100   B=150   B=200   B=300   B=500   B=800  B=1500  B=3000
@@ -25,8 +25,8 @@
 
 ### energy spent on doomed tasks per run   [full_n200_f2.0_implemented]
    config                     B=100   B=150   B=200   B=300   B=500   B=800  B=1500  B=3000
-   implemented (live code)      3.3    10.6    13.8    23.2    47.7    57.1    57.1    57.1
+   implemented (live code)      2.8    10.4    14.7    23.9    49.1    56.5    56.5    56.5
 
 ### overspend past B per run   [full_n200_f2.0_implemented]
    config                     B=100   B=150   B=200   B=300   B=500   B=800  B=1500  B=3000
-   implemented (live code)      0.1     0.0     0.0     0.0     0.0     0.0     0.0     0.0
+   implemented (live code)      0.0     0.0     0.0     0.0     0.0     0.0     0.0     0.0

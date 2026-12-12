@@ -1,0 +1,14 @@
+[tool.pytest.ini_options]
+testpaths = ["tests", "sims/reservation_formula"]
+pythonpath = ["."]
+norecursedirs = [
+    "adapters",
+    "adapter",
+    "fine_tuned_params_v1",
+    "reasoning_benchmark",
+    "Claude outputs",
+    "latent",
+    ".git",
+    ".claude",
+    "__pycache__",
+]

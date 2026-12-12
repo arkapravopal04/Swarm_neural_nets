@@ -8,19 +8,8 @@ to domain*gap = 1.245; with the 3 extracted it must come out at 407. It is
 reproduced through estimate_complexity itself, with the domain and the goal /
 context vectors stubbed so that domain_mult * semantic_gap is the target.
 """
-import importlib.machinery
-import importlib.util
-import sys
-import types
-
 import numpy as np
 import pytest
-
-if importlib.util.find_spec("sentence_transformers") is None:
-    _stub = types.ModuleType("sentence_transformers")
-    _stub.__spec__ = importlib.machinery.ModuleSpec("sentence_transformers", None)
-    _stub.SentenceTransformer = object
-    sys.modules.setdefault("sentence_transformers", _stub)
 
 from problem_phaser import Problem_Phaser  # noqa: E402
 

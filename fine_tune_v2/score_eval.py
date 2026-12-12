@@ -43,8 +43,10 @@ How a row is read (every check uses the runtime's own code where one exists):
   answer rows) and the SPAWN checks for SPAWN rows.
 """
 import argparse
+import ast
 import collections
 import contextlib
+from fractions import Fraction
 import io
 import json
 import os
@@ -63,12 +65,12 @@ import families_single as FS  # noqa: E402
 import text_utils as tu  # noqa: E402
 from agent_node import (EMPTY_DECISION_PLACEHOLDER, Agent, _ActionPayloadStop,  # noqa: E402
                         may_spawn_decomposers)
+from build import load_tokenizer as load_tok  # noqa: E402
 from colony_state import AgentNode  # noqa: E402
 from event_queue import Messenger  # noqa: E402
 from render import PRODUCTION_ROLES, PRODUCTION_TOOLS  # noqa: E402
-from validate import _GoldModel, v2_figures_text, v3_arithmetic  # noqa: E402
+from validate import _GoldModel, _eval_arith_ast, v2_figures_text, v3_arithmetic  # noqa: E402
 
-TOKENIZER_DIR = os.path.join(ROOT, "fine_tuned_params_v1")
 ACTIONS = {"SPAWN", "TOOL", "REPORT", "DIE"}
 TOOL_KEYS = {"run_code": {"code_string"}, "verify_math": {"expression", "mode"}}
 # Classes whose gold is the executor's answer (REPORT) or its program (TOOL).
@@ -120,7 +122,7 @@ _SANDBOX_CACHE = {}
 
 
 def run_program(code, domain):
-    key = (code, domain)
+    key = ("run_code", code, domain)
     if key not in _SANDBOX_CACHE:
         from tools import ToolRegistry
         with contextlib.redirect_stdout(io.StringIO()):
@@ -128,6 +130,28 @@ def run_program(code, domain):
         out = str(r.get("data") or "").replace("\r\n", "\n").strip()
         _SANDBOX_CACHE[key] = (r.get("status") == "success", out)
     return _SANDBOX_CACHE[key]
+
+
+def run_tool(payload, domain):
+    """D6: execute run_code or verify_math in the runtime sandbox."""
+    if not isinstance(payload, dict):
+        return False, ""
+    tname = payload.get("tool_name")
+    args = payload.get("args") or {}
+    if tname == "run_code":
+        return run_program(args.get("code_string", ""), domain)
+    if tname == "verify_math":
+        expr = args.get("expression", "")
+        mode = args.get("mode", "")
+        key = ("verify_math", expr, mode, domain)
+        if key not in _SANDBOX_CACHE:
+            from tools import ToolRegistry
+            with contextlib.redirect_stdout(io.StringIO()):
+                r = ToolRegistry.execute("verify_math", {"expression": expr, "mode": mode}, domain=domain)
+            out = str(r.get("data") or "").replace("\r\n", "\n").strip()
+            _SANDBOX_CACHE[key] = (r.get("status") == "success", out)
+        return _SANDBOX_CACHE[key]
+    return False, ""
 
 
 def tool_ok(payload):
@@ -140,40 +164,77 @@ def tool_ok(payload):
 
 
 def _match_parts(gold, subs):
-    """Every gold part matched to its own child by task wording (greedy,
-    best overlap first, Jaccard >= 0.3), and no child left over."""
-    pairs = sorted(((len(_words(g["task"]) & _words(s["task"]))
-                     / max(1, len(_words(g["task"]) | _words(s["task"]))), i, j)
-                    for i, g in enumerate(gold) for j, s in enumerate(subs)), reverse=True)
-    used_g, used_s = set(), set()
-    for score, i, j in pairs:
-        if score >= 0.3 and i not in used_g and j not in used_s:
-            used_g.add(i)
+    """D3: optimal 1-to-1 matching maximizing asymmetric gold-word recall
+    (keeping 1-2 digit numbers) and requiring recall >= 0.4 on every pair.
+    Returns {gold_idx: sub_idx} or None if no valid bijection exists."""
+    n = len(gold)
+    if not n or n != len(subs):
+        return None
+    g_words = [_words(g["task"], keep_digits=True) for g in gold]
+    s_words = [_words(s["task"], keep_digits=True) for s in subs]
+    weights = [[None] * n for _ in range(n)]
+    for i in range(n):
+        gw = g_words[i]
+        for j in range(n):
+            sw = s_words[j]
+            inter = len(gw & sw)
+            recall = inter / max(1, len(gw))
+            if recall >= 0.4:
+                jaccard = inter / max(1, len(gw | sw))
+                weights[i][j] = (round(recall, 9), round(jaccard, 9))
+    if n <= 10:
+        # Exact max-weight bipartite matching over bitmasks of used sub indices.
+        dp = {0: ((0.0, 0.0), ())}
+        for i in range(n):
+            ndp = {}
+            for mask, ((r_sum, j_sum), assign) in dp.items():
+                for j in range(n):
+                    if (mask >> j) & 1 or weights[i][j] is None:
+                        continue
+                    nmask = mask | (1 << j)
+                    score = (r_sum + weights[i][j][0], j_sum + weights[i][j][1])
+                    prev = ndp.get(nmask)
+                    if prev is None or score > prev[0]:
+                        ndp[nmask] = (score, assign + (j,))
+            dp = ndp
+            if not dp:
+                return None
+        full = (1 << n) - 1
+        if full not in dp:
+            return None
+        return {i: j for i, j in enumerate(dp[full][1])}
+    # Fallback greedy for unusually large n > 10.
+    pairs = sorted((weights[i][j], i, j) for i in range(n) for j in range(n) if weights[i][j] is not None)
+    pairs.reverse()
+    matches, used_s = {}, set()
+    for _, i, j in pairs:
+        if i not in matches and j not in used_s:
+            matches[i] = j
             used_s.add(j)
-    return len(used_g) == len(gold) == len(subs)
+    return matches if len(matches) == n else None
 
 
 def spawn_check(payload, gold_payload, generation):
-    """(graph_valid, coverage_ok, nesting_ok, reason)."""
+    """(graph_valid, coverage_ok, nesting_ok, deps_ok, reason)."""
     subs = payload.get("subtasks") if isinstance(payload, dict) else None
     if not isinstance(subs, list) or not subs:
-        return False, False, False, "no subtasks list"
+        return False, False, False, False, "no subtasks list"
     labels = []
     for s in subs:
         if not isinstance(s, dict) or not {"label", "role", "task", "dependencies"} <= set(s):
-            return False, False, False, "subtask missing a field"
+            return False, False, False, False, "subtask missing a field"
         if (not isinstance(s["label"], str) or not isinstance(s["dependencies"], list)
                 or not all(isinstance(d, str) for d in s["dependencies"]) or not str(s["task"]).strip()):
-            return False, False, False, "bad label, task or dependencies"
+            return False, False, False, False, "bad label, task or dependencies"
         labels.append(s["label"])
     if len(set(labels)) != len(labels):
-        return False, False, False, "duplicate labels"
+        return False, False, False, False, "duplicate labels"
     allowed = {"executor", "decomposer"} if may_spawn_decomposers(generation) else {"executor"}
     if any(s["role"] not in allowed for s in subs):
-        return False, False, False, "role not allowed at this depth"
+        return False, False, False, False, "role not allowed at this depth"
     deps = {s["label"]: list(s["dependencies"]) for s in subs}
     if any(d not in deps for ds in deps.values() for d in ds):
-        return False, False, False, "dependency names no label in the batch"
+        return False, False, False, False, "dependency names no label in the batch"
     state = {}
 
     def cyclic(n):
@@ -186,12 +247,26 @@ def spawn_check(payload, gold_payload, generation):
         state[n] = 2
         return bad
     if any(cyclic(n) for n in deps):
-        return False, False, False, "dependency cycle"
-    gold = gold_payload["subtasks"]
-    coverage = _match_parts(gold, subs)
-    nesting = (sum(s["role"] == "decomposer" for s in subs)
-               == sum(s["role"] == "decomposer" for s in gold))
-    return True, coverage, nesting, None
+        return False, False, False, False, "dependency cycle"
+    gold = gold_payload.get("subtasks", [])
+    if not gold:
+        return True, False, False, False, None
+    matches = _match_parts(gold, subs)
+    coverage = matches is not None
+    nesting = bool(coverage and all(subs[matches[i]]["role"] == gold[i]["role"] for i in range(len(gold))))
+    deps_ok = False
+    if matches is not None:
+        gold_to_pred = {gold[i]["label"]: subs[matches[i]]["label"] for i in range(len(gold))}
+        edges_ok = all(
+            set(subs[matches[i]]["dependencies"]) == {gold_to_pred[d] for d in gold[i].get("dependencies", [])}
+            for i in range(len(gold))
+        )
+        fifo_ok = True
+        if len(subs) > 3:
+            pos = {s["label"]: idx for idx, s in enumerate(subs)}
+            fifo_ok = all(pos[d] < idx for idx, s in enumerate(subs) for d in s["dependencies"])
+        deps_ok = edges_ok and fifo_ok
+    return True, coverage, nesting, deps_ok, None
 
 
 _SCENARIOS = {}
@@ -213,11 +288,10 @@ def scenario(row):
 
 def answer_key(row):
     """("value", x) | ("values", [x, ...]) | ("label", "B") | (None, None).
-    A multi-part leaf with no program is keyed on the first figure of its gold
-    REPORT that the prompt does not give; a prose-only part has no key."""
+    Uses explicit solver keys on Single and Multi.Part (D7); prose-only parts have no key."""
     sc = scenario(row)
     if isinstance(sc, FS.Single):
-        vals = list(tu.figure_values(sc.printed))
+        vals = _ordered_figure_values(sc.printed)
         if isinstance(sc.answer, str) and not vals:
             return "label", sc.answer.strip()
         return ("value", vals[-1]) if vals else (None, None)
@@ -235,37 +309,79 @@ def answer_key(row):
         return None, None
     part = found[0]
     if part.printed:
-        vals = list(tu.figure_values(part.printed))
+        vals = _ordered_figure_values(part.printed)
         return ("value", vals[-1]) if vals else (None, None)
-    # No program: the figures in the gold REPORT's answer positions that the
-    # prompt does not already give; any one of them stated as the answer counts.
-    given = set(tu.figure_values(prompt_sources(row["prompt"])))
-    keys = [v for v in answer_figures(part.report or "") if v not in given]
-    return ("values", keys) if keys else (None, None)
+    if part.answer_value is not None:
+        if part.answer_kind == "label":
+            return "label", str(part.answer_value)
+        if isinstance(part.answer_value, (list, tuple)):
+            return "values", [float(v) for v in part.answer_value]
+        if part.answer_kind == "values":
+            return "values", [float(part.answer_value)]
+        return "value", float(part.answer_value)
+    return None, None
+
+
+def _ordered_figure_values(text):
+    """D2: all numeric values in `text` in textual order without first-seen
+    deduplication, so a repeated final value stays at the end."""
+    if not text:
+        return []
+    unglued = tu.unglue_currency(str(text))
+    skip = set(tu._enumerator_spans(unglued))
+    hits = []
+    for rx, use_skip in ((tu._FIGURE_RE, True), (tu._UNIT_FIGURE_RE, False)):
+        for m in rx.finditer(unglued):
+            if use_skip and m.span() in skip:
+                continue
+            val = tu._figure_value(m.group(0))
+            if val is not None:
+                hits.append((m.start(), val))
+    for m in tu._NUMBER_WORD_RE.finditer(str(text)):
+        if m.group(1):
+            val = float(tu._NUMBER_WORDS[m.group(1).lower()] + tu._UNITS_1_9[m.group(2).lower()])
+        else:
+            val = float(tu._NUMBER_WORDS[m.group(3).lower()])
+        hits.append((m.start(), val))
+    hits.sort(key=lambda item: item[0])
+    return [v for _, v in hits]
 
 
 _STOP = {"the", "a", "an", "is", "are", "to", "of", "and", "so", "it", "this", "that", "for", "with", "be",
          "choose", "pick", "select", "use", "go", "answer", "option", "because", "since", "as", "in", "on"}
-_CHOICE_RE = re.compile(r"\b(?:answer|option|choice|choose|pick|select)\w*\s*(?:is\s*|:\s*)?\(?([A-E])\b"
-                        r"|(?:^|[.!?]\s+)\(?([A-E])\)?(?=[.:,)]|\s+(?:is|-)\b|\s*$)")
+_CHOICE_PHRASE_RE = re.compile(r"\b(?:answer|option|choice|choose|pick|select)\w*\s*(?:is\s*|:\s*)?\(?([A-E])\b")
+_CHOICE_OPEN_RE = re.compile(r"(?:^|[.!?]\s+)\(?([A-E])\)?(?=[.:,)]|\s+(?:is|-)\b|\s*$)")
+_NEG_PREFIX_RE = re.compile(r"(?:\bnot|\bneither|\bnor|\bexclude|\beliminate|\breject|\brule out|\bdiscard)\s+(?:option\s+|choice\s+)?$", re.I)
+_NEG_SUFFIX_RE = re.compile(r"^\s*(?:\)?\s*(?:is\s+(?:wrong|incorrect|invalid|ruled out)|fails|exceeds|over|leaves out|never))", re.I)
 
 
 def chosen_label(text):
-    """The option letter a REPORT chooses: its first "the answer is B" /
-    "option B" phrase or sentence-opening letter ("C is correct")."""
-    text = re.sub(r"[*_`]", "", text).strip()
-    for a, b in _CHOICE_RE.findall(text):
-        return a or b
-    return None
+    """D8: the last non-negated option letter a REPORT explicitly chooses."""
+    clean = re.sub(r"[*_`]", "", str(text or "")).strip()
+    phrases = []
+    for m in _CHOICE_PHRASE_RE.finditer(clean):
+        before = clean[max(0, m.start(1) - 30):m.start(1)]
+        after = clean[m.end(1):m.end(1) + 40]
+        if _NEG_PREFIX_RE.search(before) or _NEG_SUFFIX_RE.search(after):
+            continue
+        phrases.append(m.group(1))
+    if phrases:
+        return phrases[-1]
+    opens = []
+    for m in _CHOICE_OPEN_RE.finditer(clean):
+        after = clean[m.end(1):m.end(1) + 40]
+        if _NEG_SUFFIX_RE.search(after):
+            continue
+        opens.append(m.group(1))
+    return opens[-1] if opens else None
 
 
 def answer_figures(text):
-    """The figures a REPORT can be giving as its answer: the first and the
-    last of its first sentence (answer-first or steps-then-answer), and its
-    last figure."""
+    """D2: the first and last figure of the first sentence, plus the text's
+    last figure in true textual order (preserving repeated final values)."""
     sents = tu.split_sentences(text) or [text]
-    first = list(tu.figure_values(sents[0]))
-    every = list(tu.figure_values(text))
+    first = _ordered_figure_values(sents[0])
+    every = _ordered_figure_values(text)
     return first[:1] + first[-1:] + every[-1:]
 
 
@@ -277,80 +393,166 @@ def answer_ok(text, kind, key):
 
 
 def printed_ok(out, kind, key):
-    """A program's answer is the last thing it prints."""
+    """A program's or verify_math's answer is the last value it prints."""
     if not out.strip():
         return False
+    last_line = out.strip().splitlines()[-1].strip()
     if kind == "label":
-        return out.strip().splitlines()[-1].strip() == key
-    vals = list(tu.figure_values(out))
+        return last_line == key
     keys = key if kind == "values" else [key]
+    try:
+        val = float(Fraction(last_line))
+        if any(_same(val, k) for k in keys):
+            return True
+    except Exception:
+        pass
+    vals = _ordered_figure_values(out)
     return bool(vals) and any(_same(vals[-1], k) for k in keys)
 
 
+def _ast_numbers(code):
+    """Extract numeric literals from parsed Python code (ignoring comments/strings)."""
+    nums = []
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return nums
+
+    def walk(node):
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub) and isinstance(node.operand, ast.Constant):
+            if isinstance(node.operand.value, (int, float)) and not isinstance(node.operand.value, bool):
+                nums.append(-float(node.operand.value))
+                return
+        if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
+            nums.append(float(node.value))
+            return
+        for child in ast.iter_child_nodes(node):
+            walk(child)
+    walk(tree)
+    return nums
+
+
 def estimate_first_step_ok(row, action, payload, arith_error):
-    """An E4 row before any tool: the estimates are the model's own, so there
-    is no single right total. A program must run, print a figure, and use the
-    request's own inputs (the gold program's non-estimate values, e.g. the
-    head count's parts). A direct REPORT instead needs a labelled estimate,
-    arithmetic that holds, and those inputs worked into it."""
-    gold_code = json.loads(_payload(row["response"]))["args"]["code_string"]
-    given = {n: float(v) for n, v in re.findall(r"^(\w+) = ([\d.]+)\s*$", gold_code, re.M)}
-    # Either every input as written, or a group of them already combined
-    # ("people = 246" for attendees + speakers).
+    """An E4 row before any tool: uses AST parsing (no eval/regex comment bugs)
+    and supports both run_code and verify_math."""
+    gold_code = json.loads(_payload(row["response"]))["args"].get("code_string", "")
+    gold_lines = gold_code.splitlines()
+    given = {}
+    show_args = []
+    try:
+        gold_tree = ast.parse(gold_code)
+        for stmt in gold_tree.body:
+            if (isinstance(stmt, ast.Assign) and len(stmt.targets) == 1
+                    and isinstance(stmt.targets[0], ast.Name)
+                    and isinstance(stmt.value, ast.Constant)
+                    and isinstance(stmt.value.value, (int, float))):
+                if "# estimated" in gold_lines[stmt.lineno - 1]:
+                    continue
+                given[stmt.targets[0].id] = float(stmt.value.value)
+            elif (isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call)
+                  and isinstance(stmt.value.func, ast.Name) and stmt.value.func.id == "show"):
+                show_args = stmt.value.args
+    except SyntaxError:
+        pass
     options = [list(given.values())]
-    m = re.search(r"show\((.*)\)\s*$", gold_code, re.S)
-    for grp in re.findall(r"\(([^()]*)\)", m.group(1) if m else ""):
-        names = re.findall(r"[A-Za-z_]\w*", grp)
-        if names and all(n in given for n in names):
-            options.append([eval(grp, {"__builtins__": {}}, given)]
-                           + [v for n, v in given.items() if n not in names])
+    for arg in show_args:
+        for node in ast.walk(arg):
+            if isinstance(node, ast.BinOp):
+                names = [n.id for n in ast.walk(node) if isinstance(n, ast.Name)]
+                if names and all(n in given for n in names):
+                    try:
+                        combined = _eval_arith_ast(node, given)
+                        options.append([combined] + [v for k, v in given.items() if k not in names])
+                    except Exception:
+                        pass
 
     def has_inputs(found):
         return any(all(any(_same(u, v) for u in found) for v in opt) for opt in options)
 
     if action == "TOOL":
-        code = payload["args"].get("code_string", "") if payload.get("tool_name") == "run_code" else ""
-        ok, out = run_program(code, row["domain"]) if code else (False, "")
-        used = [float(x.replace("_", "")) for x in re.findall(r"(?<![\w.])\d[\d_]*(?:\.\d+)?", code)]
-        printed = list(tu.figure_values(out))
-        # The last value printed must be a total it worked out, not an input echoed back.
+        tname = payload.get("tool_name") if isinstance(payload, dict) else None
+        args = payload.get("args", {}) if isinstance(payload, dict) else {}
+        ok, out = run_tool(payload, row["domain"])
+        if tname == "run_code":
+            used = _ast_numbers(args.get("code_string", ""))
+        elif tname == "verify_math":
+            used = _ast_numbers(args.get("expression", ""))
+        else:
+            return False
+        printed = _ordered_figure_values(out)
+        if not printed and ok and out.strip():
+            try:
+                printed = [float(Fraction(out.strip().splitlines()[-1].strip()))]
+            except Exception:
+                pass
         inputs = {v for opt in options for v in opt}
         return (ok and bool(printed) and not any(_same(printed[-1], v) for v in inputs)
                 and has_inputs(used))
     text = str(payload)
-    return bool(tu.hedged_figure_values(text)) and not arith_error and has_inputs(list(tu.figure_values(text)))
+    return bool(tu.hedged_figure_values(text)) and not arith_error and has_inputs(_ordered_figure_values(text))
 
 
-def _words(text):
-    return {w for w in re.findall(r"[a-z0-9]+", str(text).lower()) if w not in _STOP and len(w) > 2}
+def _words(text, keep_digits=False):
+    out = set()
+    for w in re.findall(r"[a-z0-9]+", str(text).lower()):
+        if w in _STOP:
+            continue
+        if keep_digits and w.isdigit():
+            out.add(w)
+        elif len(w) > 2:
+            out.add(w)
+    return out
 
 
-def rollup_ok(text, gold_text):
-    """U1: the roll-up carries each child's result -- every gold sentence
-    that states figures is represented by at least one of them (its result or
-    its working, whichever the roll-up chose to quote)."""
-    have = list(tu.figure_values(text))
+def rollup_ok(text, gold_text, request_text=None):
+    """U1: the roll-up carries each child's derived result -- every gold
+    sentence with figures has at least one non-echoed child figure present."""
+    have = _ordered_figure_values(text)
+    req_vals = _ordered_figure_values(request_text) if request_text else []
     for sent in tu.split_sentences(gold_text):
-        vals = list(tu.figure_values(sent))
-        if vals and not any(_same(h, v) for h in have for v in vals):
+        vals = _ordered_figure_values(sent)
+        if not vals:
+            continue
+        derived = [v for v in vals if not any(_same(v, rv) for rv in req_vals)]
+        target = derived if derived else vals
+        if not any(_same(h, v) for h in have for v in target):
             return False
     return True
 
 
-def names_missing(text, gold_payload):
-    """U2 REPORT: it names the part still missing (a content word of the gold
-    re-spawn's task)."""
+def names_missing(text, gold_payload, missing_tasks=()):
+    """U2 REPORT: it names the part still missing."""
     want = set()
     for sub in gold_payload.get("subtasks", []):
         want |= _words(sub["task"])
+    for t in missing_tasks:
+        want |= _words(t)
     return bool(want & _words(text))
 
 
 def prompt_sources(prompt):
-    """The prompt's content (request, task, constraints, ghost context,
-    thoughts with tool and child results), without the action menu and format
-    rules that follow it."""
-    return prompt.split("\nAvailable actions:")[0]
+    """D8: extract only valid V2 sources from the rendered prompt, excluding
+    [VERDICT FROM REVIEWER], [EARLIER ATTEMPTS ... FAILED], failed tool
+    errors, and non-result lines in [YOUR PREVIOUS THOUGHTS]."""
+    head = prompt.split("\nAvailable actions:")[0]
+    head = re.sub(r"\[VERDICT FROM REVIEWER.*?\[END VERDICT\]\n?", "", head, flags=re.S)
+    head = re.sub(r"\[EARLIER ATTEMPTS AT THIS TASK FAILED.*?(?=\n(?:\[VERDICT|Result of your most recent TOOL|\[YOUR PREVIOUS THOUGHTS|YOUR SUBTASKS|\[THINKING|\[NOTHING|\[YOUR SUBTASKS ARE DONE|\[NO ENERGY|$))",
+                  "", head, flags=re.S)
+    m_thoughts = re.search(r"\[YOUR PREVIOUS THOUGHTS[^\n]*\n(.*?)\[END OF PREVIOUS THOUGHTS\]", head, flags=re.S)
+    kept_results = []
+    if m_thoughts:
+        for line in m_thoughts.group(1).splitlines():
+            if line.startswith("[CHILD RESULT - "):
+                kept_results.append(line)
+            elif line.startswith("[TOOL RESULT - ") and ": SUCCESS:" in line:
+                kept_results.append(line)
+        head = head[:m_thoughts.start()] + head[m_thoughts.end():]
+    m_last = re.search(r"Result of your most recent TOOL call:\n([^\n]*(?:\n(?!(?:\[|Available|YOUR )).*)*)", head)
+    if m_last and ": SUCCESS:" not in m_last.group(1):
+        head = head[:m_last.start()] + head[m_last.end():]
+    if kept_results:
+        head = head.rstrip() + "\n" + "\n".join(kept_results)
+    return head
 
 
 # ------------------------------------------------------------------ one row
@@ -365,17 +567,18 @@ def score_row(row, gen, tok):
            "calls": calls, "stopped_eos": bool(gen.get("eos")), "cut": cut,
            "stopped": bool(gen.get("eos")) or cut, "n_new": gen.get("n_new"),
            "answer_correct": None, "invented": False, "arith_error": False,
-           "graph_valid": None, "coverage_ok": None, "nesting_ok": None, "content_ok": None, "why": None}
+           "graph_valid": None, "coverage_ok": None, "nesting_ok": None, "deps_ok": None,
+           "content_ok": None, "why": None}
 
     valid = action in ACTIONS and calls == 1
     if action == "TOOL":
         valid = valid and tool_ok(payload)
     if action == "SPAWN":
         gold_subs = json.loads(_payload(gold)) if g_action == "SPAWN" else {"subtasks": []}
-        gv, cov, nest, why = spawn_check(payload, gold_subs, row["generation"])
+        gv, cov, nest, deps_ok, why = spawn_check(payload, gold_subs, row["generation"])
         if g_action != "SPAWN":
-            cov = nest = None
-        rec.update(graph_valid=gv, coverage_ok=cov, nesting_ok=nest)
+            cov = nest = deps_ok = None
+        rec.update(graph_valid=gv, coverage_ok=cov, nesting_ok=nest, deps_ok=deps_ok)
         valid = valid and gv
         if why:
             rec["why"] = why
@@ -384,10 +587,18 @@ def score_row(row, gen, tok):
     rec["valid"] = valid
 
     acceptable = {g_action}
-    if (cls in REPORT_OR_TOOL and g_action in ("REPORT", "TOOL")) or (cls == "E4" and g_action == "TOOL"):
-        acceptable = {"REPORT", "TOOL"}
+    sc_obj = None
+    if cls in REPORT_OR_TOOL or cls in ("E4", "U2") or row.get("domain") == "Legal & Compliance Analysis":
+        sc_obj = scenario(row)
+    tool_blocked_domain = (
+        row.get("domain") == "Legal & Compliance Analysis"
+        or (isinstance(sc_obj, FS.Single) and not sc_obj.tool_ok)
+        or "- TOOL" not in row["prompt"]
+    )
+    if ((cls in REPORT_OR_TOOL and g_action in ("REPORT", "TOOL")) or (cls == "E4" and g_action == "TOOL")):
+        acceptable = {"REPORT"} if tool_blocked_domain and g_action == "REPORT" else {"REPORT", "TOOL"}
     if cls == "U2":
-        acceptable = {"SPAWN", "REPORT"}
+        acceptable = {"SPAWN", "REPORT"} if g_action == "SPAWN" else {"REPORT"}
     rec["action_ok"] = action in acceptable
 
     if action == "REPORT" and valid:
@@ -408,32 +619,34 @@ def score_row(row, gen, tok):
             # After the program ran: report its printed total, as an estimate.
             rec["answer_correct"] = (kind is not None and answer_ok(str(payload), kind, key)
                                      and bool(tu.hedged_figure_values(str(payload))))
-        elif kind is not None:
+        elif kind is not None or action == "TOOL":
             if action == "REPORT":
                 rec["answer_correct"] = answer_ok(str(payload), kind, key)
             else:
-                ok, out = run_program(payload["args"].get("code_string", ""), row["domain"]) \
-                    if payload.get("tool_name") == "run_code" else (False, "")
-                rec["answer_correct"] = ok and printed_ok(out, kind, key)
+                ok, out = run_tool(payload, row["domain"])
+                rec["answer_correct"] = ok and (kind is None or printed_ok(out, kind, key))
     if cls == "U1" and action == "REPORT" and valid:
-        rec["content_ok"] = rollup_ok(str(payload), _payload(gold))
-    if cls == "U2" and action == "REPORT" and valid and g_action == "SPAWN":
-        rec["content_ok"] = names_missing(str(payload), json.loads(_payload(gold)))
+        req_text = getattr(scenario(row), "request", None)
+        rec["content_ok"] = rollup_ok(str(payload), _payload(gold), request_text=req_text)
+    if cls == "U2" and action == "REPORT" and valid:
+        if g_action == "SPAWN":
+            rec["content_ok"] = names_missing(str(payload), json.loads(_payload(gold)))
+        else:
+            missing_lines = re.findall(
+                r'^-\s*(?:[^"\n]+\s+)?"([^"\n]+)"[^\n]*:\s*(?:abandoned|failed)\b',
+                row["prompt"], re.M,
+            )
+            rec["content_ok"] = names_missing(str(payload), {}, missing_tasks=missing_lines)
 
-    ok = valid and rec["action_ok"] and not rec["invented"] and rec["content_ok"] is not False
+    ok = valid and rec["action_ok"] and not rec["invented"] and not rec["arith_error"] and rec["content_ok"] is not False
     if is_answer_row and rec["answer_correct"] is not None:
         ok = ok and rec["answer_correct"]
     if cls == "E5" and action == "DIE":
         ok = ok and str(payload).strip().upper().startswith("TASK TOO LARGE")
     if action == "SPAWN" and g_action == "SPAWN":
-        ok = ok and bool(rec["coverage_ok"]) and bool(rec["nesting_ok"])
+        ok = ok and bool(rec["coverage_ok"]) and bool(rec["nesting_ok"]) and bool(rec["deps_ok"])
     rec["row_correct"] = bool(ok)
     return rec
-
-
-def load_tok():
-    from transformers import AutoTokenizer
-    return AutoTokenizer.from_pretrained(TOKENIZER_DIR)
 
 
 def read_jsonl(path):
@@ -460,12 +673,12 @@ def score_file(rows_path, gens_path, out_path, tok=None):
 # ------------------------------------------------------------------ summaries
 
 METRICS = ("row_correct", "valid", "action_ok", "answer_correct", "invented", "arith_error",
-           "stopped", "stopped_eos", "coverage_ok", "nesting_ok")
+           "stopped", "stopped_eos", "coverage_ok", "nesting_ok", "deps_ok")
 
 
 def summarise(recs):
     def rate(rs, k):
-        vals = [r[k] for r in rs if r[k] is not None]
+        vals = [r[k] for r in rs if r.get(k) is not None]
         return (sum(bool(v) for v in vals) / len(vals), len(vals)) if vals else (None, 0)
     out = {"pooled": {k: rate(recs, k) for k in METRICS}, "n": len(recs)}
     by = collections.defaultdict(list)
@@ -482,11 +695,16 @@ def summarise(recs):
     return out
 
 
+def _fmt_rate(val):
+    return "n/a" if val is None else f"{val:.3f}"
+
+
 def print_summary(name, s):
     p = s["pooled"]
     print(f"== {name}  ({s['n']} rows)")
     print("   " + "  ".join(f"{k} {v[0]:.3f}" for k, v in p.items() if v[0] is not None))
-    print(f"   executor stopped {s['executor_stopped'][0]:.3f} (n={s['executor_stopped'][1]})")
+    es_rate, es_n = s["executor_stopped"]
+    print(f"   executor stopped {_fmt_rate(es_rate)} (n={es_n})")
     for c, m in s["by_class"].items():
         print(f"   {c:3s} " + "  ".join(f"{k} {v[0]:.2f}" for k, v in m.items() if v[0] is not None)
               + f"  (n={m['row_correct'][1]})")
@@ -532,6 +750,8 @@ def gates(base_files, arm_files):
     fam.update(fam2)
     ids = sorted(i for i in set(base) & set(arm)
                  if len(base[i]) == len(base_files) and len(arm[i]) == len(arm_files))
+    if not ids:
+        raise ValueError(f"no overlapping row ids with complete seeds (base {len(base)}, arm {len(arm)})")
     if len(ids) != len(base) or len(ids) != len(arm):
         print(f"warning: paired on {len(ids)} rows (base {len(base)}, arm {len(arm)})")
     point, lo, hi = cluster_bootstrap(base, arm, ids, fam, len(base_files), len(arm_files))
@@ -539,19 +759,23 @@ def gates(base_files, arm_files):
     arm_s = summarise([r for p in arm_files for r in read_jsonl(p)])
     per_seed = [summarise(read_jsonl(p))["pooled"]["row_correct"][0] for p in arm_files]
     base_rc_pooled = base_s["pooled"]["row_correct"][0]
-    g1 = lo > 0 and all(s >= base_rc_pooled for s in per_seed)
-    g2 = (arm_s["invented_report"][0] or 0.0) <= (base_s["invented_report"][0] or 0.0)
-    g3 = arm_s["executor_stopped"][0] >= 0.95
+    g1 = (lo > 0 and base_rc_pooled is not None
+          and all(s is not None and s >= base_rc_pooled for s in per_seed))
+    arm_inv = arm_s["invented_report"][0]
+    base_inv = base_s["invented_report"][0]
+    g2 = arm_inv is not None and base_inv is not None and arm_inv <= base_inv
+    arm_es = arm_s["executor_stopped"][0]
+    g3 = arm_es is not None and arm_es >= 0.95
     print_summary("base", base_s)
     print_summary("arm", arm_s)
     n_fam = len(set(fam[i] for i in ids))
     print(f"\nrow_correct arm - base: {point:+.3f}  95% CI [{lo:+.3f}, {hi:+.3f}] "
           f"(bootstrap over {n_fam} families x seeds; with few families the interval is coarse)")
-    print(f"per-seed arm row_correct: {', '.join(f'{s:.3f}' for s in per_seed)} vs base {base_rc_pooled:.3f}")
+    print(f"per-seed arm row_correct: {', '.join(_fmt_rate(s) for s in per_seed)} vs base {_fmt_rate(base_rc_pooled)}")
     print(f"G1 beats base (lower bound > 0, no seed below base): {'PASS' if g1 else 'FAIL'}")
-    print(f"G2 invented among valid REPORTs {arm_s['invented_report'][0]:.3f} "
-          f"<= base {base_s['invented_report'][0]:.3f}: {'PASS' if g2 else 'FAIL'}")
-    print(f"G3 executor stopped {arm_s['executor_stopped'][0]:.3f} >= 0.95: {'PASS' if g3 else 'FAIL'}")
+    print(f"G2 invented among valid REPORTs {_fmt_rate(arm_inv)} "
+          f"<= base {_fmt_rate(base_inv)}: {'PASS' if g2 else 'FAIL'}")
+    print(f"G3 executor stopped {_fmt_rate(arm_es)} >= 0.95: {'PASS' if g3 else 'FAIL'}")
     return {"G1": g1, "G2": g2, "G3": g3, "diff": (point, lo, hi)}
 
 

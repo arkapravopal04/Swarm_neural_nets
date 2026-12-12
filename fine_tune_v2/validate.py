@@ -18,11 +18,15 @@ V6  lint with the runtime's trims/detectors: the REPORT must come out of the
 V7  lengths (tokens under the S1 chat helper).
 V8  contamination against every benchmark prompt.
 """
+import ast
 import json
+import os
 import re
+from fractions import Fraction
 
 import torch
 
+import serving
 import text_utils as tu
 from agent_node import (Agent, EXEMPLAR_SUBTASK_DESCRIPTIONS, PROMPT_EXEMPLARS,
                         StoppingCriteriaList)
@@ -65,15 +69,23 @@ def v1_decide(state, response, tokenizer, prompt):
     agent.model = gm
     agent.tokeniser = tokenizer
     fail_before = agent.fail_reason
+    prev_serving = os.environ.get("HIVE_SERVING")
+    os.environ["HIVE_SERVING"] = "v2"
     try:
         action, payload = agent.decide(PRODUCTION_ROLES, list(state.available_tools),
                                        list(state.requirements))
     except Exception as e:  # a crash is a fail
         return f"V1 decide crashed: {type(e).__name__}: {e}"
+    finally:
+        if prev_serving is None:
+            os.environ.pop("HIVE_SERVING", None)
+        else:
+            os.environ["HIVE_SERVING"] = prev_serving
     if gm.calls != 1:
         return f"V1 decide re-sampled ({gm.calls} calls)"
-    if gm.prompt_text is not None and gm.prompt_text != prompt:
-        return "V1 decide built a different prompt than the renderer"
+    expected_prompt = serving.render_text(tokenizer, prompt)
+    if gm.prompt_text is not None and gm.prompt_text != expected_prompt:
+        return "V1 decide built a different prompt than serving.render_text(prompt)"
     want = response.split("\n", 1)[0].split(":", 1)[1].strip()
     if action != want:
         return f"V1 action {action} != gold {want}"
@@ -85,6 +97,17 @@ def v1_decide(state, response, tokenizer, prompt):
             return "V1 payload changed by decide()"
     elif str(payload).strip() != body:
         return "V1 payload text changed by decide()"
+    return None
+
+
+def v1_u3_menu(cls, prompt):
+    """D1: every U3 prompt must activate final_only / DIE-only menu."""
+    if cls != "U3":
+        return None
+    if "[NOTHING TO REPORT" not in prompt:
+        return "V1 U3 prompt missing [NOTHING TO REPORT"
+    if "\n- SPAWN" in prompt or "\n- REPORT" in prompt:
+        return "V1 U3 prompt still offers SPAWN or REPORT"
     return None
 
 
@@ -112,13 +135,21 @@ def v1b_spawn(state, response):
                      parent_id=None, task=state.task, task_id=tid, generation=state.generation,
                      request_text=state.request)
     orch.colony.register_agent(node)
-    # Siblings that already completed (a U2 re-SPAWN): without them the
-    # coverage fill would append their parts again.
+    # Siblings that already completed or ended as abandoned/failed (a U2 re-SPAWN):
+    # without them the coverage fill would re-append already handled parts.
     for i, row in enumerate(state.children or []):
-        if row.get("status") == "completed":
+        st_name = row.get("status")
+        if st_name == "completed":
             orch.task_graph.add_task(TaskNode(task_id=f"t-done-{i}", description=row["task"],
                                               status=2, result=row.get("excerpt") or "done",
                                               parent_task_id=tid, label=row.get("label")))
+        elif st_name in ("abandoned", "failed"):
+            child_tid = f"t-closed-{i}"
+            orch.task_graph.add_task(TaskNode(task_id=child_tid, description=row["task"],
+                                              status=3, result=None,
+                                              parent_task_id=tid, label=row.get("label")))
+            if st_name == "abandoned":
+                orch.abandoned_tasks.add(child_tid)
     before = {t.task_id for t in orch.task_graph.tasks.values()}
     node.has_spawned = bool(state.has_spawned)
     agent = Agent(tokeniser=None, model=None, message=orch.messenger, node=node)
@@ -199,18 +230,47 @@ def v2_figures_text(source, text, estimate_ok=False):
 # ---------------------------------------------------------------------- V3
 
 _NUM = r"\d[\d,]*(?:\.\d+)?"
-_EQ_RE = re.compile(rf"((?:{_NUM}\s*[x×*/+\-]\s*)+{_NUM})\s*=\s*({_NUM})")
+_SNUM = rf"-?{_NUM}"
+_TERM = rf"(?:\([^=()]*\)|{_SNUM})"
+_EQ_RE = re.compile(rf"((?:{_TERM}\s*[x×*/+\-]\s*)+{_TERM})\s*=\s*({_SNUM})")
+_BIN_OPS = {
+    ast.Add: lambda a, b: a + b,
+    ast.Sub: lambda a, b: a - b,
+    ast.Mult: lambda a, b: a * b,
+    ast.Div: lambda a, b: a / b,
+    ast.FloorDiv: lambda a, b: a // b,
+}
+
+
+def _eval_arith_ast(node, env=None):
+    if isinstance(node, ast.Expression):
+        return _eval_arith_ast(node.body, env=env)
+    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
+        return float(node.value)
+    if env is not None and isinstance(node, ast.Name) and node.id in env:
+        return float(env[node.id])
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+        val = _eval_arith_ast(node.operand, env=env)
+        return val if isinstance(node.op, ast.UAdd) else -val
+    if isinstance(node, ast.BinOp) and type(node.op) in _BIN_OPS:
+        left = _eval_arith_ast(node.left, env=env)
+        right = _eval_arith_ast(node.right, env=env)
+        return float(_BIN_OPS[type(node.op)](left, right))
+    raise ValueError("unsupported AST node")
 
 
 def v3_arithmetic(response):
-    """Every written equation, including chains ("a + b + c = d"), is
-    evaluated whole with the usual precedence."""
+    """Every written equation, including chains, unary negatives, and
+    parenthesized groups ("(-5 + 2) * 3 = -9"), is evaluated safely via AST."""
     for left, right in _EQ_RE.findall(response):
         expr = left.replace(",", "").replace("x", "*").replace("×", "*")
         try:
-            got = eval(expr, {"__builtins__": {}}, {})  # digits and operators only
+            tree = ast.parse(expr, mode="eval")
+            got = _eval_arith_ast(tree)
         except ZeroDivisionError:
             return f"V3 division by zero: {left}"
+        except (SyntaxError, ValueError):
+            continue
         want = float(right.replace(",", ""))
         if abs(got - want) > max(1e-6, 5e-9 * abs(want)):
             return f"V3 arithmetic: {left} = {got} != {right}"
@@ -220,26 +280,56 @@ def v3_arithmetic(response):
 # ---------------------------------------------------------------------- V4 / V5
 
 def v4_answer(response, answer_text):
-    """The solver's answer, as printed, appears in an answer row's REPORT
-    (thousands separators aside: the program prints 30720, the REPORT writes
-    30,720 in the house style)."""
-    whole = re.compile(rf"(?<![\d.]){re.escape(answer_text or '')}(?![\d]|\.\d)")
-    if (answer_text and response.startswith("ACTION: REPORT") and answer_text not in response
-            and not whole.search(re.sub(r"(?<=\d),(?=\d{3})", "", response))):
-        return f"V4 solver answer {answer_text} not in the REPORT"
+    """The solver's answer appears in an answer row's REPORT payload ONLY
+    (thousands commas aside), using token boundaries so headers or substrings
+    never false-match."""
+    if not answer_text or not response.startswith("ACTION: REPORT"):
+        return None
+    payload = response.split("PAYLOAD:", 1)[1].strip() if "PAYLOAD:" in response else ""
+    if re.fullmatch(r"[A-E]", answer_text.strip()):
+        pat = re.compile(rf"(?<![A-Za-z0-9]){re.escape(answer_text.strip())}(?![A-Za-z0-9])")
+        if not pat.search(payload):
+            return f"V4 option letter {answer_text} not in the REPORT payload"
+        return None
+    norm_payload = re.sub(r"(?<=\d),(?=\d{3})", "", payload)
+    whole = re.compile(rf"(?<![\d.]){re.escape(answer_text)}(?![\d]|\.\d)")
+    if not whole.search(norm_payload):
+        return f"V4 solver answer {answer_text} not in the REPORT payload"
     return None
 
 
+_V5_CACHE = {}
+
+
 def v5_program(response, printed, domain):
-    """A gold run_code program, run in the runtime's own sandbox with the
-    family's domain preamble, prints exactly the solver's value."""
+    """A gold TOOL program (run_code or verify_math), run in the runtime's
+    sandbox with the family's domain preamble, matches the solver's value."""
     if not response.startswith("ACTION: TOOL") or printed is None:
         return None
     from tools import ToolRegistry
-    args = json.loads(response.split("PAYLOAD:", 1)[1])["args"]
-    r = ToolRegistry.execute("run_code", args, domain=domain)
+    pl = json.loads(response.split("PAYLOAD:", 1)[1])
+    tname, args = pl.get("tool_name"), pl.get("args", {})
+    key = (tname, json.dumps(args, sort_keys=True), domain)
+    if key not in _V5_CACHE:
+        r = ToolRegistry.execute(tname, args, domain=domain)
+        _V5_CACHE[key] = r
+    r = _V5_CACHE[key]
     out = str(r.get("data") or "").replace("\r\n", "\n").strip()
-    if r.get("status") != "success" or out != printed:
+    if r.get("status") != "success":
+        return f"V5 {tname} failed ({r.get('status')}): {out[:60]!r}"
+    if tname == "verify_math":
+        try:
+            got = float(Fraction(out))
+            want = float(Fraction(printed))
+        except Exception:
+            try:
+                got, want = float(out), float(printed)
+            except Exception:
+                return f"V5 verify_math unparseable {out!r} vs {printed!r}"
+        if abs(got - want) > max(1e-6, 1e-6 * abs(want)):
+            return f"V5 verify_math printed {out!r}, solver says {printed!r}"
+        return None
+    if out != printed:
         return f"V5 program printed {out[:40]!r} ({r.get('status')}), solver says {printed!r}"
     return None
 
@@ -328,14 +418,14 @@ class Contamination:
         self.vecs = embed(bench_texts) if embed else None
         self.threshold = threshold
 
-    def check(self, request):
+    def check(self, request, vec=None):
         if ngrams(request) & self.grams:
             return "V8 8-gram overlap with a benchmark prompt"
         ft = figure_tuple(request)
         if len(ft) >= 3 and ft in self.tuples:
             return "V8 figure tuple equals a benchmark item's"
         if self.embed is not None:
-            v = self.embed([request])
+            v = vec if vec is not None else self.embed([request])
             sim = float((self.vecs @ v.T).max())
             if sim >= self.threshold:
                 return f"V8 embedding cosine {sim:.3f} >= {self.threshold}"

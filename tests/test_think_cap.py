@@ -670,7 +670,7 @@ def test_tool_cap_fallback_fails_the_agent_and_is_counted(capsys):
     assert "fallback hits (expect 0) : 1" in capsys.readouterr().out
 
 
-def test_tool_round_that_would_cross_the_ceiling_is_not_run_and_forces_report(capsys):
+def test_tool_round_that_would_cross_the_ceiling_is_not_run_and_forces_report(monkeypatch, capsys):
     orch, agent = _capped_executor_in_colony("")
     agent.non_terminal_cycles = 0
     agent.thought_process = "The density is 7.8 g/cm3 for steel."
@@ -679,13 +679,10 @@ def test_tool_round_that_would_cross_the_ceiling_is_not_run_and_forces_report(ca
 
     ran = []
     import orchestrator as orch_mod
-    real_execute = orch_mod.ToolRegistry.execute
-    orch_mod.ToolRegistry.execute = staticmethod(lambda *a, **k: ran.append(a) or {})
-    try:
-        orch.handle_tool_request(Event(type="tool_request", from_agent="a-1", payload={
-            "agent_id": "a-1", "tool_name": "run_code", "args": {"code_string": "print(1)"}}))
-    finally:
-        orch_mod.ToolRegistry.execute = real_execute
+    monkeypatch.setattr(orch_mod.ToolRegistry, "execute",
+                        staticmethod(lambda *a, **k: ran.append(a) or {}))
+    orch.handle_tool_request(Event(type="tool_request", from_agent="a-1", payload={
+        "agent_id": "a-1", "tool_name": "run_code", "args": {"code_string": "print(1)"}}))
 
     assert not ran
     assert orch.colony.verdict_counts.get("tool_skipped_for_ceiling") == 1

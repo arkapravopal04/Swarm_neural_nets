@@ -1,7 +1,6 @@
 """PATCH 56 (final-answer meta tail) and PATCH 57 (promoted agents leave
 live_agents), against run 19's real final answer."""
-from types import SimpleNamespace
-
+import pytest
 import synthesizer as synth_mod
 from text_utils import cut_ungrounded_meta_tail
 
@@ -67,20 +66,40 @@ def test_synthesizer_ships_run19_answer_without_tail_or_label():
 
 
 def test_promotion_drops_the_agent_from_live_agents_and_frees_its_cache():
-    import inspect
-    import orchestrator
-    src = inspect.getsource(orchestrator.Orchestrator)
-    # The pop sits on the promotion path, before the root-completion check.
-    i_pop = src.index("finished = self.live_agents.pop(agent_id, None)")
-    i_root = src.index("Root task completed! Triggering Synthesizer")
-    i_thread = src.index("self._thread_results_to_unblocked_dependents(task_node)\n\n        # PATCH 57")
-    assert i_thread < i_pop < i_root
+    from agent_node import Agent
+    from colony_state import AgentNode, ColonyState
+    from event_queue import Event, Messenger
+    from orchestrator import Orchestrator
+    from task_graph import TaskGraph, TaskNode
+    from tests._helpers import NullMemoryStore
+
+    colony = ColonyState(initial_budget=1000, goal_embedding=None)
+    orch = Orchestrator(colony, TaskGraph(), Messenger(), memory_store=NullMemoryStore())
+    orch.root_task_id = "t-root"
+    orch.task_graph.add_task(TaskNode(task_id="t-root", description="root", status=1))
+    orch.task_graph.add_task(TaskNode(task_id="t-1", description="step 1", agent_id="a1", status=1))
+    orch.task_graph.add_task(TaskNode(task_id="t-dep", description="step 2", status=0, dependencies=["t-1"]))
+    node = AgentNode(agent_id="a1", role="executor", status="running", parent_id=None,
+                     task="step 1", task_id="t-1")
+    orch.colony.register_agent(node)
+    agent = Agent(None, None, orch.messenger, node)
+    agent.KV_Cache = object()
+    agent.last_hidden_state = object()
+    orch.live_agents["a1"] = agent
+
+    ev = Event(type="completion_request", from_agent="a1")
+    ev.payload.update({"task_id": "t-1", "result": "step 1 answer"})
+    orch.handle_completion(ev)
+
+    assert "a1" not in orch.live_agents
+    assert agent.KV_Cache is None
+    assert agent.last_hidden_state is None
+    assert orch.task_graph.tasks["t-1"].status == 2
+    assert orch.task_graph.tasks["t-dep"].in_degree == 0
 
 
 # PATCH 56 (review): real content after a stray status line is kept, even
 # when it is worded unlike the results.
-import pytest  # noqa: E402
-
 MEETING_PROBLEM = "Organise the first meeting of the community garden association and draft the agenda."
 MEETING_RESULTS = [
     {"description": "Pick the meeting date.",

@@ -101,7 +101,8 @@ structures owned by a non-model orchestrator. The model is asked to do exactly
 one thing at a time and its output is parsed, verified, and accounted for
 before it can affect the system.
 
-The design target is deliberately austere: a single 16\,GB NVIDIA T4. That
+The design target is deliberately austere: a single 16\,GB NVIDIA T4 (or
+dual T4s on Kaggle). That
 constraint is not incidental. It forces every mechanism in the system to be
 cheap enough to run alongside a resident 4B model, and it makes the number of
 concurrent agents a function of available VRAM rather than of ambition.
@@ -329,8 +330,10 @@ Work is represented as a directed acyclic graph of task nodes carrying a
 description, a status in $\{$pending, running, complete, failed$\}$, a
 dependency list, an in-degree, an assigned agent, and a result slot. Completing
 a task decrements the in-degree of its dependents and returns those that reach
-zero. Failing a task marks its entire transitive dependent closure as failed;
-there is no partial credit downstream of a failure. Cycle introduction is
+zero. On a hard DAG failure (\texttt{fail\_task}),
+transitive dependents fail; on operational task abandonment (\texttt{\_abandon\_task}
+for cap or energy limits), partial results are salvaged and dependents are
+released rather than cascaded. Cycle introduction is
 detected at insertion time by breadth-first search over the dependents of the
 new node, and reported immediately --- an undetected cycle would otherwise
 leave the colony ticking indefinitely with no diagnostic, since no node in the
@@ -386,12 +389,14 @@ Each agent alternates three phases.
 
 \paragraph{\texttt{think()}.}
 The model is invoked directly --- not through a generation wrapper --- with a
-persistent \texttt{past\_key\_values}, one token at a time, greedily, feeding
-its own last token back as the next input. There are no stop strings, no format
-instructions, and no expectation that anything parseable will emerge. Emission
-is capped per cycle by role (decomposer 128, executor 256, verifier 128 tokens)
-against a hard lifetime ceiling of $4096$ tokens per agent, which is also the
-figure that bounds per-agent cache footprint.
+persistent \texttt{past\_key\_values}, one token at a time, using nucleus
+sampling (temperature $0.7$, top-$p$ $0.9$, repetition penalty $1.15$, as noted in
+the status note above), feeding its own last token back as the next input.
+There are no stop strings, no format instructions, and no expectation that
+anything parseable will emerge. Emission is capped per cycle by role
+(decomposer 64, executor 128, verifier 64 tokens) against a hard lifetime
+ceiling of $4096$ tokens per agent, which is also the figure that bounds
+per-agent cache footprint.
 
 \paragraph{\texttt{decide()}.}
 A separate, independent generation from a freshly constructed prompt. It emits
@@ -455,10 +460,12 @@ condition an earlier draft of this table used, which conflated the two.}
 \end{table}
 
 Tier 2 issues one of three verdicts by similarity $s$ between the output
-embedding and the colony goal embedding: $s \le 0.30$ is fatal and the agent is
+embedding and the task target embedding (goal embedding for the root, task
+description embedding for subtasks): $s \le 0.30$ is fatal and the agent is
 terminated; $s \le 0.60$ produces a warning, with a correction written directly
-into the agent's failure-reason field so that it appears in the next prompt;
-three accumulated warnings terminate the agent. Outputs shorter than twelve
+into the agent's failure-reason field so that it appears in the next prompt; a
+second warning on repeated drift escalates to termination (bounded by
+\texttt{MAX\_NON\_TERMINAL\_CYCLES}). Outputs shorter than twelve
 words bypass tier 2 entirely rather than be judged by a similarity score that
 carries no signal at that length --- a terse correct answer and a terse wrong
 answer are equally distant from a goal embedding.
@@ -575,7 +582,7 @@ $v_i^{(\ell)} = W_V x_i^{(\ell)}$, and the attention logit between a query at
 position $j$ and that key is
 \begin{equation}
 \langle R_{\Theta,j} W_Q x_j,\; R_{\Theta,i} W_K x_i \rangle
-= \langle W_Q x_j,\; R_{\Theta,\,j-i} W_K x_i \rangle ,
+= \langle W_Q x_j,\; R_{\Theta,\,i-j} W_K x_i \rangle ,
 \label{eq:rope}
 \end{equation}
 which depends on $i$ and $j$ only through their difference.
@@ -600,8 +607,9 @@ We show the layer-$\ell$ attention sublayer then produces identical outputs,
 which are $B$'s layer-$(\ell{+}1)$ inputs, closing the induction.
 
 Fix a query at $B$'s position $t$ (absolute position $P+t$ in both settings).
-Let $I_t = \{0,\dots,P-1\} \cup \{0,\dots,t\}$ index, respectively, the $P$
-tokens of $A$ and the first $t{+}1$ tokens of $B$ --- i.e.\ every key this
+Let $I_t = \{0,\dots,P+t\}$, where $\{0,\dots,P-1\}$ indexes the $P$
+tokens of $A$ and $\{P,\dots,P+t\}$ indexes the first $t{+}1$ tokens of $B$
+--- i.e.\ every key this
 query may attend to under the causal mask. This index set is the same object
 in both settings: the concatenated pass masks to positions $\{0,\dots,P+t\}$ of
 one sequence, which are exactly $a_0,\dots,a_{P-1},b_0,\dots,b_t$; the spliced
@@ -623,9 +631,9 @@ $P,\dots,P+t$ in \emph{both} settings, by hypothesis in the concatenated case
 and by explicit construction (\texttt{position\_ids} $= P,\dots,P+M-1$) in the
 spliced case. So the rotated key $R_{\Theta,i}k_i$ agrees for every
 $i \in I_t$, and by \eqref{eq:rope} every logit
-$\ell_i = \langle W_Q x_t^{(\ell)}, R_{\Theta,\,(P+t)-i}\,k_i\rangle$ agrees for
+$\ell_i = \langle W_Q x_t^{(\ell)}, R_{\Theta,\,i-(P+t)}\,k_i\rangle$ agrees for
 every $i \in I_t$ as well, since it depends only on the identical query, the
-identical rotated key, and the relative offset $(P+t)-i$, which is the same
+identical rotated key, and the signed offset $i-(P+t)$, which is the same
 number in both settings regardless of how the underlying cache is stored.
 
 The two settings therefore compute
@@ -770,7 +778,10 @@ deterministic retry.
 critique its own work commonly narrates through a correction, emitting a
 rejection and then revising to acceptance within the same response. Taking the
 first verdict encountered locks in a draft the model itself has already
-withdrawn; the last verdict is the one it concluded with.
+withdrawn; the last verdict is the one it concluded with. Subsequent updates in
+\texttt{Judge.deep\_critique} replaced this heuristic by ending the prompt with a
+\texttt{VERDICT:} assistant prefill and extracting the leading verdict line
+directly.
 
 \paragraph{Empty generations.} When the padding token equals the
 end-of-sequence token and no minimum-length floor is set, greedy decoding emits
@@ -846,10 +857,9 @@ curve in $N$ rather than at a single operating point.
 \section{Limitations}
 
 Inter-agent communication remains textual; the latent path is analysed here but
-not yet integrated. Sibling dependencies within a single spawn decision are not
-addressable --- the task graph gates on dependencies correctly, but an agent
-cannot name a peer's task identifier in the decision that creates them both, so
-in practice dependency structure is shallower than the graph permits. The
+not yet integrated. Intra-batch dependencies between sibling subtasks in the same
+spawn decision are resolved cleanly by label, though inter-level dependencies are still
+scoped by the parent tree. The
 energy economy is a single flat currency; the two-currency design we intended,
 separating compute from confidence-debt, is not built, and consequently an
 agent cannot be made to pay more for asserting something it is unsure of. The

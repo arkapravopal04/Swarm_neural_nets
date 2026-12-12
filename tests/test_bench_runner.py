@@ -95,8 +95,12 @@ def test_run_writes_answers_summary_and_logs(tmp_path):
     assert [r["status"] for r in rows] == ["ok", "error", "ok"]
     assert "model fell over" in rows[1]["error"]
     answers = _rows(tmp_path / "answers.jsonl")
-    assert answers[0] == {"id": "T1-03", "answer": "The current is 20 mA.", "unit": "mA"}
-    assert answers[1]["answer"] is None
+    assert answers == [
+        {"id": "T1-03", "answer": "The current is 20 mA."},
+        {"id": "T1-10", "answer": "B"},
+    ]
+    summaries = _rows(tmp_path / "summary.jsonl")
+    assert summaries[1]["status"] == "error" and "model fell over" in summaries[1]["error"]
     assert rows[0]["budget"] == 500 and rows[0]["tier3_accept"] == 2
     log = (tmp_path / "logs" / "T1-03.log").read_text(encoding="utf-8")
     assert "colony saw:" in log and "JSON" not in log.split("colony saw:")[1]

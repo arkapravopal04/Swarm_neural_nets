@@ -34,14 +34,29 @@ GB = 1024 ** 3
 
 
 def _allocated():
-    return torch.cuda.memory_allocated() if torch.cuda.is_available() else 0
+    if not torch.cuda.is_available():
+        return 0
+    return sum(torch.cuda.memory_allocated(i) for i in range(torch.cuda.device_count()))
+
+
+def _max_allocated():
+    if not torch.cuda.is_available():
+        return 0
+    return sum(torch.cuda.max_memory_allocated(i) for i in range(torch.cuda.device_count()))
+
+
+def _reset_peak():
+    if not torch.cuda.is_available():
+        return
+    for i in range(torch.cuda.device_count()):
+        torch.cuda.reset_peak_memory_stats(i)
 
 
 def _free_total():
     if not torch.cuda.is_available():
         return 0, 0
-    free, total = torch.cuda.mem_get_info()
-    return free, total
+    frees, totals = zip(*(torch.cuda.mem_get_info(i) for i in range(torch.cuda.device_count())))
+    return sum(frees), sum(totals)
 
 
 def formula_bytes_per_token(config, dtype_bytes):
@@ -81,7 +96,7 @@ def main():
         return
 
     torch.cuda.empty_cache()
-    torch.cuda.reset_peak_memory_stats()
+    _reset_peak()
     baseline = _allocated()
 
     print(f"Loading {args.model} ...")
@@ -121,7 +136,7 @@ def main():
     for n in lengths:
         gc.collect()
         torch.cuda.empty_cache()
-        torch.cuda.reset_peak_memory_stats()
+        _reset_peak()
         before = _allocated()
 
         ids = torch.randint(0, tok.vocab_size, (1, n), device=model.device)
@@ -130,7 +145,7 @@ def main():
         cache = out.past_key_values
 
         cache_bytes = _allocated() - before
-        peak = torch.cuda.max_memory_allocated() - before
+        peak = _max_allocated() - before
         measured[n] = cache_bytes
         print(f"{n:>8} {cache_bytes/MB:>10.1f} {cache_bytes/n/1024:>10.2f} {peak/MB:>10.1f}")
 
@@ -138,11 +153,13 @@ def main():
             print(f"\n  {describe_cache(cache)}")
             if args.test_offload:
                 layers = cache_layers(cache)
+                orig_devices = [(k.device, v.device) for k, v in layers]
                 torch.cuda.synchronize(); t0 = time.perf_counter()
                 cpu = [(k.to("cpu", non_blocking=False), v.to("cpu", non_blocking=False))
                        for k, v in layers]
                 torch.cuda.synchronize(); t1 = time.perf_counter()
-                _ = [(k.to(model.device), v.to(model.device)) for k, v in cpu]
+                _ = [(k.to(kd), v.to(vd))
+                     for (k, v), (kd, vd) in zip(cpu, orig_devices)]
                 torch.cuda.synchronize(); t2 = time.perf_counter()
                 print(f"  offload  GPU->CPU {1000*(t1-t0):7.1f} ms"
                       f"   CPU->GPU {1000*(t2-t1):7.1f} ms"
@@ -169,7 +186,8 @@ def main():
     print(f"\n{'='*66}\nCOLONY CAPACITY")
     print(f"  per agent @ {ceiling} tokens   {per_agent/MB:7.1f} MB")
     print(f"  usable headroom (85% free)  {headroom/GB:7.2f} GB")
-    print(f"  concurrent agent caches     {int(headroom // per_agent)}")
+    concurrent = int(headroom // per_agent) if per_agent > 0 else 0
+    print(f"  concurrent agent caches     {concurrent}")
     print(f"\n  orchestrator.py currently caps fan-out at "
           f"MAX_SUBTASKS_ROOT=3, MAX_SUBTASKS_NON_ROOT=2, and frees caches "
           f"only in terminate().")

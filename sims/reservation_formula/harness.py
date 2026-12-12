@@ -72,19 +72,23 @@ class Plan:
         return 1 if not self.children else sum(c.leaves() for c in self.children)
 
     @staticmethod
-    def attempt_succeeds(b: "Behave", cap: int = 4) -> bool:
+    def attempt_succeeds(b: "Behave", cap: Optional[int] = None) -> bool:
         """Would this one agent reach a promote under the real cycle cap?
-        Cycle 1 is think-only (non-terminal 1), each THINK decision is +1,
-        each WARN is +1 and a WARN that reaches the cap respawns; EXECUTE and
-        DIE respawn. SPAWN hands off and is not counted."""
+        Includes THINK_CYCLES_BEFORE_DECIDE pre-decide cycles (0 under PATCH 46,
+        1 on pre-PATCH-46 snapshots), each THINK decision (+1), and each WARN (+1);
+        a WARN that reaches the cap respawns. EXECUTE and DIE respawn; SPAWN hands
+        off and is not counted."""
+        if cap is None:
+            cap = Agent.MAX_NON_TERMINAL_CYCLES
+        pre_think = max(0, getattr(Agent, "THINK_CYCLES_BEFORE_DECIDE", 0))
         if b.action == "die":
             return False
         if b.action == "too_large":
             return True  # converts; the decomposer attempt is judged on its own
         # A capped agent still gets its (forced) REPORT judged once.
-        nt = 1 + (b.thinks if b.action != "think_loop" else cap)
+        nt = pre_think + (b.thinks if b.action != "think_loop" else cap)
         if b.action == "spawn":
-            nt = 1 + b.thinks + b.report_thinks
+            nt = pre_think + b.thinks + b.report_thinks
         for i in range(8):
             v = b.verdicts[min(i, len(b.verdicts) - 1)]
             if v == "promote":
@@ -282,7 +286,7 @@ class ScriptJudge:
     tier 2 (free) on warn."""
 
     def decide(self, agent, output=None, output_type="text", output_embedding=None,
-               target_embedding=None, needs_deep_check=False):
+               target_embedding=None, needs_deep_check=False, **_extra):
         w = WORLD
         st = w.agent_state.get(agent.agent_id)
         if st is None:

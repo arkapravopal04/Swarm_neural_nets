@@ -106,6 +106,32 @@ def crop_cache(cache, length):
                         for k, v in cache_layers(cache)])
 
 
+def keep_sink_and_last(cache, last_n, sink=4):
+    """Returns a copy keeping the first `sink` attention-sink tokens and the
+    last `last_n` tokens (with their original RoPE rotations preserved)."""
+    total = cache_len(cache)
+    if last_n < 0:
+        raise ValueError(f"last_n must be >= 0, got {last_n}")
+    if sink < 0:
+        raise ValueError(f"sink must be >= 0, got {sink}")
+    if total <= sink + last_n:
+        return clone_cache(cache)
+    layers = cache_layers(cache)
+    out = []
+    for k, v in layers:
+        if sink == 0:
+            kk = k[:, :, total - last_n:, :].clone() if last_n else k[:, :, :0, :].clone()
+            vv = v[:, :, total - last_n:, :].clone() if last_n else v[:, :, :0, :].clone()
+        elif last_n == 0:
+            kk = k[:, :, :sink, :].clone()
+            vv = v[:, :, :sink, :].clone()
+        else:
+            kk = torch.cat([k[:, :, :sink, :], k[:, :, total - last_n:, :]], dim=2)
+            vv = torch.cat([v[:, :, :sink, :], v[:, :, total - last_n:, :]], dim=2)
+        out.append((kk, vv))
+    return build_cache(out)
+
+
 def describe_cache(cache):
     layers = cache_layers(cache)
     if not layers:

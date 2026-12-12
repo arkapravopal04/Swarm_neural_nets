@@ -253,12 +253,11 @@ class _AlwaysPromotes:
         return {"verdict": "promote", "reason": "ok"}
 
 
-def _drive_colony(judge, ticks=300):
+def _drive_colony(monkeypatch, judge, ticks=300):
     """Run the real tick loop with an agent that always REPORTs after a
     full-cap think()+decide() cycle. Returns the settled orchestrator."""
     from agent_node import Agent, agent_cycle_tokens
 
-    original_run = Agent.run
     chars = agent_cycle_tokens("executor") * 4        # _CHARS_PER_TOKEN
     seq = [0]
 
@@ -268,47 +267,44 @@ def _drive_colony(judge, ticks=300):
         self.report(f"answer variant {seq[0]}")
         return "REPORT"
 
-    Agent.run = always_reports
-    try:
-        orch = _orchestrator(starting_budget=2500)
-        orch.judge = judge
-        orch.model, orch.tokeniser = object(), object()
-        orch.root_task_id = "t-parent"
-        orch.live_agents["a1"] = Agent(object(), object(), orch.messenger,
-                                       orch.colony.get_agent("a1"))
-        for _ in range(ticks):
-            if orch.task_graph.tasks["t-1"].status in (2, 3):
-                break
-            orch.tick()
-        else:
-            raise AssertionError("did not settle")
-    finally:
-        Agent.run = original_run
+    monkeypatch.setattr(Agent, "run", always_reports)
+    orch = _orchestrator(starting_budget=2500)
+    orch.judge = judge
+    orch.model, orch.tokeniser = object(), object()
+    orch.root_task_id = "t-parent"
+    orch.live_agents["a1"] = Agent(object(), object(), orch.messenger,
+                                   orch.colony.get_agent("a1"))
+    for _ in range(ticks):
+        if orch.task_graph.tasks["t-1"].status in (2, 3):
+            break
+        orch.tick()
+    else:
+        raise AssertionError("did not settle")
 
     return orch
 
 
-def _drive(judge, ticks=300):
+def _drive(monkeypatch, judge, ticks=300):
     """(status, reason, energy, agents) for the tests that only read those."""
-    orch = _drive_colony(judge, ticks)
+    orch = _drive_colony(monkeypatch, judge, ticks)
     return (orch.task_graph.tasks["t-1"].status,
             orch.abandon_reasons.get("t-1"),
             orch.colony.task_energy_spent.get("t-1", 0),
             1 + orch.respawn_counts.get("t-1", 0))
 
 
-def test_healthy_task_is_never_touched_by_the_ceiling():
-    status, reason, energy, agents = _drive(_AlwaysPromotes())
+def test_healthy_task_is_never_touched_by_the_ceiling(monkeypatch):
+    status, reason, energy, agents = _drive(monkeypatch, _AlwaysPromotes())
 
     assert status == 2 and reason is None
     assert energy < _orchestrator().task_energy_ceiling()
 
 
-def test_runaway_task_is_stopped_by_the_ceiling_before_the_attempt_cap():
+def test_runaway_task_is_stopped_by_the_ceiling_before_the_attempt_cap(monkeypatch):
     """The behaviour the ceiling exists for and never had: under the old
     budget fraction this ran all 1+MAX_TASK_ATTEMPTS agents and was closed by
     the attempt cap at 214 energy."""
-    status, reason, energy, agents = _drive(_AlwaysWarns())
+    status, reason, energy, agents = _drive(monkeypatch, _AlwaysWarns())
 
     assert status == 3
     assert reason == "energy ceiling"
@@ -509,7 +505,7 @@ def test_an_awaiting_decomposer_is_not_stopped_while_its_children_run():
     assert "t-parent" not in orch.abandoned_tasks
 
 
-def test_the_warn_loop_is_stopped_mid_agent_not_at_the_respawn_boundary():
+def test_the_warn_loop_is_stopped_mid_agent_not_at_the_respawn_boundary(monkeypatch):
     """The regression guard for how this was first got wrong.
 
     A REPORT the judge WARNs is the shape the runaway actually takes -- every
@@ -522,7 +518,7 @@ def test_the_warn_loop_is_stopped_mid_agent_not_at_the_respawn_boundary():
     """
     from agent_node import agent_cycle_tokens
 
-    orch = _drive_colony(_AlwaysWarns())
+    orch = _drive_colony(monkeypatch, _AlwaysWarns())
     ceiling = orch.task_energy_ceiling()
     spent = orch.colony.task_energy_spent["t-1"]
 

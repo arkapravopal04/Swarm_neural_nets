@@ -139,9 +139,11 @@ tolerance is used):
   energy-trace row.
 - **Otherwise:** set `self.resolved_by = "colony"`, store the fallback line and
   `self.shared_plan`, and run as today.
-- **With n=1:** there is no vote. An uncapped numeric/letter answer goes to the
-  colony with its plan, which is the same path as a disagreement. The fallback
-  is still recorded.
+- **With n=1 (current default):** there is no vote. When a single run finishes uncapped
+  with a valid numeric/letter answer (and `settle=True`), it settles the item directly
+  (`resolved_by = "thinker"`), matching the plain-call behaviour. A capped run never
+  settles: it falls through to the colony (`resolved_by = "colony"`) with its extracted
+  plan and forced fallback answer.
 - The thinker's tokens are not billed to the colony energy budget (it runs before
   the budget exists). They are recorded in the summary row instead.
 
@@ -190,7 +192,7 @@ the PATCH 29 `request_text` pattern:
 - New setting `THINK_FIRST` (on for time, g6 and g5, **off for g4** and judge). G4 compares the
   adapter against the base model. The thinker runs with the adapter off in both
   arms and would wash that difference out.
-- `THINK_N=3`, and `THINK_PLAN=1`.
+- `THINK_N=1` (default since the 2026-11-23 timing update; `n=3` only when batching stays within 1.5x single-call cost), and `THINK_PLAN=1`.
 
 ## Gate
 
@@ -230,7 +232,9 @@ every item. Reported:
   weights on a T4.
 - One g6 seed at n=3: 20 items x ~8 min of thinking + ~8 items that reach the
   colony x ~11 min = roughly 4.5 h.
-- At n=1 every item goes to the colony: 20 x (7 + 11) min = roughly 6 h.
+- At `n=1` capped runs (or `settle=False`) go to the colony: `THINK_N=1` settled
+  items skip the colony (~7 min each), while unsettled items run `~7 + 11 min` through
+  the colony. With `n=3` (~8 min thinking batch), only disagreements reach the colony.
 - **About 9 h of quota is left this week.** That covers one g6 seed (plus g5 at
   n=3), nothing more. g4 (40 items, ~7 h) moves to next week.
 - `THINK_PLAN=0` is a kill switch, not an ablation: this week's quota cannot pay

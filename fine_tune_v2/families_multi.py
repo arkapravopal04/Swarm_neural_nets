@@ -34,6 +34,8 @@ class Part:
     estimate: bool = False           # E4: the report rests on a labelled estimate
     wrong: Optional[tuple] = None    # (wrong report, critique) for E6
     keywords: tuple = ()             # requirement filter for executors
+    answer_value: object = None      # explicit solver key (float, list, or label) for score_eval
+    answer_kind: Optional[str] = None  # "value" | "values" | "label" | None (prose-only)
 
     @property
     def final_report(self):
@@ -114,77 +116,79 @@ ILLNESS = [
     "A {member} who falls ill is accompanied by their {leader} to a doctor. The other groups continue, and the {leader} updates the family by phone.",
 ]
 ROLLBACK = [
-    "Keep the old database read-only until the copy is verified. If checks fail, point the application back to the old database and investigate before retrying.",
-    "Take a full backup before the cutover and keep the old system running. If verification fails, switch traffic back to the old system and repeat the copy later.",
-    "Freeze writes on the old database, copy, then verify row counts. If any check fails, re-enable the old database and abandon the cutover for that window.",
-    "Leave the source untouched during the copy. On a failed check, redirect the application to the source and schedule a new window.",
-    "Snapshot the source first. If the new database fails its checks, restore service from the source and keep the snapshot for the retry.",
-    "Run the old and new databases side by side until checks pass. On failure, keep serving from the old one and roll the cutover back.",
+    "Keep the old {srv} read-only until the copy is verified. If checks fail, point the application back to the old {srv} and investigate before retrying.",
+    "Take a full backup before the cutover and keep the old {srv} running. If verification fails, switch traffic back and repeat the copy later.",
+    "Freeze writes on the old {srv}, copy, then verify row counts. If any check fails, re-enable the old {srv} and abandon the cutover for that window.",
+    "Leave the source {srv} untouched during the copy. On a failed check, redirect the application back to it and schedule a new window.",
+    "Snapshot the source {srv} first. If verification fails, restore service from the old {srv} and keep the snapshot for the retry.",
+    "Run the old and new {srv} side by side until checks pass. On failure, keep serving from the old one and roll the cutover back.",
 ]
 NOTIFY = [
-    "Email every client the new address a week before the move, and update the website and invoices on moving day.",
-    "Send clients a short notice with the new address and the moving date, then update letterheads and the website.",
-    "Tell clients by email and phone about the new address, and change the address on invoices and the website.",
-    "Write to all clients with the new address and the date it takes effect, and update every listing that shows the old one.",
-    "Notify clients of the new address in writing, and update the website, signatures and invoice template on the move date.",
-    "Send each client the new address with the effective date, and correct the address on the website and billing.",
+    "Email every {team} client the new address a week before the move, and update the website and invoices on moving day.",
+    "Send {team} clients a short notice with the new address and moving date, then update letterheads and the website.",
+    "Tell {team} clients by email and phone about the new address, and change the address on invoices and the website.",
+    "Write to all {team} clients with the new address and effective date, and update every listing showing the old one.",
+    "Notify {team} clients of the new address in writing, and update the website, signatures and billing template on moving day.",
+    "Send each {team} client the new address and effective date, and correct the address on the website and invoices.",
 ]
 PACKING = [
-    "Pack each desk's equipment in its own labelled crate, with the owner's name and new desk number on the label.",
-    "Label every crate with its owner and destination desk, and pack cables in bags taped to their devices.",
-    "Give each person a crate labelled with their name and new desk, and keep shared equipment in crates marked by team.",
-    "Pack and label equipment per desk, listing the contents on each crate so it can be checked on arrival.",
-    "Use one labelled crate per person for their equipment, marked with the new desk, and pack shared items separately.",
-    "Pack equipment desk by desk into crates labelled with owner and new location, and list fragile items on top.",
+    "Pack each {team} desk's equipment in its own labelled crate, with the owner's name and new desk number on the label.",
+    "Label every {team} crate with its owner and destination desk, and pack cables in bags taped to their devices.",
+    "Give each {team} member a crate labelled with name and new desk, keeping shared gear in separate marked crates.",
+    "Pack and label {team} equipment per desk, listing the contents on each crate for checking on arrival.",
+    "Use one labelled crate per {team} person marked with the new desk, and pack shared items separately.",
+    "Pack {team} equipment desk by desk into crates labelled with owner and new location, listing fragile items on top.",
 ]
 NETWORK = [
-    "Check that every desk has a working network port, the wireless covers the whole floor, and the printer is reachable.",
-    "Test each desk's wired connection, confirm wireless coverage, and verify printers and shared drives before people arrive.",
-    "Confirm internet access, label each desk's network port, and test the printer and video room on the first morning.",
-    "Verify the router and switches, test every port, and check that the wireless reaches meeting rooms.",
-    "Make a checklist: internet line live, ports tested at every desk, wireless coverage checked, printer and shared drives working.",
-    "Before moving day, test the connection, every desk port and the wireless, and make sure shared printers respond.",
+    "Check that every {team} desk has a working network port, wireless reaches the whole floor, and the printer responds.",
+    "Test each {team} desk's wired connection, confirm wireless coverage, and verify printers and shared drives before staff arrive.",
+    "Confirm internet access for the {team}, label each desk's network port, and test the printer and meeting room.",
+    "Verify the {team} router and switches, test every port, and check wireless reach across meeting rooms.",
+    "Check the checklist for the {team}: internet line live, desk ports tested, wireless verified, printer and shared drives working.",
+    "Before moving day, test the {team} internet connection, every desk port and wireless, and confirm shared printers respond.",
 ]
 PRESS = [
-    "The press note announces the product, its price and launch date, and gives one quote and a contact for media.",
-    "Write a one-page note announcing the launch, the product's main use, its price, and a media contact.",
-    "The note states what the product does, its price and when it goes on sale, with a short quote and contact details.",
-    "Draft a short press note: the product, the price, the launch date, one customer-facing benefit, and a contact.",
-    "Announce the launch in a brief note with the product's purpose, price, availability date and a press contact.",
-    "A short release covers the product, its price, the launch date and who to contact for interviews.",
+    "The {prod} press note announces the launch, its price and release date, with one quote and a media contact.",
+    "Write a one-page {prod} release announcing the launch, main benefit, price, and press contact.",
+    "The {prod} press note states what it does, its price and sale date, with a brief quote and contact details.",
+    "Draft a short {prod} press note giving the price, launch date, key customer benefit, and media contact.",
+    "Announce the {prod} launch in a concise release covering purpose, price, availability date and interview contact.",
+    "A short {prod} release states the product summary, price, launch date and press contact details.",
 ]
 FLYER = [
-    "The flyer shows the product name, one image, the price and the launch date, with the venue at the bottom.",
-    "Design a single-page flyer with the product, its price, the event date and venue, and a clear headline.",
-    "The flyer carries a headline, a product photo, the price and the launch details in large type.",
-    "Make a flyer with the product name, a picture, the price and where and when the launch happens.",
-    "Lay out a flyer with one image, the product name, the price and the launch date and place.",
-    "A one-page flyer gives the headline, a product image, the price and the launch event details.",
+    "The {prod} flyer shows the product name, one image, the price and the launch date, with the venue at the bottom.",
+    "Design a single-page {prod} flyer with the product summary, price, event date and venue, and a clear headline.",
+    "The {prod} flyer carries a headline, product photo, price and launch details in bold type.",
+    "Make a {prod} flyer with its name, a picture, the price and where and when the launch happens.",
+    "Lay out a {prod} flyer with one image, the product name, price and launch date and venue.",
+    "A one-page {prod} flyer gives the headline, product photo, price and launch event details.",
 ]
 ROTA = [
-    "Rotate the families through the days in a fixed order so each family waters on the same weekday every week.",
-    "Assign families to days in turn and post the rota at the gate, swapping only by agreement.",
-    "List the families in order and give each pair of families a day, repeating the order each week.",
-    "Pair the families and give each pair a fixed watering day, kept the same every week.",
-    "Set a weekly rota in which each family's day stays fixed, with swaps noted on the board.",
-    "Put the families in a repeating order so every family waters on a regular day each week.",
+    "Rotate the families through the weekdays in a fixed order so each family waters on the same day every week.",
+    "Assign families to days in turn and post the rota at the gate, swapping only by mutual agreement.",
+    "List the families in order and give each pair a watering day, repeating the cycle each week.",
+    "Pair the families and give each pair a fixed watering day kept consistent every week.",
+    "Set a weekly rota in which each family's day stays fixed, with any swaps noted on the shed board.",
+    "Put the families in a repeating cycle so every family waters on a regular day each week.",
+    "Schedule each family on a fixed weekday on the garden board, rotating trades only when both agree.",
+    "Give every family a recurring weekday slot on the shed roster, keeping the cycle unchanged each week.",
 ]
 
 WELCOME = [
-    "Welcome everyone. Badges are at the front desk, sessions start on time in the rooms on your badge, and coffee is served between sessions.",
-    "Thank you for joining us. Please collect your badge at registration, check your room on the schedule, and enjoy coffee in the breaks.",
-    "A warm welcome to all attendees and speakers. Your badge shows your room; please arrive a few minutes early for each session.",
-    "We are glad you are here. Pick up your badge, find your room on the board, and join us for coffee between sessions.",
-    "Welcome to the event. Registration has your badge, the schedule lists each room, and coffee is available throughout the day.",
-    "Hello and welcome. Collect your badge, follow the signs to your room, and use the breaks to meet the speakers.",
+    "Welcome to the {name}. Badges are at the front desk, sessions start on time, and coffee is served in the breaks.",
+    "Thank you for joining the {name}. Collect your badge at registration, check your room, and enjoy coffee between sessions.",
+    "A warm welcome to all {name} attendees and speakers. Your badge shows your room; please arrive slightly early.",
+    "We are glad you are at the {name}. Pick up your badge, check the board for rooms, and join us for coffee.",
+    "Welcome to the {name}. Registration has your badge, the timetable lists each room, and coffee runs all day.",
+    "Hello and welcome to the {name}. Collect your badge, follow the signs to your room, and meet speakers in breaks.",
 ]
 DOWNTIME = [
-    "Machines will be out of service one at a time during their scheduled slot; please plan work around the posted timetable.",
-    "Service runs this month. Each machine is down only during its slot on the board, so check the timetable before planning runs.",
-    "Planned maintenance is under way. Expect each machine to be unavailable during its posted slot, and report problems to the technician on duty.",
-    "Machines are being serviced in turn. The timetable at the entrance shows when each one is down.",
-    "Each machine will be briefly offline for service. See the posted schedule and avoid booking work in those slots.",
-    "Scheduled servicing is taking place. Please check which machines are down each day on the notice board.",
+    "Machines at the {plant} will be serviced one at a time during posted slots; please plan work around the timetable.",
+    "Maintenance at the {plant} runs this month. Each machine stops only during its posted slot, so check before scheduling runs.",
+    "Planned {plant} service is under way. Expect each machine offline only during its slot, and notify the duty technician of issues.",
+    "Machines at the {plant} are serviced in turn. The entrance board lists when each unit is out of action.",
+    "Each {plant} machine will pause briefly during its slot. Check the posted schedule before booking runs.",
+    "Scheduled servicing is running at the {plant}. See the notice board for each machine's downtime slot.",
 ]
 
 GROUP_TYPES = [
@@ -210,7 +214,8 @@ def estimate_leaf(label, text, keywords, given, ests, expr, cap, sentences):
         + "".join(f"{n} = {v}  # estimated\n" for n, v in ests) + f"show({expr})"
     fmt = dict(env, total=comma(total), cap=comma(cap))
     part = Part(label, text, keywords=keywords, estimate=True, code=code, printed=fnum(total),
-                after_tool=sentences.format(**fmt), report=None)
+                after_tool=sentences.format(**fmt), report=None,
+                answer_value=total, answer_kind="value")
     return part, total
 
 
@@ -266,7 +271,8 @@ def trip_budget(rng, p):
                      wrong=(f"Take the {pp_t if pp * mem_n < flat else flat_t}: the {pp_t} is {comma(pp)} x {mem_n} = "
                             f"{comma(pp * mem_n)} rupees.",
                             f"The output counts only the {mem_n} {members}; the {lead_n} {leaders} travel too, "
-                            f"so the {pp_t} is priced for {people} people."))
+                            f"so the {pp_t} is priced for {people} people."),
+                     answer_value=[cheaper[1], diff], answer_kind="values")
     meals, _ = estimate_leaf(
         "meals", m_txt[0].upper() + m_txt[1:] + ".", ("meal", "day"),
         [(members.replace(" ", "_"), mem_n), (leaders.replace(" ", "_"), lead_n)],
@@ -280,7 +286,8 @@ def trip_budget(rng, p):
                   report=(f"Make {lead_n} groups of {per_group} {members}, one {leader} each: {mem_n} / {lead_n} = "
                           f"{per_group}. Every {member} is in exactly one group."),
                   wrong=(f"Make {per_group} groups of {lead_n} {members}.",
-                         f"The output swaps the numbers: {lead_n} {leaders} means {lead_n} groups, of {per_group} each."))
+                         f"The output swaps the numbers: {lead_n} {leaders} means {lead_n} groups, of {per_group} each."),
+                  answer_value=[per_group], answer_kind="values")
     illness = Part("illness", i_txt[0].upper() + i_txt[1:] + ".", keywords=("ill",),
                    report=pick(rng, ILLNESS).format(leader=leader, member=member))
     reqs = _requirement_lines([("Total budget", f"{comma(budget)} rupees"),
@@ -327,23 +334,28 @@ def event_terminal(rng, p):
         "drinks", w_txt[0].upper() + w_txt[1:] + ".", ("drink",),
         [("guests", guests)], [("drinks_per_guest", drinks_each), ("rupees_per_drink", drink_cost)],
         "guests * drinks_per_guest * rupees_per_drink", drinks_cap,
-        pick(rng, ["Welcome drinks cost about {total} rupees, under the {cap} limit, at about {drinks_per_guest} "
-                   "drinks per guest and {rupees_per_drink} rupees a drink (estimated).",
-                   "Welcome drinks come to about {total} rupees at about {rupees_per_drink} rupees a drink and "
-                   "{drinks_per_guest} drinks per guest (estimated), under the {cap} limit."]))
+        pick(rng, ["Welcome drinks cost about {total} rupees (estimated), under {cap}. "
+                   "That assumes about {drinks_per_guest} drinks per guest and about {rupees_per_drink} rupees each.",
+                   "Drinks come to about {total} rupees (estimated), under {cap}. "
+                   "That assumes about {rupees_per_drink} rupees a drink and about {drinks_per_guest} per guest."]))
     vp = Part("venue", v_txt[0].upper() + v_txt[1:] + ".", keywords=("hall", "venue"),
-              report=(f"Choose {venue_name}: {comma(venue)} rupees, since {hall_pp} x {guests} = {comma(pp_total)} "
-                      f"against {comma(hall_flat)} flat."))
+              report=(f"Choose {venue_name}: {comma(venue)} rupees. The per-guest hall is "
+                      f"{hall_pp} x {guests} = {comma(pp_total)} vs {comma(hall_flat)} flat."),
+              answer_value=[venue], answer_kind="values")
     cp = Part("catering", c_txt[0].upper() + c_txt[1:] + ".", keywords=("catering",),
-              report=f"Catering costs {cater_pp} x {guests} = {comma(cater)} rupees.")
+              report=f"Catering costs {comma(cater)} rupees. ({cater_pp} x {guests} = {comma(cater)}.)",
+              answer_value=[cater], answer_kind="values")
     dp = Part("decor", d_txt[0].upper() + d_txt[1:] + ".", keywords=("decoration",),
-              report=f"Decorations cost {comma(decor)} rupees, as given.")
-    verdict = (f"within the {comma(budget)} budget by {comma(budget - total)}" if within
-               else f"over the {comma(budget)} budget by {comma(total - budget)}")
+              report=f"Decorations cost {comma(decor)} rupees.",
+              answer_value=[decor], answer_kind="values")
+    verdict = (f"under {comma(budget)} by {comma(budget - total)}" if within
+               else f"over {comma(budget)} by {comma(total - budget)}")
     kp = Part("check", k_txt[0].upper() + k_txt[1:] + ".", deps=["venue", "catering", "decor"],
               keywords=("budget", "total"),
-              report=(f"The total is {comma(venue)} + {comma(cater)} = {comma(venue + cater)}, and "
-                      f"{comma(venue + cater)} + {comma(decor)} = {comma(total)} rupees, {verdict} rupees."))
+              report=(f"Total is {comma(total)} rupees, {verdict} rupees. "
+                      f"{comma(venue)} + {comma(cater)} = {comma(venue + cater)}, and "
+                      f"{comma(venue + cater)} + {comma(decor)} = {comma(total)}."),
+              answer_value=[total, abs(budget - total)], answer_kind="values")
     reqs = _requirement_lines([("Total budget", f"{comma(budget)} rupees"), ("Guests", str(guests)),
                                ("Catering", f"{cater_pp} rupees per guest"), ("Decorations", f"{comma(decor)} rupees"),
                                ("Welcome drinks", f"under {comma(drinks_cap)} rupees")])
@@ -369,14 +381,16 @@ def staged_circuit(rng, p):
     ]
     request = intros[p % len(intros)].format(dev=dev, r=r, v=v, h=hours, c=rate)
     request += " Find the current it draws, then its power, then its daily electricity cost."
-    cur = Part("current", f"Find the current the {dev} draws.", keywords=("current",),
-               report=f"The current is {v} / {r} = {i} A.")
-    power = Part("power", f"Find the power of the {dev}.", deps=["current"], keywords=("power",),
-                 report=f"The power is {v} x {i} = {comma(pw)} W, using the {i} A current.")
+    cur = Part("current", f"Find the current the {r}-ohm {dev} draws on {v} V.", keywords=("current",),
+               report=f"The current is {v} / {r} = {i} A.",
+               answer_value=[i], answer_kind="values")
+    power = Part("power", f"Find the power of the {dev} at {v} V.", deps=["current"], keywords=("power",),
+                 report=f"Using the {i} A current, the power is {v} x {i} = {comma(pw)} W.",
+                 answer_value=[pw], answer_kind="values")
     code = SHOW_HELPER + f"power_w = {pw}\nhours = {hours}\nrate = {rate}\nshow(round(power_w * hours / 1000 * rate, 8))"
     printed = fnum(cost)
-    costp = Part("cost", f"Find the daily electricity cost of the {dev}.", deps=["power"], keywords=("cost", "electricity"),
-                 code=code, printed=printed,
+    costp = Part("cost", f"Find the daily electricity cost of the {dev} for {hours} hours at {rate} rupees per kWh.",
+                 deps=["power"], keywords=("cost", "electricity"), code=code, printed=printed,
                  after_tool=(f"The daily cost is {printed} rupees: {comma(pw)} W for {hours} hours at {rate} rupees "
                              f"per kWh."),
                  report=None)
@@ -418,13 +432,16 @@ def office_move(rng, p):
                         f"Seat each team together and leave the spare seats at the last table."
                         if n % k else
                         f"Use {tables} tables of {k}: {n} / {k} = {tables}. Seat each team together; "
-                        f"every table is full."))
+                        f"every table is full."),
+                answer_value=[tables], answer_kind="values")
     net = Part("network", "Prepare a network checklist for the new office.", keywords=("network",),
-               report=pick(rng, NETWORK))
+               report=pick(rng, NETWORK).format(team=team))
     setup = Part("setup", s_txt[0].upper() + s_txt[1:] + ".", role="decomposer", pieces=[seat, net],
                  keywords=("office", "seat", "network"))
-    pack = Part("packing", "Pack and label the equipment.", keywords=("pack", "label"), report=pick(rng, PACKING))
-    notify = Part("clients", "Send clients the new address.", keywords=("client", "address"), report=pick(rng, NOTIFY))
+    pack = Part("packing", "Pack and label the equipment.", keywords=("pack", "label"),
+                report=pick(rng, PACKING).format(team=team))
+    notify = Part("clients", "Send clients the new address.", keywords=("client", "address"),
+                  report=pick(rng, NOTIFY).format(team=team))
     reqs = _requirement_lines([("Team size", f"{n} people"), ("Table size", f"{k} people per table"),
                                ("Crates", f"under {comma(crate_cap)} rupees")])
     return Multi("office_move", "Professional Communications", request, [pack, setup, crates, notify], reqs,
@@ -465,17 +482,35 @@ def product_launch(rng, p):
     venue = Part("venue", f"Book a venue for {guests} guests: one at {comma(flat)} rupees flat or one at {per} rupees per guest.",
                  keywords=("venue",),
                  report=(f"Book {which}: {comma(venue_cost)} rupees, since {per} x {guests} = {comma(per_total)} "
-                         f"against {comma(flat)} flat."))
-    press = Part("press", "Write the press note for the launch.", keywords=("press",), report=pick(rng, PRESS))
-    flyer = Part("flyer", "Design the flyer for the launch.", keywords=("flyer",), report=pick(rng, FLYER))
-    materials = Part("materials", "Prepare the launch materials: a press note and a flyer.", role="decomposer",
-                     pieces=[press, flyer], keywords=("material", "press", "flyer"))
+                         f"against {comma(flat)} flat."),
+                 answer_value=[venue_cost], answer_kind="values")
+    press_tasks = [
+        f"Write the press note for the {prod}.",
+        f"Draft a launch press note announcing the {prod}.",
+        f"Prepare the media press note covering the {prod}.",
+        f"Produce a concise press note for our {prod}.",
+        f"Compose the {prod} launch press note.",
+    ]
+    flyer_tasks = [
+        f"Design the flyer for the {prod}.",
+        f"Lay out a launch flyer featuring the {prod}.",
+        f"Create a one-page flyer for our {prod}.",
+        f"Prepare the event flyer showcasing the {prod}.",
+        f"Make a product flyer for the {prod}.",
+    ]
+    press = Part("press", press_tasks[p % len(press_tasks)], keywords=("press",),
+                 report=pick(rng, PRESS).format(prod=prod))
+    flyer = Part("flyer", flyer_tasks[p % len(flyer_tasks)], keywords=("flyer",),
+                 report=pick(rng, FLYER).format(prod=prod))
+    materials = Part("materials", f"Prepare the {prod} launch materials: a press note and a flyer.",
+                     role="decomposer", pieces=[press, flyer], keywords=("material", "press", "flyer"))
     event = Part("event", ev_txt[0].upper() + ev_txt[1:] + ".", role="decomposer", pieces=[venue, materials],
                  keywords=("event", "venue"))
     train = Part("training", tr_txt[0].upper() + tr_txt[1:] + ".", keywords=("train", "sales"),
                  report=(f"Run {groups} training groups: {staff} / {gsize} "
                          + (f"rounds up to {groups}. " if staff % gsize else f"= {groups}. ") +
-                         f"Each group gets the same session on the product and its price."))
+                         f"Each group gets the same session on the product and its price."),
+                 answer_value=[groups], answer_kind="values")
     reqs = _requirement_lines([("Unit cost", f"{comma(cost)} rupees"), ("Margin", f"{margin}%"),
                                ("Guests", str(guests)), ("Sales team", f"{staff} people in groups of {gsize}")])
     return Multi("product_launch", "Professional Communications", request, [price_p, event, train], reqs,
@@ -502,18 +537,20 @@ def data_migration(rng, p):
              f"copy time plus a 1-hour check")
     r_txt = "write a rollback plan"
     request = intros[p % len(intros)].format(N=comma(records), r=comma(rate)) + f" Please {e_txt}, {c_txt}, and {r_txt}."
-    est = Part("estimate", "Estimate the copy time in hours.", keywords=("copy", "time"),
+    est = Part("estimate", f"Estimate the copy time in hours for {comma(records)} records at {comma(rate)} records per second.",
+               keywords=("copy", "time"),
                code=SHOW_HELPER + f"records = {records}\nrate = {rate}\nshow(round(records / rate / 3600, 8))",
                printed=fnum(records / rate / 3600),
                after_tool=(f"The copy takes {fnum(records / rate / 3600)} hours for {comma(records)} records at "
                            f"{comma(rate)} records per second."))
     pick_txt = (f"Use {choice}: the {fnum(hours)}-hour copy plus the 1-hour check needs {fnum(need)} hours."
                 if choice else
-                f"Neither window fits: the {fnum(hours)}-hour copy plus the 1-hour check needs {fnum(need)} hours, "
-                f"more than {w2}.")
+                f"Neither window fits (Sunday is {w2} hours): the {fnum(hours)}-hour copy plus the 1-hour check needs {fnum(need)} hours.")
     win = Part("window", c_txt[0].upper() + c_txt[1:] + ".", deps=["estimate"], keywords=("window", "cutover"),
-               report=pick_txt)
-    rb = Part("rollback", "Write a rollback plan.", keywords=("rollback",), report=pick(rng, ROLLBACK))
+               report=pick_txt, answer_value=[need], answer_kind="values")
+    srv = pick(rng, ["database", "primary node", "source server", "legacy cluster", "archive host"])
+    rb = Part("rollback", f"Write a rollback plan for the {srv}.", keywords=("rollback",),
+              report=pick(rng, ROLLBACK).format(srv=srv))
     reqs = _requirement_lines([("Records", comma(records)), ("Copy rate", f"{comma(rate)} records per second"),
                                ("Saturday window", f"{w1} hours"), ("Sunday window", f"{w2} hours")])
     return Multi("data_migration", "Data Engineering", request, [est, win, rb], reqs, figures=dict(hours=hours))
@@ -540,14 +577,18 @@ def lab_study(rng, p):
     request += (f" Each participant gives {samples} samples, each sample costs {price} rupees to process, and the lab "
                 f"processes {per_day} samples a day. Find the group size, the total processing cost, and the number of "
                 f"days processing takes.")
-    gp = Part("size", "Find the group size.", keywords=("group",),
-              report=f"Each group has {people} / {groups} = {per} participants.")
-    cp = Part("cost", "Find the total processing cost.", keywords=("cost",),
+    gp = Part("size", f"Find the group size for {people} participants in {groups} groups.", keywords=("group",),
+              report=f"Each group has {people} / {groups} = {per} participants.",
+              answer_value=[per], answer_kind="values")
+    cp = Part("cost", f"Find the total processing cost at {samples} samples per participant and {price} rupees per sample.",
+              keywords=("cost",),
               report=(f"Processing costs {comma(cost)} rupees: {people} x {samples} = {total_samples} samples at "
-                      f"{price} rupees each."))
-    dp = Part("days", "Find the number of days processing takes.", keywords=("day",),
+                      f"{price} rupees each."),
+              answer_value=[cost], answer_kind="values")
+    dp = Part("days", f"Find the number of days processing takes at {per_day} samples a day.", keywords=("day",),
               report=(f"Processing takes {days} day{'s' if days != 1 else ''}: {total_samples} samples at "
-                      f"{per_day} a day" + (", rounded up to whole days." if total_samples % per_day else ".")))
+                      f"{per_day} a day" + (", rounded up to whole days." if total_samples % per_day else ".")),
+              answer_value=[days], answer_kind="values")
     reqs = _requirement_lines([("Participants", str(people)), ("Groups", str(groups)),
                                ("Samples per participant", str(samples)), ("Lab capacity", f"{per_day} samples per day")])
     return Multi("lab_study", "Biomedical & Life Sciences", request, [gp, cp, dp], reqs, figures=dict(cost=cost))
@@ -574,13 +615,18 @@ def garden_plan(rng, p):
     request += (f" {fam} families share the plots equally and water costs {water} rupees per plot per month. "
                 f"Find the number of plots, how many plots each family gets, the monthly water cost, and set a "
                 f"watering rota.")
-    np_ = Part("plots", "Find the number of plots.", keywords=("plot",),
-               report=f"There are {area} / {plot} = {plots} plots.")
-    ep = Part("share", "Find how many plots each family gets.", deps=["plots"], keywords=("family", "plot"),
-              report=f"Each family gets {plots} / {fam} = {each} plots, using the {plots} plots.")
-    wp = Part("water", "Find the monthly water cost.", deps=["plots"], keywords=("water",),
-              report=f"Water costs {plots} x {water} = {comma(monthly)} rupees a month.")
-    rp = Part("rota", "Set a watering rota.", keywords=("rota", "water"), report=pick(rng, ROTA))
+    np_ = Part("plots", f"Find the number of {plot}-square-metre plots in the {area} square metre garden.",
+               keywords=("plot",),
+               report=f"There are {area} / {plot} = {plots} plots.",
+               answer_value=[plots], answer_kind="values")
+    ep = Part("share", f"Find how many plots each of the {fam} families gets.", deps=["plots"],
+              keywords=("family", "plot"),
+              report=f"Using the {plots} plots, each family gets {plots} / {fam} = {each} plots.",
+              answer_value=[each], answer_kind="values")
+    wp = Part("water", f"Find the monthly water cost at {water} rupees per plot.", deps=["plots"], keywords=("water",),
+              report=f"Water costs {plots} x {water} = {comma(monthly)} rupees a month.",
+              answer_value=[monthly], answer_kind="values")
+    rp = Part("rota", f"Set a watering rota for the {fam} families.", keywords=("rota", "water"), report=pick(rng, ROTA))
     reqs = _requirement_lines([("Garden area", f"{area} square metres"), ("Plot size", f"{plot} square metres"),
                                ("Families", str(fam)), ("Water", f"{water} rupees per plot per month")])
     return Multi("garden_plan", "General Discourse", request, [np_, ep, wp, rp], reqs, figures=dict(plots=plots))
@@ -616,10 +662,13 @@ def conference_logistics(rng, p):
     request = intros[p % len(intros)].format(d=days, n=name, a=attendees, s=speakers, r=rooms)
     request += (f" Please count the name badges needed for everyone, split the attendees equally across the rooms, "
                 f"budget coffee so each day stays under {comma(coffee_cap)} rupees, and write the welcome message.")
-    bp = Part("badges", "Count the name badges needed for everyone.", keywords=("badge",),
-              report=f"Print {badges} badges: {attendees} attendees + {speakers} speakers = {badges}.")
-    rp = Part("rooms", "Split the attendees equally across the rooms.", keywords=("room",),
-              report=f"Put {per_room} attendees in each room: {attendees} / {rooms} = {per_room}.")
+    bp = Part("badges", f"Count the name badges needed for {attendees} attendees and {speakers} speakers.",
+              keywords=("badge",),
+              report=f"Print {badges} badges: {attendees} attendees + {speakers} speakers = {badges}.",
+              answer_value=[badges], answer_kind="values")
+    rp = Part("rooms", f"Split the {attendees} attendees equally across the {rooms} rooms.", keywords=("room",),
+              report=f"Put {per_room} attendees in each room: {attendees} / {rooms} = {per_room}.",
+              answer_value=[per_room], answer_kind="values")
     cp, _ = estimate_leaf(
         "coffee", f"Budget coffee so each day stays under {comma(coffee_cap)} rupees.", ("coffee",),
         [("attendees", attendees), ("speakers", speakers)], [("cups_each", est_cups), ("rupees_per_cup", cup)],
@@ -628,7 +677,8 @@ def conference_logistics(rng, p):
                    "{rupees_per_cup} rupees a cup and {cups_each} cups each (estimated).",
                    "Coffee comes to about {total} rupees a day at about {rupees_per_cup} rupees a cup and "
                    "{cups_each} cups each (estimated), under the {cap} limit."]))
-    wp = Part("welcome", "Write the welcome message.", keywords=("welcome",), report=pick(rng, WELCOME))
+    wp = Part("welcome", f"Write the welcome message for the {name}.", keywords=("welcome",),
+              report=pick(rng, WELCOME).format(name=name))
     reqs = _requirement_lines([("Attendees", str(attendees)), ("Speakers", str(speakers)),
                                ("Rooms", str(rooms)), ("Daily coffee cost", f"under {comma(coffee_cap)} rupees")])
     return Multi("conference_logistics", "Professional Communications", request, [bp, rp, cp, wp], reqs,
@@ -665,12 +715,14 @@ def maintenance_plan(rng, p):
                    "litres per machine and {rupees_per_litre} rupees a litre (estimated).",
                    "Cleaning fluid comes to about {total} rupees at about {rupees_per_litre} rupees a litre and "
                    "{litres_per_machine} litres per machine (estimated), under the {cap} limit."]))
-    sp = Part("split", "Split the machines equally among the technicians.", keywords=("technician",),
-              report=f"Give each technician {each} machines: {machines} / {techs} = {each}.")
-    cp = Part("parts", "Cost the spare parts.", keywords=("part",),
-              report=f"Spare parts cost {machines} x {comma(part_cost)} = {comma(parts_total)} rupees.")
-    dp = Part("notice", "Write the downtime notice for staff.", keywords=("notice", "downtime"),
-              report=pick(rng, DOWNTIME))
+    sp = Part("split", f"Split the {machines} machines equally among the {techs} technicians.", keywords=("technician",),
+              report=f"Give each technician {each} machines: {machines} / {techs} = {each}.",
+              answer_value=[each], answer_kind="values")
+    cp = Part("parts", f"Cost the {machines} spare parts at {comma(part_cost)} rupees each.", keywords=("part",),
+              report=f"Spare parts cost {machines} x {comma(part_cost)} = {comma(parts_total)} rupees.",
+              answer_value=[parts_total], answer_kind="values")
+    dp = Part("notice", f"Write the downtime notice for {plant} staff.", keywords=("notice", "downtime"),
+              report=pick(rng, DOWNTIME).format(plant=plant))
     reqs = _requirement_lines([("Machines", str(machines)), ("Technicians", str(techs)),
                                ("Spare part", f"{comma(part_cost)} rupees per machine"),
                                ("Cleaning fluid", f"under {comma(supply_cap)} rupees")])
@@ -716,16 +768,194 @@ def festival_plan(rng, p):
     request += (f" Each stall pays {fee} rupees. Please organise the stalls by planning the layout of the rows and "
                 f"preparing the vendor list, plan the safety cover, and work out the stall income.")
     layout = Part("layout", f"Plan the layout of {stalls} stalls in {rows} rows.", keywords=("stall", "row"),
-                  report=f"Put {per_row} stalls in each row: {stalls} / {rows} = {per_row}.")
+                  report=f"Put {per_row} stalls in each row: {stalls} / {rows} = {per_row}.",
+                  answer_value=[per_row], answer_kind="values")
     vendors = Part("vendors", "Prepare the vendor list.", keywords=("vendor",), report=pick(rng, STALL_NOTES))
     org = Part("stalls", "Organise the stalls by planning the layout of the rows and preparing the vendor list.",
                role="decomposer", pieces=[layout, vendors], keywords=("stall", "vendor", "row"))
     safety = Part("safety", "Plan the safety cover.", keywords=("safety",), report=pick(rng, SAFETY))
     money = Part("income", "Work out the stall income.", keywords=("income", "pay"),
-                 report=f"Stall income is {stalls} x {fee} = {comma(income)} rupees.")
+                 report=f"Stall income is {stalls} x {fee} = {comma(income)} rupees.",
+                 answer_value=[income], answer_kind="values")
     reqs = _requirement_lines([("Stalls", str(stalls)), ("Rows", str(rows)), ("Stall fee", f"{fee} rupees")])
     return Multi("festival_plan", "General Discourse", request, [org, safety, money], reqs,
                  figures=dict(income=income))
+
+
+SIGN_NOTES = [
+    "Order an illuminated {branch} fascia sign and vinyl window hours with the street number clearly legible.",
+    "Install the {branch} entrance signboard above the door and display weekday opening hours beside it.",
+    "Mount the main {branch} street sign at eye level and print directional signs for the service counter.",
+    "Put up the {branch} exterior fascia board and place clear queue signs near the reception desk.",
+    "Prepare a weatherproof {branch} shopfront sign and matching window lettering for business hours.",
+]
+BROCHURE_NOTES = [
+    "Print a tri-fold {branch} leaflet listing hours, core services, phone number and the branch address.",
+    "Prepare a two-page {branch} handout covering opening times, contact details and how to book an appointment.",
+    "Lay out a concise {branch} welcome card with address, opening hours and customer support contacts.",
+    "Write a single-sheet {branch} brochure stating services offered, opening times and helpdesk contact.",
+    "Produce a counter {branch} flyer summarising opening hours, services and telephone support.",
+]
+DESK_NOTES = [
+    "Brief {branch} opening-day staff on visitor check-in, emergency exits and handover procedures before doors open.",
+    "Assign {branch} counter volunteers, test point-of-sale terminals and post the supervisor escalation number.",
+    "Run a {branch} pre-opening walkthrough covering reception duties, fire exits and daily cash-up rules.",
+    "Prepare a {branch} opening checklist for reception staff: keys, terminal checks and customer sign-in.",
+    "Hold a short {branch} team briefing on reception greeting, queue management and end-of-day lock-up.",
+]
+
+
+def branch_opening(rng, p):
+    """3-level train family (D11): gives N2 a second train family alongside product_launch."""
+    staff = rng.choice([12, 16, 20, 24, 30])
+    shifts = rng.choice([2, 3, 4])
+    while staff % shifts:
+        shifts -= 1
+    per_shift = staff // shifts
+    desks = rng.choice([4, 6, 8, 10])
+    monitor_cost = rng.choice([8000, 10000, 12000, 15000])
+    equip_total = desks * monitor_cost
+    cap_per_shift = rng.choice([10000, 15000, 20000])
+    est_uniform = rng.choice([800, 1000, 1200])
+    while est_uniform * staff >= cap_per_shift * shifts:
+        est_uniform -= 100
+    branch = pick(rng, ["city branch", "north clinic", "harbour depot", "park showroom", "station kiosk"])
+    intros = [
+        "We are opening a new {b} with {s} staff working across {sh} equal shifts.",
+        "Our {b} opens next month with {s} staff split evenly into {sh} shifts.",
+        "A new {b} requires {s} staff organised into {sh} shifts of equal size.",
+        "The {b} launch covers {s} staff over {sh} equal shifts.",
+        "{s} staff in {sh} equal shifts will run the new {b}.",
+    ]
+    eq_txt = f"cost the {desks} desk terminals at {comma(monitor_cost)} rupees each"
+    sh_txt = f"assign {staff} staff across {shifts} shifts"
+    sg_txt = "prepare the branch materials: an entrance sign note and a customer brochure"
+    ops_txt = (f"run opening operations by assigning the {staff} staff across {shifts} shifts and preparing the "
+               f"branch materials, an entrance sign note and a customer brochure")
+    br_txt = "write the opening-day desk briefing"
+    request = intros[p % len(intros)].format(b=branch, s=staff, sh=shifts)
+    request += f" There are {desks} desk terminals costing {comma(monitor_cost)} rupees each. Please {eq_txt}, {ops_txt}, and {br_txt}."
+    equip = Part("equipment", eq_txt[0].upper() + eq_txt[1:] + ".",
+                 code=SHOW_HELPER + f"desks = {desks}\ncost = {monitor_cost}\nshow(desks * cost)",
+                 printed=fnum(equip_total),
+                 after_tool=f"Total cost for the {desks} desk terminals at {comma(monitor_cost)} rupees each is {comma(equip_total)} rupees.",
+                 keywords=("terminal", "desk", "cost"), answer_value=equip_total, answer_kind="value")
+    roster = Part("roster", f"Assign {staff} staff equally across {shifts} shifts.", keywords=("staff", "shift"),
+                  report=f"Assign {per_shift} staff per shift: {staff} / {shifts} = {per_shift}.",
+                  answer_value=[per_shift], answer_kind="values")
+    sign_tasks = [
+        f"Write the entrance sign note for the {branch}.",
+        f"Specify the storefront sign plan for our {branch}.",
+        f"Prepare the {branch} entrance sign brief.",
+        f"Outline the shopfront sign note for the {branch}.",
+        f"Draft the {branch} entrance signage instructions.",
+    ]
+    brochure_tasks = [
+        f"Write the customer brochure note for the {branch}.",
+        f"Draft a visitor brochure plan for our {branch}.",
+        f"Prepare the {branch} customer brochure brief.",
+        f"Outline the service brochure for the {branch}.",
+        f"Produce the {branch} customer leaflet note.",
+    ]
+    sign = Part("sign", sign_tasks[p % len(sign_tasks)], keywords=("sign",),
+                report=pick(rng, SIGN_NOTES).format(branch=branch))
+    brochure = Part("brochure", brochure_tasks[p % len(brochure_tasks)], keywords=("brochure",),
+                    report=pick(rng, BROCHURE_NOTES).format(branch=branch))
+    materials = Part("materials", f"Prepare the {branch} materials: an entrance sign note and a customer brochure.",
+                     role="decomposer", pieces=[sign, brochure], keywords=("sign", "brochure", "material"))
+    ops = Part("operations", ops_txt[0].upper() + ops_txt[1:] + ".", role="decomposer",
+               pieces=[roster, materials], keywords=("shift", "material", "staff"))
+    brief = Part("briefing", br_txt[0].upper() + br_txt[1:] + ".", keywords=("briefing", "desk"),
+                 report=pick(rng, DESK_NOTES).format(branch=branch))
+    reqs = _requirement_lines([("Staff", str(staff)), ("Shifts", str(shifts)),
+                               ("Desk terminals", f"{desks} at {comma(monitor_cost)} rupees each")])
+    return Multi("branch_opening", "Professional Communications", request, [equip, ops, brief], reqs,
+                 figures=dict(equip_total=equip_total))
+
+
+BANNER_NOTES = [
+    "Print a backdrop {expo} banner with the theme title, dates and main sponsor logos near the base.",
+    "Hang an overhead {expo} entrance banner displaying event title, dates and directional hall arrows.",
+    "Mount a wide {expo} foyer banner stating dates, floor numbers and registration desk location.",
+    "Prepare a fabric {expo} stage banner showing the programme name, dates and partner credits.",
+    "Order two standing {expo} banners with opening hours, hall map key and sponsor line.",
+]
+PROG_NOTES = [
+    "Compile a pocket {expo} programme listing session times, room numbers and keynote titles.",
+    "Produce a folded {expo} schedule with track times, hall map and speaker index.",
+    "Print a one-sheet {expo} timetable grouping morning and afternoon sessions by room.",
+    "Lay out a concise {expo} guide with talk times, room codes and registration desk hours.",
+    "Create a visitor {expo} programme sheet showing session blocks, room numbers and break times.",
+]
+STAGE_NOTES = [
+    "Confirm {expo} microphone checks, stage lighting cues and speaker arrival times shortly before doors open.",
+    "Assign a {expo} stage steward, test projection cables and distribute printed cue sheets to moderators.",
+    "Run a morning {expo} AV check covering lapel mics, slide clickers and emergency announcements.",
+    "Verify {expo} podium timers, backup laptops and stage entry cues with the technical crew.",
+    "Test {expo} hall acoustics, stage seating layout and moderator handover prompts ahead of opening.",
+]
+
+
+def expo_plan(rng, p):
+    """3-level held-out family (D11): provides N2 rows in locked.jsonl."""
+    booths = rng.choice([20, 24, 30, 36, 40])
+    aisles = rng.choice([2, 3, 4, 5])
+    while booths % aisles:
+        aisles -= 1
+    per_aisle = booths // aisles
+    chairs = rng.choice([80, 100, 120, 150])
+    rent = rng.choice([120, 150, 200, 250])
+    chair_cost = chairs * rent
+    expo = pick(rng, ["tech expo", "science fair", "makers showcase", "career forum", "green summit"])
+    intros = [
+        "Our {ex} has {b} exhibitor booths arranged in {a} equal aisles and needs {ch} chairs rented at {r} rupees each.",
+        "A {ex} is planning {b} booths across {a} equal aisles, plus {ch} hired chairs at {r} rupees apiece.",
+        "For the {ex}, {b} booths sit in {a} equal aisles and {ch} chairs are hired at {r} rupees per chair.",
+        "The {ex} sets up {b} booths in {a} aisles of equal length and rents {ch} chairs at {r} rupees each.",
+        "Planning the {ex}: {b} booths across {a} equal aisles, with {ch} rental chairs at {r} rupees each.",
+    ]
+    ch_txt = f"cost the {ch} hired chairs at {r} rupees each" if False else f"cost the {chairs} hired chairs at {rent} rupees each"
+    hall_txt = (f"organise the hall by planning the {booths} booths across {aisles} aisles and preparing the print "
+                f"collateral, a hall banner and a printed programme")
+    av_txt = "prepare the stage AV briefing"
+    request = intros[p % len(intros)].format(ex=expo, b=booths, a=aisles, ch=chairs, r=rent)
+    request += f" Please {ch_txt}, {hall_txt}, and {av_txt}."
+    chair_p = Part("chairs", ch_txt[0].upper() + ch_txt[1:] + ".",
+                   code=SHOW_HELPER + f"chairs = {chairs}\nrent = {rent}\nshow(chairs * rent)",
+                   printed=fnum(chair_cost),
+                   after_tool=f"Total cost for the {chairs} chairs at {rent} rupees each is {comma(chair_cost)} rupees.",
+                   keywords=("chair", "cost"), answer_value=chair_cost, answer_kind="value")
+    aisle_p = Part("aisles", f"Arrange the {booths} booths equally across {aisles} aisles.", keywords=("booth", "aisle"),
+                   report=f"Place {per_aisle} booths per aisle: {booths} / {aisles} = {per_aisle}.",
+                   answer_value=[per_aisle], answer_kind="values")
+    banner_tasks = [
+        f"Write the hall banner brief for the {expo}.",
+        f"Prepare the entrance banner note for our {expo}.",
+        f"Specify the {expo} hall banner design.",
+        f"Draft the stage and foyer banner brief for the {expo}.",
+        f"Outline the {expo} hall banner instructions.",
+    ]
+    prog_tasks = [
+        f"Write the printed programme brief for the {expo}.",
+        f"Prepare the visitor programme sheet for our {expo}.",
+        f"Specify the {expo} printed programme layout.",
+        f"Draft the session programme note for the {expo}.",
+        f"Outline the {expo} printed timetable brief.",
+    ]
+    banner = Part("banner", banner_tasks[p % len(banner_tasks)], keywords=("banner",),
+                  report=pick(rng, BANNER_NOTES).format(expo=expo))
+    prog = Part("programme", prog_tasks[p % len(prog_tasks)], keywords=("programme",),
+                report=pick(rng, PROG_NOTES).format(expo=expo))
+    collateral = Part("collateral", f"Prepare the {expo} print collateral: a hall banner and a printed programme.",
+                      role="decomposer", pieces=[banner, prog], keywords=("banner", "programme", "collateral"))
+    hall = Part("hall", hall_txt[0].upper() + hall_txt[1:] + ".", role="decomposer",
+                pieces=[aisle_p, collateral], keywords=("booth", "aisle", "banner", "programme"))
+    av = Part("stage", av_txt[0].upper() + av_txt[1:] + ".", keywords=("stage", "briefing"),
+              report=pick(rng, STAGE_NOTES).format(expo=expo))
+    reqs = _requirement_lines([("Booths", str(booths)), ("Aisles", str(aisles)),
+                               ("Chairs", f"{chairs} at {rent} rupees each")])
+    return Multi("expo_plan", "Professional Communications", request, [chair_p, hall, av], reqs,
+                 figures=dict(chair_cost=chair_cost))
 
 
 FAMILIES = {
@@ -733,5 +963,5 @@ FAMILIES = {
     "office_move": office_move, "product_launch": product_launch, "data_migration": data_migration,
     "lab_study": lab_study, "garden_plan": garden_plan,
     "conference_logistics": conference_logistics, "maintenance_plan": maintenance_plan,
-    "festival_plan": festival_plan,
+    "festival_plan": festival_plan, "branch_opening": branch_opening, "expo_plan": expo_plan,
 }

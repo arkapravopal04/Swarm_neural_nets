@@ -43,6 +43,9 @@ from itertools import combinations
 
 import torch
 
+import serving
+from bench_runner import colony_text
+
 SCHOOL = ("A school is taking 45 students and 5 teachers on a 3-day trip with a budget of "
           "180,000 rupees. Choose between a bus that costs 40,000 rupees in total and a train "
           "at 900 rupees per person, plan meals so that each day stays under 15,000 rupees, "
@@ -88,19 +91,28 @@ class Serving:
     and returns the caller's original prompt ids followed by the new tokens,
     so `outputs[0][prompt_len:]` in the caller still slices correctly."""
 
-    def __init__(self, model, tok, cond=PRODUCTION):
+    def __init__(self, model, tok, cond=PRODUCTION, prefill=""):
         self.model, self.tok, self.cond = model, tok, cond
+        self.prefill = prefill
         self.calls = []
-        self.stop_ids = {i for i in (tok.eos_token_id,
-                                     tok.convert_tokens_to_ids("<|im_end|>"),
-                                     tok.convert_tokens_to_ids("<|endoftext|>"))
-                         if isinstance(i, int) and i >= 0}
+        unk_id = getattr(tok, "unk_token_id", None)
+        ids = []
+        for t in ("<|im_end|>", "<|endoftext|>"):
+            tid = tok.convert_tokens_to_ids(t)
+            if isinstance(tid, int) and tid >= 0 and tid != unk_id:
+                ids.append(tid)
+        if isinstance(tok.eos_token_id, int) and tok.eos_token_id >= 0:
+            ids.append(tok.eos_token_id)
+        self.stop_ids = set(ids)
 
     def __getattr__(self, name):  # device, config, ... come from the model
         return getattr(self.model, name)
 
     def __call__(self, *a, **kw):  # think()'s manual forward pass, unchanged
         return self.model(*a, **kw)
+
+    def disable_adapter(self):
+        return contextlib.nullcontext()
 
     def _adapter_ctx(self):
         if self.cond.adapter:
@@ -111,22 +123,33 @@ class Serving:
             raise TypeError("base condition needs a PeftModel (disable_adapter)")
         return self.model.disable_adapter()
 
-    def chat_ids(self, text, thinking=False):
-        ids = self.tok.apply_chat_template(
+    def chat_ids(self, text, thinking=False, prefill=""):
+        rendered = self.tok.apply_chat_template(
             [{"role": "user", "content": text}], add_generation_prompt=True,
-            enable_thinking=thinking, return_tensors="pt")
-        if not torch.is_tensor(ids):  # BatchEncoding on some versions
+            enable_thinking=thinking, tokenize=False)
+        if prefill:
+            rendered = rendered + prefill
+        ids = self.tok(rendered, add_special_tokens=False, return_tensors="pt")
+        if not torch.is_tensor(ids):  # BatchEncoding
             ids = ids["input_ids"]
         return ids
 
     def generate(self, input_ids=None, attention_mask=None, **kw):
+        if serving.is_v2():
+            raise RuntimeError("probe4_serving.Serving requires HIVE_SERVING=legacy")
         c = self.cond
         orig = input_ids
         ids = orig
         if c.template == "chat":
             text = self.tok.decode(orig[0], skip_special_tokens=False)
-            ids = self.chat_ids(text, c.thinking).to(orig.device)
+            pre = ""
+            stripped = text.rstrip()
+            if self.prefill and stripped.endswith(self.prefill):
+                text, pre = stripped[:-len(self.prefill)], self.prefill
+            ids = self.chat_ids(text, c.thinking, prefill=pre).to(orig.device)
         mask = torch.ones_like(ids)
+        if self.stop_ids and "eos_token_id" not in kw:
+            kw["eos_token_id"] = sorted(self.stop_ids)
         if not c.penalties:
             kw.pop("repetition_penalty", None)
             kw.pop("no_repeat_ngram_size", None)
@@ -219,21 +242,35 @@ def _seed(i):
 # Sections
 # ---------------------------------------------------------------------------
 
+@contextlib.contextmanager
+def _legacy_serving():
+    prev = os.environ.get("HIVE_SERVING")
+    os.environ["HIVE_SERVING"] = "legacy"
+    try:
+        yield
+    finally:
+        if prev is None:
+            os.environ.pop("HIVE_SERVING", None)
+        else:
+            os.environ["HIVE_SERVING"] = prev
+
+
 def run_phaser(model, tok, embedder, out_dir, conds=SERVING_GRID, repeats=2):
     from problem_phaser import Problem_Phaser
     w = Writer(out_dir, "phaser")
-    for c in conds:
-        for i in range(repeats):
-            _seed(i)
-            s = Serving(model, tok, c)
-            spec = Problem_Phaser(s, tok, embed_model=embedder).parse_problem(SCHOOL)
-            goal = spec.get("goal", "")
-            reqs = [str(r) for r in spec.get("requirement") or []]
-            w(dict(cond=c.name, rep=i, goal=goal, constraints=reqs,
-                   goal_figures=figure_metrics(goal), constraint_figures=figure_metrics(" ".join(reqs)),
-                   goal_fidelity=spec.get("goal_fidelity"),
-                   constraint_fidelity=spec.get("constraint_fidelity"),
-                   calls=s.calls))
+    with _legacy_serving():
+        for c in conds:
+            for i in range(repeats):
+                _seed(i)
+                s = Serving(model, tok, c)
+                spec = Problem_Phaser(s, tok, embed_model=embedder).parse_problem(SCHOOL)
+                goal = spec.get("goal", "")
+                reqs = [str(r) for r in spec.get("requirement") or []]
+                w(dict(cond=c.name, rep=i, goal=goal, constraints=reqs,
+                       goal_figures=figure_metrics(goal), constraint_figures=figure_metrics(" ".join(reqs)),
+                       goal_fidelity=spec.get("goal_fidelity"),
+                       constraint_fidelity=spec.get("constraint_fidelity"),
+                       calls=s.calls))
     return w.rows
 
 
@@ -253,32 +290,33 @@ def run_decide(model, tok, out_dir, conds=SERVING_GRID, repeats=3, agents=DECIDE
     from event_queue import Messenger
     from text_utils import looks_degenerate
     w = Writer(out_dir, "decide")
-    for name, a in agents.items():
-        for c in conds:
-            for i in range(repeats):
-                _seed(i)
-                s = Serving(model, tok, c)
-                node = AgentNode(agent_id=f"{name}-{i}", role=a["role"], status="running",
-                                 parent_id=a["parent_id"], task=a["task"], task_id=f"t-{name}",
-                                 # root (no parent) is generation 0: Agent gives
-                                 # generation 0 the ROOT decomposer rule
-                                 generation=0 if a["parent_id"] is None else 1,
-                                 request_text=SCHOOL)
-                agent = Agent(tokeniser=tok, model=s, message=Messenger(), node=node)
-                error = None
-                try:
-                    result = agent.decide()
-                except Exception as e:  # a crash is a result here
-                    result, error = None, f"{type(e).__name__}: {e}"
-                last = s.calls[-1] if s.calls else {}
-                text = last.get("text", "")
-                m = _last_action_match(text)
-                w(dict(agent=name, cond=c.name, rep=i, attempts=len(s.calls),
-                       action=((m.group(1) or "").strip().upper() or None) if m is not None and m.groups() else None,
-                       result=repr(result)[:600], error=error,
-                       new_tokens=last.get("new_tokens"), stopped=last.get("stopped"),
-                       chars=len(text), degenerate=looks_degenerate(text),
-                       figures=figure_metrics(text), text=text, calls=s.calls))
+    with _legacy_serving():
+        for name, a in agents.items():
+            for c in conds:
+                for i in range(repeats):
+                    _seed(i)
+                    s = Serving(model, tok, c)
+                    node = AgentNode(agent_id=f"{name}-{i}", role=a["role"], status="running",
+                                     parent_id=a["parent_id"], task=a["task"], task_id=f"t-{name}",
+                                     # root (no parent) is generation 0: Agent gives
+                                     # generation 0 the ROOT decomposer rule
+                                     generation=0 if a["parent_id"] is None else 1,
+                                     request_text=SCHOOL)
+                    agent = Agent(tokeniser=tok, model=s, message=Messenger(), node=node)
+                    error = None
+                    try:
+                        result = agent.decide()
+                    except Exception as e:  # a crash is a result here
+                        result, error = None, f"{type(e).__name__}: {e}"
+                    last = s.calls[-1] if s.calls else {}
+                    text = last.get("text", "")
+                    m = _last_action_match(text)
+                    w(dict(agent=name, cond=c.name, rep=i, attempts=len(s.calls),
+                           action=((m.group(1) or "").strip().upper() or None) if m is not None and m.groups() else None,
+                           result=repr(result)[:600], error=error,
+                           new_tokens=last.get("new_tokens"), stopped=last.get("stopped"),
+                           chars=len(text), degenerate=looks_degenerate(text),
+                           figures=figure_metrics(text), text=text, calls=s.calls))
     return w.rows
 
 
@@ -306,19 +344,28 @@ def run_judge(model, tok, out_dir, conds=JUDGE_CONDS, cases=JUDGE_CASES):
     import main
     from judge import Judge
     w = Writer(out_dir, "judge")
-    for c, repeats in conds:
-        s = Serving(model, tok, c)
-        judge = Judge(llm_call_fn=main.build_llm_call_fn(s, tok))
-        for case in cases:
-            for i in range(repeats):
-                _seed(i)
-                n0 = len(s.calls)
-                r = judge.deep_critique(case["output"], case["task"], project_goal=SCHOOL)
-                last = s.calls[-1] if len(s.calls) > n0 else {}
-                w(dict(case=case["id"], expect=case["expect"], cond=c.name, rep=i,
-                       verdict=r.get("verdict"), right=r.get("verdict") == case["expect"],
-                       new_tokens=last.get("new_tokens"), stopped=last.get("stopped"),
-                       reasoning=r.get("reasoning", "")[:1500], raw=last.get("text", "")))
+    school_ids = {c["id"] for c in JUDGE_CASES}
+    with _legacy_serving():
+        for c, repeats in conds:
+            s = Serving(model, tok, c, prefill=Judge.VERDICT_PREFILL)
+            judge = Judge(llm_call_fn=main.build_llm_call_fn(s, tok))
+            for case in cases:
+                goal = case.get("project_goal", SCHOOL if case.get("id") in school_ids else None)
+                for i in range(repeats):
+                    _seed(i)
+                    n0 = len(s.calls)
+                    r = judge.deep_critique(
+                        case["output"], case["task"], project_goal=goal,
+                        built_on=case.get("built_on"),
+                        labelled_estimates=case.get("labelled_estimates"),
+                        tool_output=case.get("tool_output"),
+                        tool_code=case.get("tool_code"),
+                    )
+                    last = s.calls[-1] if len(s.calls) > n0 else {}
+                    w(dict(case=case["id"], expect=case["expect"], cond=c.name, rep=i,
+                           verdict=r.get("verdict"), right=r.get("verdict") == case["expect"],
+                           new_tokens=last.get("new_tokens"), stopped=last.get("stopped"),
+                           reasoning=r.get("reasoning", "")[:1500], raw=last.get("text", "")))
     return w.rows
 
 
@@ -327,14 +374,16 @@ def chat_once(model, tok, prompt, thinking, max_new_tokens, adapter=False, seed=
     hits the cap is closed with </think> and given 400 tokens to answer."""
     s = Serving(model, tok, Cond("chat", adapter, False, thinking=thinking))
     ids = s.chat_ids(prompt, thinking).to(model.device)
+    eos = sorted(s.stop_ids) or tok.eos_token_id
     sampling = (dict(do_sample=True, temperature=0.6, top_p=0.95, top_k=20) if thinking
                 else dict(do_sample=True, temperature=0.7, top_p=0.8, top_k=20))
     torch.manual_seed(seed)
     t0 = time.time()
+    closure_tokens = 0
     with s._adapter_ctx(), torch.no_grad():
         out = model.generate(input_ids=ids, attention_mask=torch.ones_like(ids),
                              max_new_tokens=max_new_tokens, pad_token_id=tok.pad_token_id,
-                             **sampling)
+                             eos_token_id=eos, **sampling)
         new = out[0, ids.shape[1]:]
         text = tok.decode(new, skip_special_tokens=False)
         capped = not any(t in s.stop_ids for t in new.tolist())
@@ -344,12 +393,15 @@ def chat_once(model, tok, prompt, thinking, max_new_tokens, adapter=False, seed=
             ids2 = torch.cat([out, tail], dim=1)
             out2 = model.generate(input_ids=ids2, attention_mask=torch.ones_like(ids2),
                                   max_new_tokens=400, pad_token_id=tok.pad_token_id,
-                                  do_sample=False)
-            text += "\n</think>\n\n" + tok.decode(out2[0, ids2.shape[1]:], skip_special_tokens=False)
+                                  eos_token_id=eos, do_sample=False)
+            closure_new = out2[0, ids2.shape[1]:]
+            closure_tokens = int(closure_new.shape[0])
+            text += "\n</think>\n\n" + tok.decode(closure_new, skip_special_tokens=False)
     for sp in ("<|im_end|>", "<|endoftext|>"):
         text = text.replace(sp, "")
     return dict(text=text, answer=strip_think(text) if thinking else text.strip(),
-                new_tokens=int(new.shape[0]), capped=capped,
+                new_tokens=int(new.shape[0]) + closure_tokens,
+                closure_tokens=closure_tokens, capped=capped,
                 seconds=round(time.time() - t0, 1))
 
 
@@ -361,14 +413,7 @@ def run_single(model, tok, out_dir, repeats=5, max_new_tokens=4096):
     return w.rows
 
 
-def bench_prompt(item):
-    """The export's text plus a choice item's options. The JSON format
-    sentence stays: hive_grader reads a JSON answer first."""
-    text = item["text"].rstrip()
-    if item.get("choices"):
-        text += "\n\nOptions: " + "; ".join(
-            f"{k}) {str(v).rstrip('. ')}" for k, v in sorted(item["choices"].items()))
-    return text
+bench_prompt = colony_text
 
 
 def run_bench(model, tok, items, out_dir, thinking, max_new_tokens):

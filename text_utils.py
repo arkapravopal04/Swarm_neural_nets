@@ -71,7 +71,7 @@ def normalize_identifier(raw, candidates, cutoff: float = 0.75, strip_chars: str
     for candidate in candidates:
         if not isinstance(candidate, str):
             continue
-        folded_map[_clean(candidate)] = candidate
+        folded_map.setdefault(_clean(candidate), candidate)
 
     if cleaned_raw in folded_map:
         return folded_map[cleaned_raw]
@@ -215,6 +215,8 @@ def dedupe_global_and_cap(text, max_chars: int = 400, keep_line_breaks: bool = F
             if key:
                 seen.add(key)
             deduped.append((sentence, separator))
+        elif keep_line_breaks and "\n" in separator and deduped and "\n" not in deduped[-1][1]:
+            deduped[-1] = (deduped[-1][0], separator)
     return _join_within_budget(
         [s for s, _ in deduped], max_chars,
         # The separator that followed each KEPT sentence, so a dropped
@@ -230,11 +232,12 @@ def dedupe_global_and_cap(text, max_chars: int = 400, keep_line_breaks: bool = F
 # "```Generate a parser." (no info string) occur, and a greedy \w+ cannot
 # tell them apart -- it ate the first real word of the goal.
 _FENCE = r"(?:`{3,}|~{3,})"
-_FENCE_INFO = (
+_FENCE_INFO_MULTI = (
     r"(?:python|py|json|markdown|md|text|txt|plaintext|bash|sh|shell|yaml|yml|"
-    r"xml|html|latex|tex|sql|cpp|c|java|javascript|js|typescript|ts|go|rust|"
-    r"r|matlab|pseudocode|code)"
+    r"xml|html|latex|tex|sql|cpp|java|javascript|js|typescript|ts|go|rust|"
+    r"matlab|pseudocode|code)"
 )
+_FENCE_INFO = rf"(?:{_FENCE_INFO_MULTI}|[cr](?=[ \t]*(?:\r?\n|$)))"
 # A line that is nothing but a fence, with or without an info string. Any
 # word is allowed here -- alone on its line there is no real text to eat.
 # Takes its newline with it, or stripping leaves a blank line in the
@@ -252,10 +255,10 @@ _LEADING_FENCE_RE = re.compile(
 _TRAILING_FENCE_RE = re.compile(
     rf"[ \t]*{_FENCE}[ \t]*(?:{_FENCE_INFO}\b[ \t]*)?$", re.IGNORECASE
 )
-# A short dangling run (one or two backticks) -- only ever stripped when
-# the text's backticks are unbalanced, so an inline `code span` at the
-# end of a sentence keeps its closing tick.
-_DANGLING_TICKS_RE = re.compile(r"[ \t]*`{1,2}[ \t]*$")
+# A single dangling backtick -- only ever stripped when the text's
+# backticks are unbalanced, so an inline `code span` at the end of a
+# sentence keeps its closing tick and 3 ticks don't collapse to 1.
+_DANGLING_TICKS_RE = re.compile(r"[ \t]*`[ \t]*$")
 
 
 def strip_code_fences(text):
@@ -325,8 +328,8 @@ def cut_at_code_block(text):
 # produced. Everything before the LAST one is derivation; what follows is
 # the constraint itself.
 _DERIVATION_JOIN_RE = re.compile(
-    r",?\s*(?:therefore|thus|hence|so|meaning|which means|implying that|"
-    r"so the constraint is|the constraint is|this means(?: that)?|"
+    r"(?:,\s*|\s+)(?:\b(?:therefore|thus|hence|so(?!\s+that\b)|meaning|which means|implying that|"
+    r"so the constraint is|the constraint is|this means(?: that)?)\b|"
     r"=>|->)\s*[:,]?\s+",
     re.IGNORECASE,
 )
@@ -512,13 +515,17 @@ _CODE_SIGNAL_RES = (
 
 _LATEX_COMMAND_RE = re.compile(r"\\[A-Za-z]+")
 _MATH_SPAN_RE = re.compile(
-    r"(?<!\\)\$\$?(?P<body>[^$\n]{1,300}?)(?<!\\)\$\$?"
+    r"(?<!\\)\$\$(?P<display>.{1,600}?)(?<!\\)\$\$"
+    r"|(?<!\\)\$(?P<body>[^$\n]{1,300}?)(?<!\\)\$"
     r"|\\\((?P<paren>.{1,300}?)\\\)"
     r"|\\\[(?P<bracket>.{1,300}?)\\\]",
     re.DOTALL,
 )
+_BRACE_GROUP = r"\{(?:[^{}]|\{[^{}]*\})*\}"
 _BARE_LATEX_RE = re.compile(
-    r"\\[dt]?frac\s*\{[^{}]*\}\s*\{[^{}]*\}"
+    rf"\\[dt]?frac\s*{_BRACE_GROUP}\s*{_BRACE_GROUP}"
+    rf"|\\sqrt(?:\s*\[[^\[\]]*\])?\s*{_BRACE_GROUP}"
+    rf"|\\(?:text|mathrm|mathbf|mathit|operatorname)\s*{_BRACE_GROUP}"
     r"|\\(?:times|cdot|div|pm|approx|leq|geq|neq|le|ge|sqrt|sum|prod|left|right)\b"
 )
 
@@ -533,9 +540,13 @@ def strip_math(text):
     def _span(m):
         nonlocal count
         body = m.group("body")
+        display = m.group("display")
         if body is not None and not (_LATEX_COMMAND_RE.search(body)
                                      or re.search(r"[\^_]\{", body)):
             return m.group(0)          # currency, not math
+        if display is not None and not (_LATEX_COMMAND_RE.search(display)
+                                        or re.search(r"[\^_=]", display)):
+            return m.group(0)
         count += 1
         return " MATH "
 
@@ -578,21 +589,15 @@ _SPECIAL_TOKEN_RE = re.compile(r"<\|[^\s>]{0,40}\|>")
 # everything after its first bullet. degeneracy_cut uses
 # _PROTOCOL_SHOUT_RE instead, which is case-SENSITIVE for exactly this
 # reason.
-_SCAFFOLD_LABEL_PATTERN = r"^[ \t]*(?:ACTION|PAYLOAD)\s*:.*$"
-# The PHRASE half is unambiguous either way: these are sentences lifted
-# from the agent prompt itself, and no finished answer says them. Safe to
-# truncate on.
-_SCAFFOLD_PHRASE_PATTERN = (
-    r"^[ \t]*Your next action\s*:?.*$"
-    r"|^[ \t]*Available actions\s*:?.*$"
-    r"|^[ \t]*Your output must be.*$"
+_SCAFFOLD_LABEL_RE = re.compile(
+    r"^[ \t]*(?:ACTION|PAYLOAD)\s*:.*$",
+    re.MULTILINE,
 )
 _SCAFFOLD_LINE_RE = re.compile(
-    _SCAFFOLD_LABEL_PATTERN + "|" + _SCAFFOLD_PHRASE_PATTERN,
+    r"^[ \t]*Your next action\s*:?.*$"
+    r"|^[ \t]*Available actions\s*:?.*$"
+    r"|^[ \t]*Your output must be.*$",
     re.IGNORECASE | re.MULTILINE,
-)
-_SCAFFOLD_PHRASE_RE = re.compile(
-    _SCAFFOLD_PHRASE_PATTERN, re.IGNORECASE | re.MULTILINE
 )
 
 
@@ -629,6 +634,7 @@ def strip_scaffolding_lines(text):
     """
     if not text:
         return text
+    text = _SCAFFOLD_LABEL_RE.sub("", text)
     return _SCAFFOLD_LINE_RE.sub("", text)
 
 
@@ -643,10 +649,9 @@ _THOUGHT_ACTION_WORDS = r"(?:THINK|SPAWN|TOOL|REPORT|DIE|RESTART|EXIT|RETRY|ABOR
 # its own "Your only allowed action is DIE" and "Your next action: RESTART or
 # EXIT?" back as if the harness had said them, and obeying.
 _THOUGHT_SCAFFOLD_RES = (
-    # ACTION:/PAYLOAD: labels, including markdown-decorated ones
-    # ("**ACTION:** DIE", "- PAYLOAD: ...") that the anchored label pattern
-    # above does not see.
-    re.compile(r"^[ \t]*[*_#>`\-]*[ \t]*(?:ACTION|PAYLOAD)[*_`]*[ \t]*:", re.IGNORECASE | re.MULTILINE),
+    # Case-sensitive ACTION:/PAYLOAD: labels, including markdown-decorated ones
+    # ("**ACTION:** DIE", "- PAYLOAD: ...") while preserving prose like "Payload: 1500 kg".
+    re.compile(r"^[ \t]*[*_#>`\-]*[ \t]*(?:ACTION|PAYLOAD)[*_`]*[ \t]*:", re.MULTILINE),
     # Headings and sentences lifted from the agent prompt itself.
     re.compile(
         r"^.*(?:"
@@ -666,9 +671,9 @@ _THOUGHT_SCAFFOLD_RES = (
         r").*$",
         re.IGNORECASE | re.MULTILINE,
     ),
-    # Claims about which actions exist or are allowed.
+    # Claims about which actions exist or are allowed (second/first person harness voice).
     re.compile(
-        r"^.*\b(?:your|the|my)\s+(?:only\s+)?(?:allowed|available|permitted|valid|remaining|next)\s+actions?\b.*$",
+        r"^.*\b(?:your|my)\s+(?:only\s+)?(?:allowed|available|permitted|valid|remaining|next)\s+actions?\b.*$",
         re.IGNORECASE | re.MULTILINE,
     ),
     # Orders to take an action, in the protocol's shouted register.
@@ -703,14 +708,32 @@ def sanitize_thought_text(text):
     own voice -- a fake menu, an "only allowed action", an order to DIE --
     reads as the harness talking. Such lines are dropped whole; the
     reasoning around them is kept. Lines the harness wrote (child results,
-    tool results, budget notes) are never touched.
+    tool results, budget notes) -- including multi-line continuations of a
+    TOOL/CHILD RESULT block -- are never touched.
     """
     if not text:
         return text
     kept = []
+    in_harness_block = False
     for line in text.split("\n"):
-        if not _HARNESS_NOTE_RE.match(line) and (
-            _SCAFFOLD_LINE_RE.search(line)
+        if _HARNESS_NOTE_RE.match(line):
+            in_harness_block = line.lstrip().startswith(("[TOOL RESULT", "[CHILD RESULT"))
+            kept.append(line)
+            continue
+        if in_harness_block:
+            if not line.strip():
+                in_harness_block = False
+            elif not (
+                _SCAFFOLD_LABEL_RE.search(line)
+                or _THOUGHT_SCAFFOLD_RES[0].search(line)
+            ):
+                kept.append(line)
+                continue
+            else:
+                in_harness_block = False
+        if (
+            _SCAFFOLD_LABEL_RE.search(line)
+            or _SCAFFOLD_LINE_RE.search(line)
             or any(pattern.search(line) for pattern in _THOUGHT_SCAFFOLD_RES)
         ):
             continue
@@ -719,9 +742,10 @@ def sanitize_thought_text(text):
 
 
 _DECISION_ACTION_LINE_RE = re.compile(
-    r"^[ \t]*[*_#>`\-]*[ \t]*ACTION[*_`]*[ \t]*:[*_`]*[ \t]*([A-Za-z]+).*$",
+    r"^[ \t]*[*_#>`\-]*[ \t]*(?:ACTION[*_`]*[ \t]*:[*_`]*[ \t]*)+([A-Za-z]+).*$",
     re.IGNORECASE | re.MULTILINE,
 )
+_DECISION_VALID_ACTIONS = frozenset(("THINK", "SPAWN", "TOOL", "REPORT", "DIE"))
 _DECISION_PAYLOAD_LABEL_RE = re.compile(
     r"^[ \t]*[*_#>`\-]*[ \t]*PAYLOAD[*_`]*[ \t]*:[*_`]*[ \t]*",
     re.IGNORECASE | re.MULTILINE,
@@ -743,16 +767,18 @@ def record_decision_text(text):
     The choice and its payload are kept on ONE line, capped, so that
     without_decision_records can remove them whole: the cycle-cap
     fallback builds a REPORT out of recent thought_process, and a record
-    of an earlier SPAWN payload is not an answer. Only the last ACTION
-    block is recorded -- the same block decide()'s parser acts on.
+    of an earlier SPAWN payload is not an answer. Only the last valid
+    ACTION block (or last ACTION block if none is valid) is recorded --
+    the same block decide()'s parser acts on.
     """
     if not text:
         return text
     matches = list(_DECISION_ACTION_LINE_RE.finditer(text))
     if not matches:
         return sanitize_thought_text(text)
+    valid = [m for m in matches if m.group(1).upper() in _DECISION_VALID_ACTIONS]
+    last = valid[-1] if valid else matches[-1]
     prose = sanitize_thought_text(text[:matches[0].start()]).strip()
-    last = matches[-1]
     choice = last.group(1).upper()
     payload = _DECISION_PAYLOAD_LABEL_RE.sub("", text[last.end():])
     if choice == "THINK":
@@ -929,8 +955,9 @@ def first_clause(text, max_chars: int = 120):
     flat = re.sub(r"\s+", " ", str(text)).strip()
     if not flat:
         return ""
-    # First sentence, then first clause within it.
-    first = re.split(r'(?<=[.!?])\s', flat, maxsplit=1)[0].strip()
+    # First sentence (abbreviation-aware), then first clause within it.
+    sents = split_sentences(flat)
+    first = sents[0].strip() if sents else flat
     if len(first) > max_chars:
         clause = re.split(r'\s[-—;:]\s|,\s', first, maxsplit=1)[0].strip()
         first = clause if clause else first
@@ -989,21 +1016,23 @@ def drop_incomplete_tail(text):
     last_end = None
     for match in _SENTENCE_END_RE.finditer(stripped):
         end = match.end()
-        # PATCH 38. Not a sentence end: a period followed straight away by a
-        # lowercase letter -- the inner periods of "e.g." and "i.e." -- or
-        # one closing an abbreviation: walking back to "Rs." would leave
-        # "...covered at Rs." as the answer's last words. Anything else keeps
-        # the old behaviour, so a "recall=0.97" status tail still walks back
-        # to "0." and the status-tail cutter after it still sees and counts
-        # the tail (synthesizer's status_tail ledger row).
-        if end < len(stripped) and stripped[end].islower():
+        if end < len(stripped) and not stripped[end].isspace():
             continue
         if _abbreviation_joins(stripped[:end], stripped[end:]):
+            continue
+        if re.search(r"(?:^|[\n\r]\s*|(?:step|item|part)\s+)\d+\.$", stripped[:end], re.IGNORECASE):
             continue
         last_end = end
 
     if last_end is None or last_end == len(stripped):
         return text
+    tail_after = stripped[last_end:]
+    if "\n" in tail_after:
+        last_line = tail_after.rsplit("\n", 1)[-1].strip()
+        if last_line and len(last_line) <= 60 and not last_line.endswith((":", ",", ";", "(", "-")):
+            return text
+        if re.match(r"^(?:[-*\u2022]|\d+[.)])\s+\S|^[A-Za-z0-9 _()/%-]{1,50}[:=]\s*\S", last_line):
+            return text
     return stripped[:last_end]
 
 
@@ -1073,8 +1102,8 @@ _WORD_CLEAN_RE = re.compile(r"[^a-z]")
 
 
 def _sentence_list(text):
-    """Sentences as split everywhere else in this module, blanks dropped."""
-    return [s for s in re.split(r'(?<=[.!?])\s+', str(text).strip()) if s.strip()]
+    """Sentences as split everywhere else in this module (abbreviation-aware), blanks dropped."""
+    return split_sentences(text)
 
 
 def _is_closer_sentence(sentence, max_words=CLOSER_MAX_WORDS):
@@ -1332,7 +1361,7 @@ def looks_degenerate(text) -> bool:
     if has_closer_run(text):
         return True
 
-    sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", text)
+    sentences = [s.strip() for s in split_sentences(text)
                  if len(s.strip()) > _REPEAT_MIN_SENTENCE_CHARS]
     counts = {}
     for s in sentences:
@@ -1355,7 +1384,9 @@ def looks_degenerate(text) -> bool:
 # it to Smith <smith@example.com>" both matched it. A leading letter rules
 # out the inequality, the restricted character class rules out the address,
 # and requiring a space rules out "<br>".
-_PLACEHOLDER_ECHO_RE = re.compile(r"<[A-Za-z][A-Za-z\- ]*\s[A-Za-z][A-Za-z\- ]*>")
+_PLACEHOLDER_ECHO_RE = re.compile(
+    r"<[A-Za-z][A-Za-z\-]{0,30}(?:[ \t]+[A-Za-z][A-Za-z\-]{0,30}){1,12}>"
+)
 
 
 # The ACTION:/PAYLOAD: labels as the harness itself writes them -- bare, or
@@ -1376,7 +1407,7 @@ _PROTOCOL_SHOUT_RE = re.compile(
 
 
 def _sentence_spans(text):
-    """(start, end) offsets of each sentence, blanks dropped.
+    """(start, end) offsets of each sentence (abbreviation-aware), blanks dropped.
 
     The same split as _sentence_list, keeping offsets: degeneracy_cut
     returns a SLICE of the original text rather than a rejoin of the
@@ -1386,7 +1417,10 @@ def _sentence_spans(text):
     spans = []
     start = 0
     for boundary in re.finditer(r"(?<=[.!?])\s+", text):
-        if text[start:boundary.start()].strip():
+        chunk = text[start:boundary.start()]
+        if chunk.strip():
+            if _abbreviation_joins(chunk, text[boundary.end():]):
+                continue
             spans.append((start, boundary.start()))
         start = boundary.end()
     if text[start:].strip():
@@ -1507,12 +1541,9 @@ def degeneracy_cut(text, exemplars=(), repeat_threshold=None):
                 cut, reason = sentence_start, "bracket/backtick noise"
 
         if reason is None:
-            # _SCAFFOLD_PHRASE_RE, not _SCAFFOLD_LINE_RE: the label half of
-            # that pattern is IGNORECASE, and cutting on it cost a plan
-            # written with "Action:"/"Payload:" labels everything after its
-            # first one. _PROTOCOL_SHOUT_RE covers the labels this actually
-            # needs to catch, without reading ordinary English as protocol.
-            echoed = (_SCAFFOLD_PHRASE_RE.search(sentence)
+            # Check _SCAFFOLD_LINE_RE (phrases), not _SCAFFOLD_LABEL_RE (the
+            # case-insensitive label regex would clip plans containing "Action:").
+            echoed = (_SCAFFOLD_LINE_RE.search(sentence)
                       or _PROTOCOL_SHOUT_RE.search(sentence))
             if echoed is not None:
                 cut = sentence_start + echoed.start()
@@ -1543,13 +1574,13 @@ def degeneracy_cut(text, exemplars=(), repeat_threshold=None):
 # That is the agent's own PROMPT HEADER read back out, not the worked-REPORT
 # exemplar, so PATCH 11's is_exemplar_echo (which counts copies of the
 # exemplar text) never looked at it and the counter read 0 while it happened.
-# degeneracy_cut missed it too: its _SCAFFOLD_PHRASE_RE covers "Your next
+# degeneracy_cut missed it too: its _SCAFFOLD_LINE_RE covers "Your next
 # action:", "Available actions:" and "Your output must be", but not the
 # "Your Role:" / "Your Task:" pair that opens every agent prompt -- and the
 # generation budget cut this one mid-word ("...a list of Available"), so even
 # the "Available actions:" it was walking into never completed.
 #
-# WHY THIS IS NOT JUST ADDED TO _SCAFFOLD_PHRASE_PATTERN. That pattern is
+# WHY THIS IS NOT JUST ADDED TO _SCAFFOLD_LINE_RE. That pattern is
 # IGNORECASE and degeneracy_cut TRUNCATES on it. "Your task: pick three books
 # by Friday." is an ordinary sentence in a finished plan, and a bare
 # case-insensitive "Your task:" would throw away everything after it -- the
@@ -1764,15 +1795,28 @@ _METRIC_ASSIGN_RE = re.compile(r"\b[A-Za-z_][\w ]{0,30}?\s*=\s*(\d+(?:\.\d+)?%?)
 _BARE_METRIC_LIST_RE = re.compile(
     r"^[-*•>\s]*(?:[A-Za-z_][\w ]{0,30}?\s*=\s*\d+(?:\.\d+)?%?[,;\s]*)+[\W_]*$"
 )
+_TELEMETRY_KEY_RE = re.compile(
+    r"\b(?:accuracy|precision|recall|f1|loss|latency|throughput|consistency|confidence|"
+    r"score|uptime|errors?|warnings?|retries|status|exit_?code|progress|completion|"
+    r"coverage|pass_?rate|fail_?rate|cpu|mem|memory|vram|tokens?)\b",
+    re.IGNORECASE,
+)
+_END_OF_OUTPUT_RE = re.compile(
+    r"\bEND[ \t]+OF[ \t]+(?:OUTPUT|TEXT|ANSWER|RESPONSE|PROMPT)\b", re.IGNORECASE
+)
 
 
 def _segment_spans(text):
-    """(start, end) of each sentence OR line. _sentence_spans keeps a run of
-    unterminated lines together, which is exactly the shape of a log block."""
+    """(start, end) of each sentence (abbreviation-aware) OR line. _sentence_spans
+    keeps a run of unterminated lines together, which is the shape of a log block."""
     spans = []
     start = 0
     for boundary in _SEGMENT_BOUNDARY_RE.finditer(text):
-        if text[start:boundary.start()].strip():
+        chunk = text[start:boundary.start()]
+        if chunk.strip():
+            sep = boundary.group(0)
+            if "\n" not in sep and _abbreviation_joins(chunk, text[boundary.end():]):
+                continue
             spans.append((start, boundary.start()))
         start = boundary.end()
     if text[start:].strip():
@@ -1804,6 +1848,8 @@ def is_telemetry_segment(segment, grounding=None):
     grounding text does not contain."""
     segment = segment.strip()
     if _BARE_METRIC_LIST_RE.match(segment):
+        if not _TELEMETRY_KEY_RE.search(segment):
+            return False
         return _ungrounded(_figures(segment), grounding)
     match = _LOG_LABEL_RE.match(segment)
     if match is None or not _LOG_WORD_RE.search(match.group("label")):
@@ -2256,7 +2302,13 @@ def _separator_tail_start(text):
             continue
         glued = _GLUED_SEPARATOR_RE.search(token)
         if glued is not None:
-            count += sum(1 for c in glued.group(0) if c in _SEPARATOR_CHARS)
+            cand = glued.group(0)
+            # Do not strip closing Markdown emphasis ("Choose ***Option B.***")
+            if set(cand) == {"*"}:
+                prefix = text[:tok_start + glued.start()].rsplit("\n", 1)[-1]
+                if "*" in prefix:
+                    break
+            count += sum(1 for c in cand if c in _SEPARATOR_CHARS)
             start = tok_start + glued.start()
         break
     if start is None or count < SEPARATOR_MIN_CHARS:
@@ -2401,9 +2453,6 @@ def scrub_result(text, exemplars=(), grounding=None):
 # ---------------------------------------------------------------------------
 
 _SAME_LINE_DASH_RUN_RE = re.compile(r"-{3,}|[–—]{2,}")
-_END_OF_OUTPUT_RE = re.compile(
-    r"\bEND[ \t]+OF[ \t]+(?:OUTPUT|TEXT|ANSWER|RESPONSE|PROMPT)\b", re.IGNORECASE
-)
 _CAPS_WORD = r"[A-Z][A-Z0-9'’]+"
 _APPENDED_CAPS_BLOCK_RE = re.compile(
     rf"(?<=[.!?])[ \t]*(?P<block>{_CAPS_WORD}(?:[ \t]+{_CAPS_WORD}){{2,}})"
@@ -2483,7 +2532,6 @@ def cut_instruction_tail(text):
 # scores high against almost anything.
 # ---------------------------------------------------------------------------
 
-_CLAUSE_SPLIT_RE = re.compile(r";|(?<=[.!?])\s+")
 # A fragment under this many words is not a clause the goal commits to
 # ("etc.", "e.g." debris, a trailing "Done."), and would score high against
 # anything that shares one word with it.
@@ -2527,6 +2575,11 @@ def goal_clauses(goal):
 # Words in the USER'S request that mean software really is on the table.
 # Errs toward matching: a false hit only switches the guard off for the run
 # (the old behaviour), while a miss would reword a real coding task.
+_NON_SOFTWARE_COMPOUNDS_RE = re.compile(
+    r"\b(?:zip|area|dress|building|postal|morse|genetic|penal|tax|fire|safety|honor|bar|civil|criminal)\s+codes?\b"
+    r"|\b(?:play|movie|film|stage|theatre|theater)\s+scripts?\b",
+    re.IGNORECASE,
+)
 _SOFTWARE_REQUEST_RE = re.compile(
     # Lookarounds rather than \b, so "C++" (ends on a non-word char) matches.
     r"(?<!\w)(?:code|codes|coding|coder|codebase|script|scripts|scripting|"
@@ -2575,8 +2628,9 @@ def asks_for_software(text):
     if not text or not str(text).strip():
         return True
     text = str(text)
+    masked = _NON_SOFTWARE_COMPOUNDS_RE.sub(" ", text)
     return bool(
-        _SOFTWARE_REQUEST_RE.search(text)
+        _SOFTWARE_REQUEST_RE.search(masked)
         or _CODE_FILENAME_RE.search(text)
         or "```" in text
         or looks_like_source_code(text)
@@ -2603,7 +2657,8 @@ def software_request_words(text):
     """
     if not text:
         return []
-    found = [m.group(0).lower() for m in _SOFTWARE_REQUEST_RE.finditer(str(text))]
+    masked = _NON_SOFTWARE_COMPOUNDS_RE.sub(" ", str(text))
+    found = [m.group(0).lower() for m in _SOFTWARE_REQUEST_RE.finditer(masked)]
     return list(dict.fromkeys(found))
 
 
@@ -2734,7 +2789,10 @@ def artifact_request_words(text):
 # contains zero numerals -- run 5 -- a grounding check flags 18 of 30 REPORTs
 # and cannot tell fabricated from derived. This one is silent on every
 # first attempt and speaks only when an agent contradicts itself.
-_FIGURE_RE = re.compile(r"(?<![\w.])\d[\d,]*(?:\.\d+)?%?(?!\.?\d)(?!\w)")
+_FIGURE_RE = re.compile(
+    r"(?<![\w.])(?:(?:(?<=^)|(?<=[\s(=,:$\[\"]))-)?"
+    r"(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?:[eE][-+]?\d+)?%?(?!\.?\d)(?!,\d{3})(?!\w)"
+)
 # The trailing guard is (?!\.?\d)(?!\w), not (?![\w.]): a figure at the end
 # of a sentence is followed by a full stop constantly, and excluding '.'
 # outright made '19.0%.' backtrack to '19.0' and silently drop the percent
@@ -2904,10 +2962,14 @@ def figures(text):
 # ---------------------------------------------------------------------------
 
 _IDENTIFIER_RE = re.compile(r"(?<![\w.])(?=[A-Za-z]*\d)(?=\d*[A-Za-z])[A-Za-z0-9]{2,}(?![\w])(?!\.\d)")
-# Ordinals and units written onto a number are not identifiers:
-# "1st", "2nd", "3rd", "4th", "10km", "5pm", "3x".
+_COMMON_UNIT_SUFFIXES = (
+    r"km|kg|mg|ug|mb|gb|tb|kb|hr|hrs|min|mins|ms|us|ns|am|pm|"
+    r"cm|mm|um|nm|mA|uA|kA|mV|kV|mW|kW|MW|Hz|kHz|MHz|GHz|Pa|kPa|MPa|GPa|"
+    r"kJ|MJ|mJ|kN|mL|mol|ohm|rad|deg|rpm|k|m|s|x|h|g|V|W|A|K|C|F|H|J|N|L"
+)
+_SCI_NOTATION_RE = re.compile(r"(?<!\w)\d+(?:\.\d+)?[eE][+-]\d+(?!\w)")
 _NOT_IDENTIFIER_RE = re.compile(
-    r"^\d+(?:st|nd|rd|th|s|x|am|pm|k|m|km|kg|g|h|hr|hrs|min|mins|mb|gb|d)$",
+    rf"^\d+(?:\.\d+)?(?:e[-+]?\d+|st|nd|rd|th|bps|kbps|Mbps|d|{_COMMON_UNIT_SUFFIXES})$",
     re.IGNORECASE,
 )
 
@@ -2916,20 +2978,15 @@ def asserted_identifiers(text):
     """Letter-and-digit codes `text` asserts, deduplicated, in order."""
     if not text:
         return []
-    found = [m.group(0) for m in _IDENTIFIER_RE.finditer(str(text))
+    cleaned = _SCI_NOTATION_RE.sub(" ", str(text))
+    found = [m.group(0) for m in _IDENTIFIER_RE.finditer(cleaned)
              if not _NOT_IDENTIFIER_RE.match(m.group(0))]
     return list(dict.fromkeys(found))
 
 
-# A number with a magnitude or unit glued on: "9K", "6.9K", "10km", "5pm",
-# "2hrs". figures() deliberately rejects these -- PATCH 16 compares bare
-# quantities -- but for "did this answer state a specific number" they count:
-# run 5's promoted root REPORT said "over 9K votes each" and "6.9K votes",
-# and had nothing figures() would see. Ordinals ("1st", "3rd") are NOT here:
-# a position is not a measured quantity.
 _UNIT_FIGURE_RE = re.compile(
-    r"(?<![\w.])\d[\d,]*(?:\.\d+)?"
-    r"(?:k|m|bn|b|km|kg|g|mb|gb|h|hr|hrs|min|mins|am|pm|x)(?!\w)",
+    rf"(?<![\w.])(?:\d{{1,3}}(?:,\d{{3}})+|\d+)(?:\.\d+)?"
+    rf"(?:bn|{_COMMON_UNIT_SUFFIXES})(?!\w)",
     re.IGNORECASE,
 )
 
@@ -3049,7 +3106,7 @@ _MAGNITUDE = {"k": 1e3, "bn": 1e9, "b": 1e9}
 
 def _figure_value(token):
     """The numeric value of one asserted_figures() token, or None."""
-    m = re.match(r"^(\d[\d,]*(?:\.\d+)?)(%|[a-zA-Z]+)?$", token)
+    m = re.match(r"^(-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?:[eE][-+]?\d+)?)(%|[a-zA-Z]+)?$", token)
     if not m:
         return None
     try:
@@ -3060,22 +3117,34 @@ def _figure_value(token):
     return value * _MAGNITUDE.get(suffix, 1.0)
 
 
+def _iter_figure_values(text):
+    """Yield (float_value, as_written) for every digit figure, unit figure, and number word."""
+    if not text:
+        return
+    unglued = unglue_currency(str(text))
+    skip_spans = set(_enumerator_spans(unglued))
+    for rx, use_skip in ((_FIGURE_RE, True), (_UNIT_FIGURE_RE, False)):
+        for m in rx.finditer(unglued):
+            if use_skip and m.span() in skip_spans:
+                continue
+            written = m.group(0).replace(",", "") if use_skip else m.group(0)
+            val = _figure_value(written)
+            if val is not None:
+                yield val, written
+    for m in _NUMBER_WORD_RE.finditer(str(text)):
+        if m.group(1):
+            val = float(_NUMBER_WORDS[m.group(1).lower()] + _UNITS_1_9[m.group(2).lower()])
+        else:
+            val = float(_NUMBER_WORDS[m.group(3).lower()])
+        yield val, m.group(0)
+
+
 def figure_values(text):
     """{value: how it was written} for every figure `text` states, digits
     and number words both. Values are floats so "9,000" and "9000" meet."""
     out = {}
-    if not text:
-        return out
-    for token in asserted_figures(text):
-        value = _figure_value(token)
-        if value is not None:
-            out.setdefault(value, token)
-    for m in _NUMBER_WORD_RE.finditer(str(text)):
-        if m.group(1):
-            value = _NUMBER_WORDS[m.group(1).lower()] + _UNITS_1_9[m.group(2).lower()]
-        else:
-            value = _NUMBER_WORDS[m.group(3).lower()]
-        out.setdefault(float(value), m.group(0))
+    for val, written in _iter_figure_values(text):
+        out.setdefault(val, written)
     return out
 
 
@@ -3180,7 +3249,13 @@ def classify_figures(request_text, text, near_misses=None):
     "traces to 9567 / 20". The class stays NEITHER.
     """
     request = list(figure_values(request_text))
-    pairs = [(a, b) for a in request for b in request if a != b]
+    raw_counts = {}
+    for v, _ in _iter_figure_values(request_text):
+        raw_counts[v] = raw_counts.get(v, 0) + 1
+    pairs = (
+        [(a, b) for a in request for b in request if a != b]
+        + [(a, a) for a in request if raw_counts.get(a, 0) >= 2]
+    )
     near = list(dict.fromkeys(float(n) for n in (near_misses or ())))
     out = []
     for value, written in figure_values(text).items():
@@ -3317,7 +3392,10 @@ def repair_figures(source, derived, max_gap=REPAIR_MAX_GAP,
         value = _figure_value(written.replace(",", ""))
         if value not in targets:
             continue
-        replacement = _format_figure(targets[value])
+        m_num = re.match(r"^(-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?:[eE][-+]?\d+)?)(.*)$", written)
+        suffix_part = m_num.group(2) if m_num else ""
+        scale = _MAGNITUDE.get(suffix_part.lower(), 1.0)
+        replacement = _format_figure(targets[value] / scale) + suffix_part
         text = text[:start] + replacement + text[end:]
         repairs.append((written, replacement))
     # A figure only a number word states has no span to replace.
@@ -3693,6 +3771,13 @@ def _match_case(source, replacement):
     return replacement
 
 
+_PLAIN_REGISTER_EXEMPT_CONTEXT = (
+    ("mechanism", re.compile(r"\b(?:reaction|defense|defence|feedback|transport|binding|catalytic|failure)\s+mechanisms?\b", re.IGNORECASE)),
+    ("logic", re.compile(r"\blogic\s+gates?\b", re.IGNORECASE)),
+    ("pipeline", re.compile(r"\b(?:water|gas|oil|fuel|fluid|steam|sewer)\s+pipeline\b", re.IGNORECASE)),
+)
+
+
 def plain_register(text):
     """
     Rewords code-coded vocabulary in a task description into plain English:
@@ -3707,7 +3792,16 @@ def plain_register(text):
     replaced = []
     new_text = str(text)
     for pattern, plain in _PLAIN_REGISTER_SUBS:
-        def _sub(match, plain=plain):
+        exempt_spans = {
+            key: [m.span() for m in ctx_re.finditer(new_text)]
+            for key, ctx_re in _PLAIN_REGISTER_EXEMPT_CONTEXT
+        }
+
+        def _sub(match, plain=plain, exempt_spans=exempt_spans):
+            word_lower = match.group(0).lower().rstrip("s")
+            for start, end in exempt_spans.get(word_lower, ()):
+                if start <= match.start() and match.end() <= end:
+                    return match.group(0)
             if match.re.groups:
                 # Only the code-coded word is recorded, not the noun it took.
                 replaced.append(match.group(match.re.groups))

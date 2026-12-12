@@ -10,20 +10,11 @@ RUN8_REQUEST below is a RECONSTRUCTION -- the log never printed the request.
 Its figures and its four parts are the real ones; the wording is not.
 """
 import contextlib
-import importlib.machinery
-import importlib.util
 import io
 import sys
-import types
 
 import numpy as np
 import pytest
-
-if importlib.util.find_spec("sentence_transformers") is None:
-    _stub = types.ModuleType("sentence_transformers")
-    _stub.__spec__ = importlib.machinery.ModuleSpec("sentence_transformers", None)
-    _stub.SentenceTransformer = object
-    sys.modules.setdefault("sentence_transformers", _stub)
 
 from colony_state import ColonyState  # noqa: E402
 from event_queue import Messenger  # noqa: E402

@@ -29,7 +29,7 @@ import pytest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 _MISSING = [
-    dep for dep in ("sentence_transformers", "peft", "faiss")
+    dep for dep in ("torch", "transformers", "sentence_transformers", "peft", "faiss")
     if importlib.util.find_spec(dep) is None
 ]
 

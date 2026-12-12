@@ -18,7 +18,6 @@ from typing import Optional
 
 import numpy as np
 import faiss
-from sentence_transformers import SentenceTransformer
 
 
 EMBEDDING_MODEL_NAME = "all-MiniLM-L6-v2"
@@ -52,7 +51,10 @@ class MemoryStore:
     def __init__(self, ghost_persist_path=None, embedding_dim=EMBEDDING_DIM, embed_model=None):
         self.embedding_dim = embedding_dim
         self._lock = threading.Lock()
-        self._embedder = embed_model or SentenceTransformer(EMBEDDING_MODEL_NAME)
+        if embed_model is None:
+            from sentence_transformers import SentenceTransformer
+            embed_model = SentenceTransformer(EMBEDDING_MODEL_NAME)
+        self._embedder = embed_model
 
         self.ghost_persist_path = ghost_persist_path
         self.ghost_index = None
@@ -66,14 +68,29 @@ class MemoryStore:
         self._load_ghosts()
 
     def _embed(self, text: str) -> np.ndarray:
-        vec = self._embedder.encode(text, normalize_embeddings=True)
-        return np.asarray([vec], dtype="float32")
+        raw = self._embedder.encode(text, normalize_embeddings=True)
+        vec = np.asarray(raw, dtype="float32").ravel()
+        if vec.shape != (self.embedding_dim,):
+            raise ValueError(
+                f"Expected embedding dim {self.embedding_dim}, got shape {vec.shape}"
+            )
+        norm = float(np.linalg.norm(vec))
+        if not (np.all(np.isfinite(vec)) and np.isfinite(norm)) or norm <= 0.0:
+            raise ValueError(f"Non-finite or zero-norm embedding vector for text {text[:60]!r}")
+        return (vec / norm).reshape(1, -1)
 
     def write(self, record_type: str, text: str, metadata: dict) -> int:
         if record_type not in ("ghost", "success"):
             raise ValueError(f"Unknown record_type: {record_type!r}")
 
         vec = self._embed(text)
+        entry = {
+            **metadata,
+            "task_description": text,
+            "timestamp": time.time(),
+        }
+        if record_type == "ghost":
+            json.dumps(entry, ensure_ascii=False)
 
         with self._lock:
             if record_type == "ghost":
@@ -82,54 +99,50 @@ class MemoryStore:
                 record_id = self._ghost_next_id
                 self._ghost_next_id += 1
                 self.ghost_index.add_with_ids(vec, np.array([record_id], dtype="int64"))
-                self.ghost_metadata[record_id] = {
-                    **metadata,
-                    "task_description": text,
-                    "timestamp": time.time(),
-                }
+                self.ghost_metadata[record_id] = entry
                 self._save_ghosts_unlocked()
             else:
                 record_id = self._success_next_id
                 self._success_next_id += 1
                 self.success_index.add_with_ids(vec, np.array([record_id], dtype="int64"))
-                self.success_metadata[record_id] = {
-                    **metadata,
-                    "task_description": text,
-                    "timestamp": time.time(),
-                }
+                self.success_metadata[record_id] = entry
 
         return record_id
 
-    def query(self, text: str, record_type: str, top_k: int = 5) -> list:
+    def query(self, text: str, record_type: str, top_k: Optional[int] = 5) -> list:
         if record_type not in ("ghost", "success"):
             raise ValueError(f"Unknown record_type: {record_type!r}")
 
-        index = self.ghost_index if record_type == "ghost" else self.success_index
-        metadata_store = self.ghost_metadata if record_type == "ghost" else self.success_metadata
-
-        if index is None or index.ntotal == 0:
-            return []
-
         vec = self._embed(text)
-        k = min(top_k, index.ntotal)
-        scores, ids = index.search(vec, k)
+        with self._lock:
+            index = self.ghost_index if record_type == "ghost" else self.success_index
+            metadata_store = self.ghost_metadata if record_type == "ghost" else self.success_metadata
 
-        results = []
-        for score, rid in zip(scores[0], ids[0]):
-            if rid == -1:
-                continue
-            results.append({
-                "id": int(rid),
-                "score": float(score),
-                "metadata": metadata_store.get(int(rid), {}),
-            })
-        return results
+            if index is None or index.ntotal == 0:
+                return []
+
+            k = index.ntotal if top_k is None else min(int(top_k), index.ntotal)
+            if k <= 0:
+                return []
+            scores, ids = index.search(vec, k)
+
+            results = []
+            for score, rid in zip(scores[0], ids[0]):
+                if rid == -1:
+                    continue
+                results.append({
+                    "id": int(rid),
+                    "score": float(score),
+                    "metadata": dict(metadata_store.get(int(rid), {})),
+                })
+            return results
 
     def get_success_cache(self, task_description: str,
                           threshold: float = SUCCESS_CACHE_THRESHOLD,
                           task_id: Optional[str] = None,
                           cross_task_threshold: float = CROSS_TASK_SUCCESS_CACHE_THRESHOLD,
                           ) -> SuccessLookup:
+        """Query the session success index atomically for matches at or above threshold."""
         # Every neighbour at/above the threshold is read, not just the top
         # one: a task's own failure scores ~1.0 against itself and would
         # otherwise shadow an accepted entry behind it. Same embedding, same
@@ -137,18 +150,21 @@ class MemoryStore:
         # With task_id given, an accepted entry from another task is only
         # servable at/above cross_task_threshold (see its constant).
         lookup = SuccessLookup()
-        for h in self.query(task_description, "success", top_k=self.success_index.ntotal):
-            if h["score"] < threshold:
+        for h in self.query(task_description, "success", top_k=None):
+            score = h["score"]
+            if not np.isfinite(score):
+                continue
+            if score < threshold:
                 break
             meta = h["metadata"]
             if meta.get("outcome") == OUTCOME_ACCEPTED:
                 cross_task = task_id is not None and meta.get("task_id") != task_id
-                if cross_task and h["score"] < cross_task_threshold:
+                if cross_task and score < cross_task_threshold:
                     lookup.cross_task_below_threshold += 1
-                    lookup.cross_task_blocked.append((round(h["score"], 3), meta.get("task_id")))
+                    lookup.cross_task_blocked.append((round(score, 3), meta.get("task_id")))
                     continue
                 if lookup.hit is None:
-                    lookup.hit, lookup.hit_score = meta, h["score"]
+                    lookup.hit, lookup.hit_score = meta, score
             else:
                 outcome = meta.get("outcome") or "unknown"
                 lookup.negative_count += 1
@@ -192,18 +208,30 @@ class MemoryStore:
         faiss_path = self.ghost_persist_path + ".faiss"
         json_path = self.ghost_persist_path + ".json"
 
-        if self.ghost_index is not None:
-            tmp_faiss_path = faiss_path + ".tmp"
-            faiss.write_index(self.ghost_index, tmp_faiss_path)
-            os.replace(tmp_faiss_path, faiss_path)
+        json_str = json.dumps({
+            "next_id": self._ghost_next_id,
+            "metadata": self.ghost_metadata,
+        }, ensure_ascii=False)
 
         tmp_json_path = json_path + ".tmp"
-        with open(tmp_json_path, "w") as f:
-            json.dump({
-                "next_id": self._ghost_next_id,
-                "metadata": self.ghost_metadata,
-            }, f)
-        os.replace(tmp_json_path, json_path)
+        tmp_faiss_path = faiss_path + ".tmp"
+        try:
+            with open(tmp_json_path, "w", encoding="utf-8") as f:
+                f.write(json_str)
+
+            if self.ghost_index is not None:
+                faiss.write_index(self.ghost_index, tmp_faiss_path)
+                os.replace(tmp_faiss_path, faiss_path)
+
+            os.replace(tmp_json_path, json_path)
+        except Exception:
+            for p in (tmp_json_path, tmp_faiss_path):
+                if os.path.exists(p):
+                    try:
+                        os.remove(p)
+                    except OSError:
+                        pass
+            raise
 
     def save_ghosts(self):
         with self._lock:
@@ -229,10 +257,14 @@ class MemoryStore:
         if os.path.exists(faiss_path) and os.path.exists(json_path):
             try:
                 loaded_index = faiss.read_index(faiss_path)
-                with open(json_path, "r") as f:
+                if loaded_index.d != self.embedding_dim:
+                    raise ValueError(
+                        f"ghost FAISS dim {loaded_index.d} != expected {self.embedding_dim}"
+                    )
+                with open(json_path, "r", encoding="utf-8") as f:
                     data = json.load(f)
                 loaded_metadata = {int(k): v for k, v in data["metadata"].items()}
-                loaded_next_id = data["next_id"]
+                loaded_next_id = int(data["next_id"])
             except Exception as e:
                 print(
                     f"Warning: ghost persistence at {self.ghost_persist_path!r} is "
@@ -241,6 +273,16 @@ class MemoryStore:
                     f"corrupted file(s) will be overwritten on the next ghost write."
                 )
                 return
+            max_meta_id = max(loaded_metadata.keys(), default=-1)
+            max_faiss_id = -1
+            try:
+                id_map = getattr(loaded_index, "id_map", None)
+                if id_map is not None:
+                    arr = faiss.vector_to_array(id_map)
+                    if len(arr) > 0:
+                        max_faiss_id = int(np.max(arr))
+            except Exception:
+                pass
             self.ghost_index = loaded_index
             self.ghost_metadata = loaded_metadata
-            self._ghost_next_id = loaded_next_id
+            self._ghost_next_id = max(loaded_next_id, max_meta_id + 1, max_faiss_id + 1)

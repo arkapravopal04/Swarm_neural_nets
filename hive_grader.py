@@ -137,16 +137,18 @@ _add_prefixed("voltage", 1, "V", "µumkM")
 _add_prefixed("power", 1, "W", "µumkMG")
 _add_prefixed("energy", 1, "J", "µumkMG")
 _add_prefixed("energy", 1.602176634e-19, "eV", "kMG")
-_add_prefixed("pressure", 1, "Pa", "hkMG")
-_add_prefixed("frequency", 1, "Hz", "kMG")
+_add_prefixed("pressure", 1, "Pa", "mhkMG")
+_add_prefixed("frequency", 1, "Hz", "mkMG")
 _add_prefixed("force", 1, "N", "mkM")
 _add_prefixed("resistance", 1, "Ω", "mkM")
 _add_prefixed("mass", 1e-3, "g", "nµumkM")
-_add_prefixed("time", 1, "s", "nµm")
-_add_prefixed("length", 1, "m", "nµmck")
+_add_prefixed("time", 1, "s", "npµum")
+_add_prefixed("length", 1, "m", "npµumcdk")
 _add_prefixed("volume", 1e-3, "L", "µumcd")
 _add_prefixed("amount", 1, "mol", "nµumk")
 _add_prefixed("molar_conc", 1, "M", "pnµum")
+_add_prefixed("capacitance", 1, "F", "pnµum")
+_add_prefixed("inductance", 1, "H", "pnµum")
 
 _add("current", 1, "amp", "amps", "ampere", "amperes")
 _add("current", 1e-3, "milliamp", "milliamps", "milliampere", "milliamperes")
@@ -216,6 +218,7 @@ _add("molar_conc", 1, "molar")
 _add("molar_conc", 1e-3, "millimolar")
 _add("molar_conc", 1e-6, "micromolar")
 _add("molar_conc", 1e-9, "nanomolar")
+_add("molar_conc", 1e-12, "picomolar")
 # amount / volume in every spelling: "µmol/L", "mol·L^-1", "moles/litre", "mmol dm-3" ...
 for _amt, _f in (("", 1), ("m", 1e-3), ("µ", 1e-6), ("u", 1e-6), ("n", 1e-9)):
     _words = [_amt + "mol"] + {"": ["mole", "moles"], "m": ["millimole", "millimoles"],
@@ -228,9 +231,9 @@ for _amt, _f in (("", 1), ("m", 1e-3), ("µ", 1e-6), ("u", 1e-6), ("n", 1e-9)):
             for _sep in (" ", "·"):
                 _add("molar_conc", _f, f"{_w}{_sep}{_vol}^-{_e or 1}", f"{_w}{_sep}{_vol}-{_e or 1}")
 # mass / volume: "mg/mL", "mg·mL^-1", "g/L", "kg/m3", "milligrams/milliliter" ...
-for _m, _mf in (("kg", 1e3), ("g", 1), ("mg", 1e-3), ("µg", 1e-6), ("ug", 1e-6),
+for _m, _mf in (("kg", 1e3), ("g", 1), ("mg", 1e-3), ("µg", 1e-6), ("ug", 1e-6), ("ng", 1e-9),
                 ("gram", 1), ("grams", 1), ("milligram", 1e-3), ("milligrams", 1e-3),
-                ("microgram", 1e-6), ("micrograms", 1e-6)):
+                ("microgram", 1e-6), ("micrograms", 1e-6), ("nanogram", 1e-9), ("nanograms", 1e-9)):
     for _v, _vf in (("L", 1), ("l", 1), ("litre", 1), ("liter", 1), ("dL", 0.1),
                     ("mL", 1e-3), ("ml", 1e-3), ("millilitre", 1e-3), ("milliliter", 1e-3),
                     ("cm^3", 1e-3), ("cm3", 1e-3), ("cc", 1e-3), ("m^3", 1e3), ("m3", 1e3)):
@@ -252,15 +255,56 @@ _add("frequency", 1, "rev/s", "rps", "s^-1", "1/s")
 _add("frequency", 1 / (2 * math.pi), "rad/s", "rad s^-1")
 _add("angle", 1, "deg", "degree", "degrees", "°")
 _add("angle", 180 / math.pi, "rad", "radian", "radians")
-_add("temperature", 1, "K", "kelvin", "°C", "degC", "°F", "degF")  # dimension only; no offsets
-_add("area", 1, "m^2", "m2")
-_add("area", 1e-6, "mm^2", "mm2")
+_add("kelvin", 1, "K", "kelvin", "kelvins")
+_add("celsius", 1, "°C", "degC", "celsius")
+_add("fahrenheit", 1, "°F", "degF", "fahrenheit")
+_TEMP_DIMS = frozenset({"kelvin", "celsius", "fahrenheit"})
+
+def _convert_temperature(val, from_dim, to_dim):
+    if from_dim == to_dim:
+        return val
+    if from_dim == "kelvin":
+        k = val
+    elif from_dim == "celsius":
+        k = val + 273.15
+    elif from_dim == "fahrenheit":
+        k = (val - 32.0) * 5.0 / 9.0 + 273.15
+    else:
+        return val
+    if to_dim == "kelvin":
+        return k
+    if to_dim == "celsius":
+        return k - 273.15
+    if to_dim == "fahrenheit":
+        return (k - 273.15) * 9.0 / 5.0 + 32.0
+    return val
+
+_add("capacitance", 1, "farad", "farads")
+_add("capacitance", 1e-3, "millifarad", "millifarads")
+_add("capacitance", 1e-6, "microfarad", "microfarads")
+_add("capacitance", 1e-9, "nanofarad", "nanofarads")
+_add("capacitance", 1e-12, "picofarad", "picofarads")
+_add("inductance", 1, "henry", "henries")
+_add("inductance", 1e-3, "millihenry", "millihenries")
+_add("inductance", 1e-6, "microhenry", "microhenries")
+_add("ratio_db", 1, "dB", "decibel", "decibels")
+_add("acceleration", 1, "m/s^2", "m/s2", "m s^-2", "m·s^-2", "m/s²")
+_add("area", 1, "m^2", "m2", "m²")
+_add("area", 1e-6, "mm^2", "mm2", "mm²")
+_add("volume", 1, "m^3", "m3", "m³", "cubic meter", "cubic meters", "cubic metre", "cubic metres")
+_add("volume", 1e-3, "dm^3", "dm3", "dm³")
+_add("volume", 1e-6, "cm^3", "cm3", "cm³", "cc")
+_add("volume", 1e-9, "mm^3", "mm3", "mm³")
 _add("information", 1, "bit", "bits")
 _add("information", 8, "byte", "bytes")       # "B" is not bytes: too often a label
+_add("information", 1e3, "kb", "kilobit", "kilobits")
 _add("information", 8e3, "kB", "kilobyte", "kilobytes")
+_add("information", 1e6, "Mb", "megabit", "megabits")
+_add("information", 8e6, "MB", "megabyte", "megabytes")
 _add("percent", 1, "%", "percent", "pct")
 _add("permille", 1, "‰", "per mille", "permille")
 _add("bp", 1, "bp", "bps", "basis point", "basis points")
+_add("percentage_points", 1, "percentage point", "percentage points", "pct pt", "pct pts", "pp")
 
 # Spelled-out prefixed units: "microjoules", "kilopascal", "nanoamps" ...
 for _word, _dim_, _bf in (("amp", "current", 1), ("ampere", "current", 1), ("volt", "voltage", 1),
@@ -283,24 +327,29 @@ _lower = {}
 for _a, _v in _UNITS.items():
     _lower.setdefault(_a.lower(), {})[_v] = _a
 _UNITS_CI = {k: next(iter(v.items())) for k, v in _lower.items() if len(v) == 1 and len(k) > 1}
+_upper = {}
+for _a, _v in _UNITS.items():
+    if len(_a) >= 2 and not (_a[0] == "m" and _a[1:] in _UNITS):
+        _upper.setdefault(_a.upper(), set()).add(_v)
+_UNITS_ALLCAPS = {k: next(iter(vs)) for k, vs in _upper.items() if len(vs) == 1}
 
 
 def _ci_lookup(t):
     hit = _UNITS_CI.get(t.lower())
-    if not hit:
-        return None
-    info, alias = hit
-    # m/M is a prefix only when the rest is itself a unit: "MA" is not mA,
-    # but "Mol/L" is mol/L
-    if t[0] != alias[0] and t[0] in "mM" and alias[1:] in _UNITS:
-        return None
-    return info
+    if hit:
+        info, alias = hit
+        if t[0] != alias[0] and t[0] in "mM" and alias[1:] in _UNITS:
+            return None
+        return info
+    if t.isupper():
+        return _UNITS_ALLCAPS.get(t)
+    return None
 
 # Longest alias first so "mol/min" beats "mol", "MPa" beats "M".
 _ALIASES = sorted(_UNITS, key=len, reverse=True)
 # Words that mean "this is a pure number" when stated as the expected unit.
 _DIMENSIONLESS = {"dimensionless", "probability", "portfolio weight", "purge fraction", "fraction"}
-_RATIO_DIMS = {"fraction", "percent", "permille", "bp"}
+_RATIO_DIMS = {"fraction", "percent", "permille", "bp", "percentage_points"}
 
 
 def unit_info(text):
@@ -308,13 +357,15 @@ def unit_info(text):
     if not text:
         return None
     t = text.strip().replace("μ", "µ").replace("⋅", "·")
-    t = re.sub(r"\s*(RMS|rms)$", "", t) or t     # "microvolts RMS", "Vrms"
+    t = re.sub(r"\s*_?\{?(?:RMS|rms)\}?\s*$", "", t) or t     # "microvolts RMS", "Vrms", "V_rms"
     if t.lower() in _DIMENSIONLESS:
         return ("fraction", 1)
     return _UNITS.get(t) or _ci_lookup(t)
 
 
-_UNIT_TOKEN = re.compile(r"[A-Za-zµΩ°%][A-Za-z0-9µΩ°]*(?:[/·*^][A-Za-z0-9µΩ°^\-]+)*(?![\w\-])")
+_UNIT_TOKEN = re.compile(
+    r"[A-Za-zµΩ°%][A-Za-z0-9µΩ°²³]*(?:[/·*^][A-Za-z0-9µΩ°^\-²³]+)*(?:_(?:\{[A-Za-z0-9]+\}|[A-Za-z0-9]+))?(?![\w\-])"
+)
 _SENTENCE_WORDS = {"The", "This", "That", "It", "In", "So", "And", "If", "For", "At", "As",
                    "To", "We", "I", "Then", "Thus", "Hence", "Note", "But", "Or", "On", "By"}
 
@@ -395,13 +446,20 @@ def _replace_command(text, names, fmt, nargs=1):
         if len(args) < nargs:   # malformed: drop the command name, keep the rest
             text = text[:m.start()] + text[m.end():]
             continue
-        text = text[:m.start()] + fmt(*args) + text[end:]
+        rep = fmt(*args)
+        if m.start() > 0 and text[m.start() - 1] in "-−+":
+            rep = rep.lstrip()
+        text = text[:m.start()] + rep + text[end:]
 
 
 def _frac(num, den):
     num, den = num.strip(), den.strip()
-    simple = re.fullmatch(r"[-+]?\d+(?:\.\d+)?", num) and re.fullmatch(r"\d+(?:\.\d+)?", den)
-    return f" {num}/{den} " if simple else f" ({num})/({den}) "
+    if re.fullmatch(r"[-+]?\d+(?:\.\d+)?", num) and re.fullmatch(r"[-+]?\d+(?:\.\d+)?", den):
+        neg = num.startswith("-") ^ den.startswith("-")
+        num, den = num.lstrip("+-"), den.lstrip("+-")
+        sign = "-" if neg else ""
+        return f" {sign}{num}/{den} "
+    return f" ({num})/({den}) "
 
 
 def _sqrt(arg):
@@ -412,17 +470,41 @@ def _sqrt(arg):
     return f" sqrt({a}) "
 
 
+_ABANDONED_BANNER_RE = re.compile(r"(?:^\s*\[(?:ABANDONED|PARTIAL RESULT)[^\]]*\]\s*)+", re.I)
+_NO_OUTPUT_BODY_RE = re.compile(
+    r"^(?:No usable output was produced for this subtask\.|"
+    r"The colony (?:was unable to produce any completed subtask|"
+    r"reached the \d+-tick ceiling with no completed subtask).*)$",
+    re.I | re.S,
+)
+
+
+def _strip_think(text):
+    if "</think>" in text:
+        return text.rsplit("</think>", 1)[1]
+    return re.sub(r"<think>.*", "", text, flags=re.S)
+
+
 def _clean(text):
+    text = _strip_think(text)
+    text = re.sub(r"(?m)^[ \t]*\[(?:ABANDONED|PARTIAL RESULT)[^\]]*\][ \t]*", "", text)
+    text = re.sub(r"(?mi)^[ \t]*not\s+completed\s*:.*$", "", text)
     text = text.replace("μ", "µ").replace("⋅", "·")
     text = re.sub(r"[\u00a0\u2009\u202f\u2002\u2003]", " ", text)
     text = re.sub(r"[⁰¹²³⁴⁵⁶⁷⁸⁹⁻⁺]+", lambda m: "^" + m.group(0).translate(_SUPER), text)
     text = _ID.sub(" ", text)
-    text = re.sub(r"(?<=\d) *\*\* *(?=[-+−(]*\d)", "^", text)                       # 10**-4
+    text = re.sub(r"(?<=\d)\*\*(?!\s*[-+−]?\d[\d.,]*\*\*) *(?=[-+−(]*\d)", "^", text)   # 10**-4, not Part 1 **7**
     text = re.sub(r"\^\s*\(\s*([-+−]?\d+)\s*\)", r"^\1", text)                         # 10^(-4)
     text = text.replace("**", "").replace("__", "").replace("`", "")
+    # Collapse space between unary sign and \frac (keep binary subtraction spaced).
+    text = re.sub(r"(\b(?:is|was|are|be|equals)\s+|(?:^|[(=,:+\-*/$]))\s*([-−+])\s+(?=\\(?:[dt]?frac)\b)", r"\1\2", text, flags=re.I)
     # LaTeX
     text = _replace_command(text, ["boxed", "fbox"], lambda a: f"\nANSWER: {a}\n")
-    text = re.sub(r"\\[dt]?frac\s*(\d)\s*(\d)", r" \1/\2 ", text)          # \frac13
+    text = re.sub(
+        r"\\[dt]?frac\s*(\d)\s*(\d)",
+        lambda m: ("" if m.start() > 0 and m.string[m.start() - 1] in "-−+" else " ") + f"{m.group(1)}/{m.group(2)} ",
+        text,
+    )          # \frac13
     text = _replace_command(text, ["frac", "dfrac", "tfrac"], _frac, nargs=2)
     text = _replace_command(text, ["sqrt"], _sqrt)
     for _ in range(3):  # nested \text{\mu A}
@@ -437,7 +519,8 @@ def _clean(text):
     text = text.replace("$", "")
     text = re.sub(r"µ\s+(?=[A-Za-z])", "µ", text)                 # "µ A" -> "µA"
     text = re.sub(r"\bper\s*cent\b", "%", text, flags=re.I)
-    text = re.sub(r"\s*(?:±|\+/-|\+-)\s*\d+(?:\.\d+)?", " ", text)     # 20 ± 1 mA -> 20 mA
+    text = re.sub(r"\s*(?:±|\+/-|\+-)\s*\d+(?:\.\d+)?(?:[eE][-+]?\d+)?", " ", text)     # 20 ± 1e-6 mA -> 20 mA
+    text = re.sub(r"(?<=\d)(?=(?:mm|cm|dm|km|m)[23²³]\b)", " ", text)  # 20m2 -> 20 m2
     text = re.sub(r"(?<![\w*])_(\S(?:[^_\n]*\S)?)_(?!\w)", r"\1", text)  # _10_
     return text
 
@@ -450,9 +533,9 @@ _NUM = re.compile(
     r"(?<![\w.^{/])(?<![\^{/][-+−–])"            # not inside a word / decimal / unit power
     r"(?P<sign>[-+−–]?)"
     r"(?:"
-    r"(?P<fn>\d+(?:\.\d+)?)\s*/\s*(?P<fd>\d+(?:\.\d+)?)(?![\d.]|\s*/\s*\d)"   # 1/3
+    r"(?P<fn>(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)\s*/\s*(?P<fd>(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)(?![\d.]|\s*/\s*\d)"   # 1/3, 1,000/3
     r"|10\s*\^\s*\{?\s*(?P<tp>[-+−]?\d+)\s*\}?"                             # 10^3
-    r"|(?P<m>(?:\d{1,3}(?:,\d{3})+|\d{1,3}(?: \d{3})+(?![\d.,])|\d+)(?:\.\d+)?|\.\d+)"
+    r"|(?P<m>(?:\d{1,3}(?:,\d{3})+|\d{1,3}(?: \d{3})+(?![\d,])|\d+)(?:\.\d+)?|\.\d+)"
     r"(?:[eE](?P<e>[-+−]?\d+)"
     r"|\s*(?:x|×|\*|·)\s*10\s*(?:\^\s*[{(]?\s*(?P<p>[-+−]?\d+)\s*[})]?|(?P<p2>[-−]\d+)))?"  # ×10−4
     r")(?![\w.]*\d)(?!(?:st|nd|rd|th)\b)"
@@ -464,8 +547,10 @@ Tok = namedtuple("Tok", "value unit start end")
 def _to_float(m):
     sign = "-" if m.group("sign") in ("-", "−", "–") else ""
     if m.group("fn") is not None:
-        den = float(m.group("fd"))
-        return float("nan") if den == 0 else float(sign + m.group("fn")) / den
+        num_s = m.group("fn").replace(",", "")
+        den_s = m.group("fd").replace(",", "")
+        den = float(den_s)
+        return float("nan") if den == 0 else float(sign + num_s) / den
     if m.group("tp") is not None:
         return float(f"{sign}1e{m.group('tp').replace('−', '-')}")
     s = sign + m.group("m").replace(",", "").replace(" ", "")
@@ -497,7 +582,7 @@ _ANSWER_MARK = re.compile(
     r"(?:[ \t]*(?:[:=]|approximately|approx\.?|about|roughly|exactly|equal\s+to|that|then)(?!\w))*",
     re.IGNORECASE)
 _SEG_END = re.compile(r"\n|;|\.(?=\s|$)")
-_JOIN = re.compile(r"(?P<unit>\s*[^\s\d=≈,;]{1,12})?\s*,?\s*(?:\b(?P<w>or|and|to)\b|–|—)\s*|-")
+_JOIN = re.compile(r"(?P<unit>\s*[^\s\d=≈,;]{1,12})?\s*,?\s*(?:\b(?P<w>or|and|to)\b|–|—)\s*|\s*-\s*")
 
 
 def _segment(text, start):
@@ -535,6 +620,8 @@ def _same_quantity(a, b):
         info = unit_info(t.unit)
         if info and info[0] == "percent":
             return t.value / 100, None
+        if info and info[0] in _TEMP_DIMS:
+            return _convert_temperature(t.value, info[0], "kelvin"), "kelvin"
         return (t.value * info[1], info[0]) if info else (t.value, None)
     (va, da), (vb, db) = base(a), base(b)
     if da != db and da and db:
@@ -605,32 +692,38 @@ def _strip_asides(text):
     return _without_asides(_NOISE.sub(" ", text))
 
 
-def _json_answer(s):
-    """`answer` value from the whole text as JSON, or the last JSON object
-    with an "answer" key embedded in prose / a code fence. _MISS if none."""
+def _json_answer_span(s):
+    """(`answer` dict/val, end index in `s`) or (_MISS, 0)."""
     try:
-        return json.loads(s)
+        return json.loads(s), len(s)
     except (ValueError, TypeError, RecursionError):
         pass
-    found = _MISS
+    found, found_end = _MISS, 0
     if not re.search(r"[\"']answer[\"']", s):
-        return found
+        return found, found_end
     dec = json.JSONDecoder()
     for i in [m.start() for m in re.finditer(r"\{", s)][:200]:
         try:
-            v, _ = dec.raw_decode(s, i)    # handles nested {"notes": {...}}
+            v, end = dec.raw_decode(s, i)    # handles nested {"notes": {...}}
         except (ValueError, RecursionError):
             continue
         if isinstance(v, dict) and "answer" in v:
-            found = v
+            found, found_end = v, end
     if found is _MISS:
-        for blob in re.findall(r"\{[^{}]*'answer'[^{}]*\}", s):
+        for m in re.finditer(r"\{[^{}]*'answer'[^{}]*\}", s):
             try:   # {'answer': 'B'} -- Python-dict style
-                v = ast.literal_eval(blob)
-                found = v if isinstance(v, dict) else found
+                v = ast.literal_eval(m.group(0))
+                if isinstance(v, dict):
+                    found, found_end = v, m.end()
             except (ValueError, SyntaxError, MemoryError, RecursionError):
                 pass
-    return found
+    return found, found_end
+
+
+def _json_answer(s):
+    """`answer` value from the whole text as JSON, or the last JSON object
+    with an "answer" key embedded in prose / a code fence. _MISS if none."""
+    return _json_answer_span(s)[0]
 
 
 _MISS = object()
@@ -670,10 +763,12 @@ def extract_number(answer, strict=False, expected_unit=None):
     if not isinstance(answer, str):
         return None, None, "not_a_number"
 
-    s = answer.strip()
-    j = _json_answer(s)
+    s = _strip_think(answer).strip()
+    j, j_end = _json_answer_span(s)
     if j is not _MISS and not isinstance(j, str):
-        return extract_number(j, strict, expected_unit)
+        tail = _clean(s[j_end:])
+        if not any(re.match(r"final|answer\b", m.group(0), re.I) for m in _ANSWER_MARK.finditer(tail)):
+            return extract_number(j, strict, expected_unit)
 
     text = _clean(s)
     exp = unit_info(expected_unit)
@@ -711,7 +806,12 @@ def extract_number(answer, strict=False, expected_unit=None):
 _A_VERBS = {"is", "was", "would", "should", "seems", "holds", "fits", "matches", "best",
             "and", "or", "because", "since", "as", "only", "follows", "must", "can",
             "could", "remains", "satisfies", "applies", "gives", "states", "says", "alone",
-            "here", "wins", "correctly", "describes", "preserves", "reflects"}
+            "here", "wins", "correctly", "describes", "preserves", "reflects",
+            "avoids", "prevents", "ensures", "requires", "minimizes", "maximizes",
+            "produces", "achieves", "yields", "provides", "maintains", "reduces",
+            "increases", "solves", "uses", "shows", "proves", "beats", "outperforms",
+            "eliminates", "handles", "violates", "fails", "lacks", "misses",
+            "exceeds", "breaks", "causes"}
 
 
 _NEG_BEFORE = re.compile(r"(?:\b(?:not|nor|neither|except|excluding|than|isn't|eliminate|"
@@ -780,37 +880,86 @@ def extract_choice(answer, strict=False, choices=None):
         answer = next((answer[k] for k in _VALUE_KEYS + ("label", "choice") if k in answer), None)
     if not isinstance(answer, str):
         return None, "not_a_string"
-    s = answer.strip()
+    s = _strip_think(answer).strip()
     if s.upper() in valid:
         return s.upper(), "label"
-    j = _json_answer(s)
+    j, j_end = _json_answer_span(s)
     if j is not _MISS and (isinstance(j, dict) or (isinstance(j, str) and j != s)):
-        return extract_choice(j, strict, choices)
+        tail = _clean(s[j_end:])
+        if not any(re.match(r"final|answer\b", m.group(0), re.I) for m in _ANSWER_MARK.finditer(tail)):
+            return extract_choice(j, strict, choices)
 
     text = _clean(s)
     m = re.fullmatch(r"[\s(\[]*(?:(?:option|choice)\s+)?[\s(\[]*([A-Da-d])[\s)\].!]*", text, re.I)
     if m and m.group(1).upper() in valid:
         return m.group(1).upper(), "label"
 
-    for mark in reversed(list(_ANSWER_MARK.finditer(text))):
-        hit = _label_in_segment(_segment(text, mark.end()), valid)
-        if hit:
-            return hit
+    marks = list(_ANSWER_MARK.finditer(text))
+    strong = [mk for mk in marks if re.match(r"final|answer\b", mk.group(0), re.I)]
+    weak = [mk for mk in marks if mk not in strong]
+    for group in (strong, weak):
+        for mark in reversed(group):
+            hit = _label_in_segment(_segment(text, mark.end()), valid)
+            if hit:
+                return hit
 
     # leading label: "B, because ...", "(C) The meeting ..."
     m = re.match(r"\s*[(\[]?\s*([A-D])\s*[)\]]?\s*(?:[.,:;\-—–]|$)(?!\s*\(?[A-D]\b)", text)
     if m and m.group(1) in valid and not _negated(text, m.start(1), m.end(1)):
         return m.group(1), "leading_label"
 
-    explicit = set()
-    for m in re.finditer(r"\b(?:option|choice|choose|chose|select|selected|pick|picked|go\s+with)"
-                         r"\s+\(?([A-Da-d])\b|(?<![\w(])\(([A-D])\)", text, re.I):
+    def _valid_hit(g_start, g_end, ch):
+        up = ch.upper()
+        if up not in valid or _negated(text, g_start, g_end):
+            return None
+        if up == "A":
+            nxt = re.match(r"\s+([a-z]+)", text[g_end:])
+            if nxt and nxt.group(1) not in _A_VERBS:
+                return None
+        return up
+
+    # 1. Explicit selection verbs/adverbs ("choose B", "definitely B", "select option C")
+    verb_explicit = set()
+    for m in re.finditer(
+            r"\b(?:choose|chose|select|selected|pick|picked|go\s+with|definitely|clearly|obviously)\b"
+            r"\s+(?:(?:option|choice)\s+)?(?:\(([A-Da-d])\)|([A-D])(?![\w\-/]))",
+            text, re.I):
         g = 1 if m.group(1) else 2
-        if not _negated(text, m.start(g), m.end(g)) and m.group(g).upper() in valid:
-            explicit.add(m.group(g).upper())
-    if len(explicit) == 1:
-        return explicit.pop(), "explicit_label"
-    if len(explicit) > 1:
+        if g == 2 and m.group(2).islower():
+            continue
+        hit = _valid_hit(m.start(g), m.end(g), m.group(g))
+        if hit:
+            verb_explicit.add(hit)
+    if len(verb_explicit) == 1:
+        return verb_explicit.pop(), "explicit_label"
+    if len(verb_explicit) > 1:
+        return None, "conflicting_answers"
+
+    # 2. Noun-led ("option B", "choice C") before bare parentheticals ("(A) ... (B)")
+    opt_explicit = set()
+    for m in re.finditer(
+            r"\b(?:option|choice)\s+(?:\(([A-Da-d])\)|([A-D])(?![\w\-/]))",
+            text, re.I):
+        g = 1 if m.group(1) else 2
+        if g == 2 and m.group(2).islower():
+            continue
+        hit = _valid_hit(m.start(g), m.end(g), m.group(g))
+        if hit:
+            opt_explicit.add(hit)
+    if len(opt_explicit) == 1:
+        return opt_explicit.pop(), "explicit_label"
+    if len(opt_explicit) > 1:
+        return None, "conflicting_answers"
+
+    # 3. Standalone parenthetical "(B)"
+    paren_explicit = set()
+    for m in re.finditer(r"(?<![\w(])\(([A-D])\)", text):
+        hit = _valid_hit(m.start(1), m.end(1), m.group(1))
+        if hit:
+            paren_explicit.add(hit)
+    if len(paren_explicit) == 1:
+        return paren_explicit.pop(), "explicit_label"
+    if len(paren_explicit) > 1:
         return None, "conflicting_answers"
 
     labs = {l for l, _, _ in _labels(text, valid, lower_ok=False)}
@@ -844,7 +993,7 @@ def check_rubric_scores(problem, scores):
         raise InputError(f"{problem['id']}: each evaluator-assigned criterion score must be integer 0, 1, or 2")
 
 
-def grade_detail(problem, answer, strict=False, unit=None, rubric_scores=None):
+def grade_detail(problem, answer, strict=False, unit=None, rubric_scores=None, present=True):
     """-> dict(score in [0,1] or None, status, parsed, detail).
     Status names follow scripts/grade.py where it has one."""
     kind = problem["answer_type"]
@@ -856,10 +1005,17 @@ def grade_detail(problem, answer, strict=False, unit=None, rubric_scores=None):
         # No grading method for tier 5 yet: strict counts it 0 like grade.py,
         # default mode leaves it out of every total.
         return dict(score=0.0 if strict else None,
-                    status="missing" if answer is None else "ungraded_rubric", parsed="",
+                    status="missing" if (not present or answer is None) else "ungraded_rubric", parsed="",
                     detail="needs evaluator rubric_scores")
-    if answer is None or (isinstance(answer, str) and not answer.strip()):
+    if not present or (answer is None and not strict):
         return dict(score=0.0, status="missing", parsed="", detail="")
+    if isinstance(answer, str) and not answer.strip():
+        if not strict:
+            return dict(score=0.0, status="missing", parsed="", detail="")
+    if not strict and isinstance(answer, str) and _ABANDONED_BANNER_RE.match(answer):
+        stripped = _ABANDONED_BANNER_RE.sub("", answer).strip()
+        if not stripped or _NO_OUTPUT_BODY_RE.match(stripped):
+            return dict(score=0.0, status="missing", parsed="", detail="abandoned_no_output")
 
     if kind == "numeric":
         value, given_unit, how = extract_number(answer, strict, problem["unit"])
@@ -874,25 +1030,31 @@ def grade_detail(problem, answer, strict=False, unit=None, rubric_scores=None):
         expected = unit_info(problem["unit"])
         exp_dim = expected[0] if expected else None
         physical = exp_dim is not None and exp_dim not in _RATIO_DIMS
+        explicit_ratio = exp_dim in ("percent", "permille", "bp", "percentage_points")
         given = unit_info(given_unit) if given_unit else None
         if given_unit and not given:
-            if physical:
+            if physical or explicit_ratio:
                 return dict(score=0.0, status="unknown_unit", parsed=f"{value:g} {given_unit}",
                             detail=f"{how}; expected {problem['unit']}")
             given_unit = None        # a word after a count / fraction ("7 socks")
-        elif given and not physical and given[0] not in _RATIO_DIMS:
+        elif given and not physical and not explicit_ratio and given[0] not in _RATIO_DIMS:
             given, given_unit = None, None   # "7 s" on a count or probability item
-        if given and given[0] != exp_dim:
+        both_temp = bool(given and exp_dim in _TEMP_DIMS and given[0] in _TEMP_DIMS)
+        if given and given[0] != exp_dim and not both_temp:
             # incl. percent vs fraction, which SCORING.md keeps distinct
             return dict(score=0.0, status="unit_mismatch", parsed=f"{value:g} {given_unit}",
                         detail=f"{how}; expected {problem['unit']}")
         if given:
-            value = value * given[1] / expected[1]
+            if both_temp:
+                value = _convert_temperature(value, given[0], exp_dim)
+            else:
+                value = value * given[1] / expected[1]
         try:
             ok = abs(value - problem["answer"]) <= problem["tolerance"]
-            # float noise guard: conversions like 20 mA -> 0.02 A
-            if not ok and given and expected and given[1] != expected[1]:
-                ok = abs(value - problem["answer"]) <= problem["tolerance"] + 1e-12 * max(1.0, abs(value))
+            # float noise guard only on real unit conversion
+            converted = bool(given and expected and ((both_temp and given[0] != exp_dim) or given[1] != expected[1]))
+            if not ok and converted:
+                ok = abs(value - problem["answer"]) <= problem["tolerance"] + 1e-12 * max(abs(value), abs(problem["answer"]))
         except OverflowError:
             ok = False
         parsed = f"{value:.10g} {problem['unit']}" + (f" (from {given_unit})" if given_unit else "")
@@ -950,14 +1112,18 @@ def grade_all(problems, responses, strict=False, only_answered_splits=True, quie
         if r.get("rubric_scores") is not None and problems[pid]["answer_type"] == "rubric":
             check_rubric_scores(problems[pid], r["rubric_scores"])
     splits = {problems[i]["split"] for i in by_id} if only_answered_splits else set(SPLIT_ORDER)
+    if strict and len(splits) > 1:
+        raise InputError(f"Mixed benchmark splits under --strict: {sorted(splits)}")
     items = []
     for pid, p in problems.items():
         if p["split"] not in splits:
             continue
+        is_present = pid in by_id
         r = by_id.get(pid) or {}
         ans = r.get("answer")
         try:
-            d = grade_detail(p, ans, strict, unit=r.get("unit"), rubric_scores=r.get("rubric_scores"))
+            d = grade_detail(p, ans, strict, unit=r.get("unit"),
+                             rubric_scores=r.get("rubric_scores"), present=is_present)
         except InputError:
             raise
         except Exception as e:   # one odd answer must not sink the whole report
@@ -999,14 +1165,15 @@ def summarize(items, strict=False):
         pending = [i["id"] for i in group if i["status"] in PENDING]
         invalid = [i["id"] for i in group if is_invalid(i["status"])]
         complete_tiers = set(tiers) == EXPECTED_TIERS[split]
+        is_provisional = bool(pending or invalid or not complete_tiers or len(graded) < len(tiers))
         report[split] = dict(
             tiers=tiers,
             graded_tiers=sorted(graded),
             ungraded_tiers=sorted(set(tiers) - set(graded)),
             total_pct=(sum(t["weighted_pct"] for t in graded.values()) / len(graded)) if graded else None,
             total_unweighted_pct=(sum(t["unweighted_pct"] for t in graded.values()) / len(graded)) if graded else None,
-            official=strict,
-            provisional=bool(pending or invalid or not complete_tiers or len(graded) < len(tiers)),
+            official=bool(strict and not is_provisional),
+            provisional=is_provisional,
             missing_or_ungraded=pending,
             invalid_answers=invalid,
             unit_mismatch=[i["id"] for i in group if i["status"] == "unit_mismatch"],

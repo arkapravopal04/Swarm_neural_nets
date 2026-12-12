@@ -2,7 +2,6 @@ import re
 import torch
 import serving
 import numpy as np
-from sentence_transformers import SentenceTransformer
 from text_utils import (
     asks_for_software,
     cut_at_code_block,
@@ -82,7 +81,7 @@ class Problem_Phaser:
         """generate() inputs: the raw prompt (legacy), or the v2 chat turn (W1)."""
         if serving.is_v2():
             return serving.encode(self.tokeniser, prompt, self.device)
-        return self.tokeniser(prompt, return_tensors="pt", truncation=True, max_length=1024).to(self.device)
+        return self.tokeniser(prompt, return_tensors="pt", truncation=True, max_length=2048).to(self.device)
 
     def _penalties(self):
         """Legacy: the prompt-wide penalties every call here was tuned with.
@@ -108,7 +107,10 @@ class Problem_Phaser:
         # the SAME embedder instance as whatever it's being compared to for
         # cosine similarity to be meaningful. main.py now constructs one
         # SentenceTransformer and injects it here and into MemoryStore.
-        self.embed_model = embed_model or SentenceTransformer('sentence-transformers/all-MiniLM-L6-v2')
+        if embed_model is None:
+            from sentence_transformers import SentenceTransformer
+            embed_model = SentenceTransformer('sentence-transformers/all-MiniLM-L6-v2')
+        self.embed_model = embed_model
         self.embed_dim = self.embed_model.get_sentence_embedding_dimension()
         
         # Safely determine device; fallback to cpu if parameters are unexposed
@@ -117,13 +119,35 @@ class Problem_Phaser:
         except (StopIteration, AttributeError):
             self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-    def _sanitize_generation(self, text):
-        """Removes LLM rambling by aggressively stopping at known conversational markers."""
-        # Removed "Output:" from stop markers so it doesn't clip our desired responses.
+    @classmethod
+    def _strip_stop_strings(cls, text):
+        """Removes any trailing STOP_STRINGS (--- or END OF OUTPUT) welded by generate()."""
+        if not text:
+            return text
+        earliest = len(text)
+        for stop in cls.STOP_STRINGS:
+            idx = text.find(stop)
+            if idx != -1 and idx < earliest:
+                earliest = idx
+        return text[:earliest].strip()
+
+    def _sanitize_generation(self, text, allow_blank_lines=False):
+        """Removes leading conversational preambles and trailing stop markers."""
+        if not text:
+            return text
+        # Strip conversational openers at the start of the reply rather than
+        # truncating text[:0] to "".
+        text = re.sub(
+            r"^\s*(?:certainly!|sure,|of course!|here (?:is|are) (?:the |a )?[^:\n]{0,60}:)\s*",
+            "",
+            text,
+            flags=re.IGNORECASE,
+        )
         stop_markers = [
-            "\nInput:", "\nAnswer:", "\nEXAMPLES", "\nGIVEN TEXT", 
-            "\n\n", "Here is the", "Certainly!", "Sure,"
+            "\nInput:", "\nAnswer:", "\nEXAMPLES", "\nGIVEN TEXT",
         ]
+        if not allow_blank_lines:
+            stop_markers.append("\n\n")
         for marker in stop_markers:
             idx = text.find(marker)
             if idx != -1:
@@ -143,7 +167,7 @@ class Problem_Phaser:
 
     def _clean_requirements(self, raw_reqs_str):
         """Safely parses bulleted/comma-separated strings into lists, bypassing false positives."""
-        raw_reqs_str = raw_reqs_str.strip()
+        raw_reqs_str = self._strip_stop_strings(str(raw_reqs_str or "")).strip()
         lowered_str = raw_reqs_str.lower()
         
         # Comprehensive 'None' checking
@@ -153,51 +177,52 @@ class Problem_Phaser:
             
         lines = [line.strip() for line in raw_reqs_str.split('\n') if line.strip()]
         cleaned_items = []
+        any_had_bullet = False
         
         # Regex to strip multiple bullet formats and hallucinated markdown bolding
         for line in lines:
-            # Skip hallucinated preambles
-            if "here are" in line.lower() or "requirements:" in line.lower():
+            if re.fullmatch(r'[-=*_~]{2,}', line):
+                continue
+            if re.match(r'^\s*(?:here\s+(?:are|is)\b|(?:explicit\s+)?requirements\s*:)', line, re.IGNORECASE):
                 continue
                 
-            # Strip dashes, asterisks, numbers
-            cleaned_line = re.sub(r'^([-\*\•]\s*|\d+\.\s*)', '', line).strip()
+            # Require whitespace after dashes, asterisks, bullets, or numbered list markers
+            # so "3.5% max error" or "-5 degrees minimum" is never stripped.
+            bullet_match = re.match(r'^(?:[-\*\•]|\d+[.)])\s+', line)
+            if bullet_match:
+                any_had_bullet = True
+                cleaned_line = line[bullet_match.end():].strip()
+            else:
+                cleaned_line = line.strip()
             # Strip bold tags if model tries to bold the start of a bullet
             cleaned_line = re.sub(r'^\*\*(.*?)\*\*:\s*', r'\1: ', cleaned_line).strip()
             
-            # FIX: keep only the constraint, not the derivation that
-            # produced it. The prompt asks for bare bullets, but the inputs
-            # this runs on ask for shown reasoning, and the extractor reads
-            # that register back out: "The base alloy cannot survive 1400C
-            # alone, therefore an internal cooling scheme is required." The
-            # derivation half is then embedded into requirement_vectors,
-            # counted by _estimate_by_constraints (inflating the budget) and
-            # threaded into every child agent's "Constraints you must
-            # satisfy" block, where prose reads as context to continue
-            # rather than as a bound to meet. A bullet that turns out to be
-            # pure derivation comes back empty and is dropped.
             cleaned_line = final_derived_constraint(cleaned_line)
 
             if cleaned_line and cleaned_line.lower() not in exact_none_matches:
                 cleaned_items.append(cleaned_line)
 
-        # Model self-talk ("Wait, I need to check... Let me fix this.") is
-        # not a bound anyone can meet, and it rides into every child's
-        # constraints block -- so it is filtered out below. Filtering
-        # happens AFTER the comma-split decision: filtering the single line
-        # first dropped a whole comma-separated list because one of its
-        # items was self-talk.
-
-        # If model outputs a single comma-separated line instead of bullets
-        if len(cleaned_items) == 1 and "," in cleaned_items[0]:
+        # If model outputs a single unbulleted comma-separated line instead of bullets,
+        # avoid splitting formatted thousands separators like "Rs. 9,000".
+        if (
+            len(cleaned_items) == 1
+            and not any_had_bullet
+            and "," in cleaned_items[0]
+            and not re.match(
+                r"^\s*(?:if|when|unless|where|while|although|though|because|since|provided|given|before|after|until)\b",
+                cleaned_items[0],
+                re.IGNORECASE,
+            )
+        ):
+            parts = [p.strip() for p in re.split(r',\s+(?!\d{3}\b)', cleaned_items[0]) if p.strip()]
             fragments = [
                 constraint
-                for item in cleaned_items[0].split(',')
-                if item.strip()
+                for item in parts
+                if re.search(r'[A-Za-z]', item)
                 for constraint in [final_derived_constraint(item)]
-                if constraint
+                if constraint and re.search(r'[A-Za-z]', constraint)
             ]
-            if len(fragments) > 1:
+            if len(fragments) > 1 and len(fragments) == len(parts):
                 comma_split = [
                     c for c in fragments
                     if not self._is_dropped_reasoning(c, "comma-split")
@@ -208,21 +233,20 @@ class Problem_Phaser:
             c for c in cleaned_items if not self._is_dropped_reasoning(c, "bullet")
         ]
 
-        # FIX: greedy decoding can repeat an entire bullet verbatim (distinct
-        # from the sentence-level dedupe used for goal/context text above --
-        # here the unit of repetition is a whole list item). Duplicated
-        # bullets directly inflate num_reqs in _estimate_by_constraints,
-        # which drives the sqrt(num_reqs) budget multiplier -- an undeduped
-        # list silently overestimates task complexity.
         return dedupe_list_exact(cleaned_items)
 
     def _cosine_sim(self, vec_a, vec_b):
         """Safe, pure-NumPy cosine similarity calculation preventing PyTorch tensor mismatch issues."""
-        norm_a = np.linalg.norm(vec_a)
-        norm_b = np.linalg.norm(vec_b)
+        a = np.asarray(vec_a, dtype=float).ravel()
+        b = np.asarray(vec_b, dtype=float).ravel()
+        if a.shape != b.shape or not (np.all(np.isfinite(a)) and np.all(np.isfinite(b))):
+            return 0.0
+        norm_a = np.linalg.norm(a)
+        norm_b = np.linalg.norm(b)
         if norm_a == 0 or norm_b == 0:
             return 0.0
-        return np.dot(vec_a, vec_b) / (norm_a * norm_b)
+        sim = float(np.dot(a, b) / (norm_a * norm_b))
+        return sim if np.isfinite(sim) else 0.0
 
     # Generation-time stop strings for every phaser call.
     #
@@ -411,17 +435,16 @@ Output:"""
         # content) and cap BEFORE encoding, so goal_sentence (the root
         # TaskNode.description the judge prints) and goal_vector (the
         # tier-2 target) are guaranteed to agree on the same string.
+        deduped_uncapped = dedupe_global_and_cap(goal_sentence, max_chars=max(400, len(goal_sentence) + 1))
         cleaned_goal = dedupe_global_and_cap(goal_sentence, max_chars=400)
-        # PATCH 40: read by _faithful_goal, which fails a degenerate draw --
-        # run 17's goal passed fidelity with 58% of it deduped away and three
-        # parts the user never asked for in what was left.
+        # Measure degeneracy from deduplication alone, not the 400-char cap.
         self._last_goal_degenerate = bool(
-            goal_sentence and len(cleaned_goal) < 0.7 * len(goal_sentence))
+            goal_sentence and len(deduped_uncapped) < 0.7 * len(goal_sentence))
         if self._last_goal_degenerate:
             print(
                 f"[Problem_Phaser] WARNING: goal generation looked degenerate -- "
-                f"dedupe removed {100 * (1 - len(cleaned_goal) / len(goal_sentence)):.0f}% "
-                f"of the text ({len(goal_sentence)} -> {len(cleaned_goal)} chars)."
+                f"dedupe removed {100 * (1 - len(deduped_uncapped) / len(goal_sentence)):.0f}% "
+                f"of the text ({len(goal_sentence)} -> {len(deduped_uncapped)} chars)."
             )
         goal_sentence = cleaned_goal
 
@@ -532,13 +555,14 @@ Output:"""
             prompt_length = inputs["input_ids"].shape[1]
             
             outputs = self.llm.generate(
-                **inputs, max_new_tokens=100, min_new_tokens=2, do_sample=False,
+                **inputs, max_new_tokens=100, min_new_tokens=1, do_sample=False,
+                temperature=None, top_p=None,
                 pad_token_id=self.tokeniser.eos_token_id,
                 stop_strings=self.STOP_STRINGS, tokenizer=self.tokeniser,
                 **self._penalties(),
             )
             context_sentence = self.tokeniser.decode(outputs[0][prompt_length:], skip_special_tokens=True).strip()
-            context_sentence = self._sanitize_generation(context_sentence)
+            context_sentence = self._strip_stop_strings(self._sanitize_generation(context_sentence))
 
             # Tighter check to prevent false 'NONE' positives
             cleaned_context = context_sentence.lower().strip()
@@ -597,15 +621,15 @@ Output:
 
             def extract(sampled):
                 outputs = self.llm.generate(
-                    **inputs, max_new_tokens=120, min_new_tokens=2,
+                    **inputs, max_new_tokens=120, min_new_tokens=1,
                     do_sample=sampled,
-                    **({"temperature": 0.7, "top_p": 0.9} if sampled else {}),
+                    **({"temperature": 0.7, "top_p": 0.9} if sampled else {"temperature": None, "top_p": None}),
                     pad_token_id=self.tokeniser.eos_token_id,
                     stop_strings=self.STOP_STRINGS, tokenizer=self.tokeniser,
                     **self._penalties(),
                 )
                 req_output = self.tokeniser.decode(outputs[0][prompt_length:], skip_special_tokens=True).strip()
-                req_output = self._sanitize_generation(req_output)
+                req_output = self._sanitize_generation(req_output, allow_blank_lines=True)
                 # Requirements reach every agent's "Constraints you must
                 # satisfy" block, so an extractor that writes "Must implement
                 # a fair resolution algorithm" would re-prime every child
@@ -648,9 +672,9 @@ Output:
         the rest are dropped. Both are logged and recorded.
         """
         def offenders(items):
-            return [(c, figure_fidelity(raw_text, c, require_all=False)[0])
+            return [(c, extra)
                     for c in items
-                    if figure_fidelity(raw_text, c, require_all=False)[0]]
+                    if (extra := figure_fidelity(raw_text, c, require_all=False)[0])]
 
         def sane(items):
             # PATCH 73. Run 24 kept a 55-word run-on ("Illness contingency
@@ -672,9 +696,8 @@ Output:
             print(f"[Problem_Phaser] constraint fidelity: {len(bad)} constraint(s) "
                   f"state figures the request does not -- re-extracted, "
                   f"{len(bad_second)} on the second draw.")
-            # A draw is scored by everything it loses, figure offenders and
-            # PATCH 73 run-ons alike; the greedy draw wins ties.
-            if len(bad_second) + len(second_drops) < len(bad) + len(sanity_drops):
+            # Never prefer an empty sampled draw over a non-empty greedy draw.
+            if second and (len(bad_second) + len(second_drops) < len(bad) + len(sanity_drops)):
                 chosen, chosen_raw, bad = second, second_raw, bad_second
                 sanity_drops = second_drops
         for constraint in sanity_drops:
@@ -712,9 +735,11 @@ Output:
 
     def _get_domain(self, raw_text):
         """Classifies the prompt into an exact taxonomy tier, ensuring formatting constraints."""
+        allowed_macros = ", ".join(self.DOMAIN_MULTIPLIERS.keys())
         domain_prompt = f"""You are an elite academic ontology engine.
 TASK: Classify the input text into a definitive domain taxonomy.
 RULE: Output ONLY the classification in this EXACT format: Macro-Discipline > Niche Specialty (Focus: comma-separated concepts)
+Allowed Macro-Disciplines: {allowed_macros}
 
 EXAMPLES:
 Input: "Write a script to simulate drone rotor aerodynamics."
@@ -735,6 +760,7 @@ Output:"""
             prompt_length = inputs["input_ids"].shape[1]
             outputs = self.llm.generate(
                 **inputs, max_new_tokens=60, min_new_tokens=5, do_sample=False,
+                temperature=None, top_p=None,
                 pad_token_id=self.tokeniser.eos_token_id,
                 stop_strings=self.STOP_STRINGS, tokenizer=self.tokeniser,
                 **self._penalties(),
@@ -743,13 +769,16 @@ Output:"""
             
             domain_str = re.sub(r'[`"\'*]', '', domain_str).strip()
             domain_str = domain_str.split('\n')[0].strip()
+            domain_str = re.sub(r'^\s*Output\s*:\s*', '', domain_str, flags=re.IGNORECASE).strip()
+            domain_str = self._strip_stop_strings(domain_str)
+            domain_str = re.sub(r'\s*>\s*', ' > ', domain_str)
 
+            macro = domain_str.split(">", 1)[0].strip() if ">" in domain_str else ""
             has_separator = " > " in domain_str
             has_focus = "(focus:" in domain_str.lower()
-            
             is_placeholder = "<" in domain_str or "macro-discipline" in domain_str.lower()
-            
-            if not (domain_str and has_separator and has_focus) or is_placeholder:
+
+            if not (domain_str and has_separator and has_focus and macro in self.DOMAIN_MULTIPLIERS) or is_placeholder:
                 domain_str = self._recover_domain_from_malformed(domain_str, raw_text)
                 
             domain_vector = self.embed_model.encode(domain_str, convert_to_numpy=True)
@@ -767,15 +796,21 @@ Output:"""
         lowered_raw = raw_text.lower()
         keyword_heuristics = {
             "Aerospace & Automation": ["aerospace", "drone", "vtol", "flight", "aircraft", "uav", "kalman"],
-            "Theoretical Mathematics": ["lyapunov", "theorem", "topology", "manifold", "calculus"],
-            "Electrical & Computer Engineering": ["sensor fusion", "circuit", "pcb", "embedded", "microcontroller"],
-            "Mechanical Engineering": ["kinematics", "thermodynamics", "structural", "cad"],
+            "Theoretical Mathematics": ["lyapunov", "theorem", "topology", "manifold", "calculus", "proof", "eigenvalue"],
+            "Electrical & Computer Engineering": ["sensor fusion", "circuit", "pcb", "embedded", "microcontroller", "voltage", "resistor"],
+            "Mechanical Engineering": ["kinematics", "thermodynamics", "structural", "cad", "torque", "beam"],
+            "Chemical Engineering & Materials": ["reactor", "stoichiometry", "enthalpy", "polymer", "catalyst", "alloy"],
             "Computer Science": ["algorithm", "database", "api", "backend", "docker", "kubernetes"],
-            "Finance & Quantitative Analysis": ["quantitative", "finance", "trading", "market", "portfolio"]
+            "Software Engineering": ["unit test", "refactor", "pull request", "microservice", "ci/cd"],
+            "Finance & Quantitative Analysis": ["quantitative", "finance", "trading", "market", "portfolio", "amortization"],
+            "Biomedical & Life Sciences": ["clinical", "dosage", "assay", "protein", "cardiac", "genome"],
+            "Data Engineering": ["etl", "parquet", "warehouse", "spark", "kafka", "schema"],
+            "Legal & Compliance Analysis": ["compliance", "statute", "gdpr", "contract", "regulation", "liability"],
+            "Professional Communications": ["cold email", "memo", "agenda", "newsletter", "press release"],
         }
         
         for domain, keywords in keyword_heuristics.items():
-            if any(kw in lowered_raw for kw in keywords):
+            if any(re.search(rf"\b{re.escape(kw)}\b", lowered_raw) for kw in keywords):
                 return f"{domain} > Inferred Context (Focus: {keywords[0]} heuristic)"
                 
         return "General Discourse > Unstructured Inquiry (Focus: Everyday Conversational Knowledge)"
@@ -821,23 +856,22 @@ Output:"""
 
     def _estimate_by_semantic_gap(self, spec):
         """Penalizes score if goal and context are highly disconnected."""
-        if np.all(spec["context_vector"] == 0):
-            return 1.0 
+        ctx_vec = spec.get("context_vector")
+        goal_vec = spec.get("goal_vector")
+        if ctx_vec is None or goal_vec is None:
+            return 1.0
+        ctx_arr = np.asarray(ctx_vec)
+        goal_arr = np.asarray(goal_vec)
+        if np.all(ctx_arr == 0) or np.all(goal_arr == 0):
+            return 1.0
 
         drafts = self._fallback_goal_drafts(spec)
         if drafts:
-            # PATCH 43 (budget). The goal fell back to the user's own text,
-            # which sits closer to the background context than any model-
-            # written goal does -- run 18's gap fell from run 17's 1.28x to
-            # 1.15x on the same request and the budget from 484 to 398, which
-            # is about what run 18 ran out short by. The gap measures how far
-            # the problem is from its context, not which string stood in for
-            # the goal, so it is taken from the drafts the phaser wrote.
             try:
                 vectors = self.embed_model.encode(drafts, convert_to_numpy=True)
-                gaps = [self._gap_from(v, spec["context_vector"]) for v in vectors]
+                gaps = [self._gap_from(v, ctx_vec) for v in vectors]
                 gap = float(np.mean(gaps))
-                fallback_gap = self._gap_from(spec["goal_vector"], spec["context_vector"])
+                fallback_gap = self._gap_from(goal_vec, ctx_vec)
                 print(f"[Problem_Phaser] semantic gap from {len(drafts)} goal "
                       f"draft(s) (goal fell back to the request): {gap:.2f}x "
                       f"(the request text alone would give {fallback_gap:.2f}x)")
@@ -846,10 +880,12 @@ Output:"""
             except Exception as e:
                 print(f"[Problem_Phaser] WARNING: draft gap failed ({e}); "
                       f"using the request text.")
-        return self._gap_from(spec["goal_vector"], spec["context_vector"])
+        return self._gap_from(goal_vec, ctx_vec)
 
     def _gap_from(self, goal_vector, context_vector):
         similarity = self._cosine_sim(goal_vector, context_vector)
+        if not np.isfinite(similarity):
+            similarity = 0.0
         similarity = max(0.0, min(1.0, similarity))
         return self.SEMANTIC_BASE + self.SEMANTIC_COEF * (1.0 - similarity)
 
@@ -897,11 +933,17 @@ Output:"""
         # extract: two 4-part requests got 515 (garden) and 329 (school
         # trip), and run 21 ran out with a part still unanswered.
         parts = len(request_asks(spec.get("raw_text") or ""))
-        floor = self.BUDGET_PER_REQUEST_PART * parts
+        floor = min(budget_points[-1], self.BUDGET_PER_REQUEST_PART * parts)
         if floor > budget:
             print(f"[Problem_Phaser] budget raised {budget} -> {floor}: "
                   f"{parts} request parts x {self.BUDGET_PER_REQUEST_PART} (PATCH 64).")
             budget = floor
+            if budget > 1500:
+                tier = "XL"
+            elif budget > 800 and tier in ("S", "M"):
+                tier = "L"
+            elif budget > 300 and tier == "S":
+                tier = "M"
 
         spec.update({
             "complexity_score": round(raw_score, 2),
@@ -938,11 +980,17 @@ Output:"""
                 "requirement": [], "requirement_vectors": [],
                 "domain": "General Discourse > Unstructured Inquiry (Focus: None)",
                 "domain_vector": np.zeros(self.embed_dim),
+                "goal_fidelity": None,
+                "constraint_fidelity": None,
             }
 
         max_chars = 3000
         if len(raw_text) > max_chars:
-            raw_text = raw_text[:max_chars] + "\n... [TRUNCATED]"
+            cut_text = raw_text[:max_chars]
+            ws = re.search(r"\s+\S*$", cut_text)
+            if ws and ws.start() > max_chars // 2:
+                cut_text = cut_text[:ws.start()]
+            raw_text = cut_text + "\n... [TRUNCATED]"
 
         # PATCH 22. The request itself, printed once. Run 8's log had no copy
         # of it, so the phaser's goal could only be compared with the user's
@@ -991,10 +1039,20 @@ Output:"""
             return {
                 "raw_text": raw_text,
                 "goal": raw_text,
-                "requirement": [],
-                "context_vector": np.zeros(self.embed_dim),
                 "goal_vector": np.zeros(self.embed_dim),
+                "goal_clauses": [],
+                "goal_clause_vectors": [],
+                "context": "NONE",
+                "context_vector": np.zeros(self.embed_dim),
+                "requirement": [],
+                "requirement_vectors": [],
                 "domain": "General Discourse",
+                "domain_vector": np.zeros(self.embed_dim),
+                "supplies_data": False,
+                "supplied_figures": [],
+                "supplied_identifiers": [],
+                "goal_fidelity": self.goal_fidelity_record,
+                "constraint_fidelity": self.constraint_fidelity_record,
                 "colony_budget": 100,
             }
 

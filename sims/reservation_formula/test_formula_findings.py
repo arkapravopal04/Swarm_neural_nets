@@ -175,16 +175,16 @@ def _ceiling(orch_kwargs, kind, k=0, spawned=True):
 
 
 def test_rec_executor_task_ceiling_is_todays_flat_81():
-    """3 attempts at p75 of a successful executor attempt (e=27) is 81: the
-    flat ceiling was right for executors, and only for executors."""
-    assert _ceiling(REC, "exec") == 81
+    """4 attempts at p75 of a successful executor attempt (e=27) is 108:
+    MAX_TASK_ATTEMPTS + 1 = 4 attempts."""
+    assert _ceiling(REC, "exec") == 108
 
 
 def test_rec_ceiling_scales_with_role_and_k():
     dec = [_ceiling(REC, "dec", k) for k in (1, 2, 3)]
     root3 = _ceiling(REC, "root", 3)
     assert dec[0] < dec[1] < dec[2]
-    assert dec[1] > 81 and root3 > dec[2]          # 97.5, 146 vs flat 81
+    assert dec[1] > 108 and root3 > dec[2]          # 130, 195 vs exec 108
 
 
 def test_rec_conversion_carries_its_executor_spend():
@@ -205,4 +205,4 @@ def test_rec_contains_a_warn_loop_no_worse_than_flat_81():
     loop = lambda r: next(s for t, s in r.task_spent.items()
                           if r.task_desc[t].startswith("Part 1.1 of"))
     assert rec.outcome == base.outcome == "success"
-    assert loop(rec) <= loop(base) + 13            # within one cycle of flat 81
+    assert loop(rec) <= loop(base) + 13            # within one cycle of legacy baseline

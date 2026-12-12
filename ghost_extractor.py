@@ -23,7 +23,7 @@ Two ghost mechanisms exist in the system and this is the second one:
 
 import time
 
-from text_utils import dedupe_and_cap as _dedupe_and_cap
+from text_utils import dedupe_and_cap as _dedupe_and_cap, sanitize_thought_text as _sanitize_thought_text
 
 
 TIER_1_CRASH = "TIER_1_CRASH"
@@ -39,7 +39,7 @@ def _derive_failure_type(dead_agent, verdict: dict = None) -> str:
         return SELF_REPORTED
     if verdict.get("tier") == 3:
         return TIER_3_REJECT
-    if dead_agent.warning_count >= 3:
+    if verdict.get("tier") == 2 or (getattr(dead_agent, "warning_count", 0) or 0) >= 3:
         return SEMANTIC_DRIFT
     return TIER_1_CRASH
 
@@ -52,17 +52,21 @@ def extract(dead_agent, verdict: dict = None) -> dict:
     failure_type = _derive_failure_type(dead_agent, verdict)
 
     if verdict is not None:
-        failure_reason = verdict.get("reason")
+        failure_reason = verdict.get("reason") or getattr(dead_agent, "fail_reason", None)
     else:
         failure_reason = dead_agent.fail_reason
 
-    # FIX: see _dedupe_and_cap's docstring above -- this is the actual fix
-    # site. Applied to BOTH branches (verdict-derived and self-reported
-    # DIE) since a self-reported DIE payload can degenerate exactly the
-    # same way (confirmed elsewhere in this project's history -- DIE
-    # payloads repeating the same conclusion many times under greedy
-    # decoding).
     failure_reason = _dedupe_and_cap(failure_reason)
+    if isinstance(failure_reason, str) and len(failure_reason) > 400:
+        failure_reason = failure_reason[:397].rstrip() + "..."
+
+    raw_thoughts = getattr(dead_agent, "thought_process", None)
+    if isinstance(raw_thoughts, str):
+        san_thoughts = _sanitize_thought_text(raw_thoughts)
+        if san_thoughts and len(san_thoughts) > 2000:
+            san_thoughts = san_thoughts[-2000:]
+    else:
+        san_thoughts = raw_thoughts
 
     # FIX: confirmed via code audit -- this previously read
     # dead_agent.node.energy_spent unconditionally. That only works when
@@ -89,11 +93,11 @@ def extract(dead_agent, verdict: dict = None) -> dict:
     return {
         "agent_id": dead_agent.agent_id,
         "role": dead_agent.role,
-        "task": dead_agent.task,
+        "task": dead_agent.task or "",
         "failure_type": failure_type,
         "failure_reason": failure_reason,
         "warning_count": dead_agent.warning_count,
-        "thought_process": getattr(dead_agent, "thought_process", None),
+        "thought_process": san_thoughts,
         "energy_spent": energy_spent,
         # FIX: confirmed via a real run -- this was documented as "tensor,
         # None in Phase 1" but was never actually None. Agent.think() sets

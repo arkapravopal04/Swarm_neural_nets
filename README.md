@@ -12,7 +12,7 @@ HIVE_BUDGET_OVERRIDE=500 python main.py # skip the phaser's computed budget
 pytest tests/
 ```
 
-Dependencies are in `requirements.txt` (`torch`, `transformers`, `accelerate`, `peft`, `sentence-transformers`, `faiss-cpu`, `numpy`, `pandas`, `sympy`). The LoRA adapter is in [`adapter/`](adapter), so a fresh clone runs as is; the first run downloads Qwen3-4B from Hugging Face. `hive_kaggle.ipynb` is the notebook driver. `main.py` builds the model, tokeniser, embedder, and adapter exactly once and injects them downstream — nothing below it loads its own copy.
+Dependencies are in `requirements.txt` (`torch`, `transformers`, `accelerate`, `peft`, `safetensors`, `sentence-transformers`, `faiss-cpu`, `numpy`, `pandas`, `sympy`). The LoRA adapter is in [`adapter/`](adapter), so a fresh clone runs as is; the first run downloads Qwen3-4B from Hugging Face. `hive_kaggle.ipynb` is the notebook driver (`colony_gates_kaggle.ipynb` runs the benchmark gates). `main.py` builds the model, tokeniser, embedder, and adapter exactly once and injects them downstream — nothing below it loads its own copy.
 
 ## Run sequence
 
@@ -42,7 +42,7 @@ The separation is strict and deliberate. Earlier versions let `think()` detect i
 
 `Judge.decide()` escalates three tiers and reports which fired. Tier 1 `fast_check` is a sub-millisecond syntax/shape/emptiness test and always runs. Tier 2 `semantic_check` is one dot product against the goal embedding, run whenever embeddings exist. Tier 3 `deep_critique` is a full LLM critique of whether the agent engaged with the problem or faked confidence, and only runs on promotion attempts.
 
-Tier 2 verdicts: cosine ≤ 0.3 kills the agent; ≤ 0.6 writes a correction into `fail_reason` and grants another pass; three warnings is a strike-out. Answers under 12 words skip tier 2 — a similarity score means nothing at that length.
+Tier 2 verdicts: cosine ≤ 0.3 kills the agent; ≤ 0.6 writes a correction into `fail_reason` and grants another pass, escalating to `execute` on repeated drift (and bounded by `MAX_NON_TERMINAL_CYCLES`). Answers of 12 words or fewer skip tier 2 — a similarity score means nothing at that length. Tier 3 uses a `VERDICT:` assistant prefill and extracts the leading verdict line, with an arithmetic recheck pass when a rejection's own arithmetic conflicts.
 
 ## Failure memory
 
@@ -73,30 +73,35 @@ task_graph.py        subtasks, dependency gating, completion state
 colony_state.py      energy, agent registry, consolidation
 event_queue.py       Messenger — the agent mailbox
 tools.py             tool registry and subprocess sandbox
-text_utils.py        parsing and normalization helpers
+text_utils.py        parsing, figure grounding, and normalization helpers
+serving.py           v2 chat-template serving & AST prompt-builder hash
+thinker.py           think-first solver & shared-plan extractor
+bench_runner.py      resumable benchmark runner & telemetry
+hive_grader.py       local tolerance & rubric grader
+colony_gates.py      CLI scorer for gates G4/G5/G6/P1/time/judge
+fine_tuning.py       resumable v2 DoRA/LoRA trainer
 probes/              experiments gating the latent-passing phase
 sims/                Monte Carlo evaluation of the energy-admission formula
-tests/               pytest suite (~700 tests)
+tests/               pytest suite
 adapter/             the LoRA adapter (weights + config)
-fine_tune/           the 836 decision-format examples the adapter was trained on
+fine_tune/           legacy 836 v1 decision-format examples
+fine_tune_v2/        v2 synthetic dataset builder, gold generator & evals
 paper/               preprint and overview (LaTeX)
 ```
 
-Config lives at the top of `main.py`: `MODEL_NAME` (`Qwen/Qwen3-4B`, fp16), `ADAPTER_PATH` (the ~47 MB LoRA adapter in `adapter/`, overridable with `HIVE_ADAPTER_PATH`), `EMBED_MODEL_NAME` (`all-MiniLM-L6-v2`, 384-d), `GHOST_PERSIST_PATH`.
+Config lives at the top of `main.py`: `MODEL_NAME` (`Qwen/Qwen3-4B`, fp16), `ADAPTER_PATH` (the ~126 MB LoRA adapter in `adapter/`, overridable with `HIVE_ADAPTER_PATH`), `EMBED_MODEL_NAME` (`all-MiniLM-L6-v2`, 384-d), `GHOST_PERSIST_PATH`.
 
 Deeper mechanics in `TECHNICAL_OVERVIEW.md`; the latent-communication design in `LATENT_PHASE.md`; the write-up, including a catalogue of how a 4B model fails inside agent loops, in [`paper/hive_preprint.tex`](paper/hive_preprint.tex).
 
 ## Gaps
 
-Sibling dependencies within one SPAWN batch aren't addressable — the task graph gates on dependencies, but an agent can't name a sibling's task ID in the same decision.
-
 `ColonyState.consolidate_idle_agents()` is a permanent no-op: nothing sets `status = "idle"` any more, so the MERGE relief valve never releases energy.
 
 Energy is one flat currency; the two-currency design (compute + confidence-debt) isn't built.
 
-Nothing checks whether a REPORT's specific claims are grounded in anything. Tier 3 sees the subtask, the goal and the output, and never the user's input or a prior result, so it judges form and topicality only; `ungrounded_telemetry` keys on log-line shape (`Label: value`, `key=number`, clock timestamps) and so reads straight past a fabricated quantity in prose. Run 5 shipped "Book A received the highest number of resolved votes (9,761)" from a figure one agent invented mid-degeneration. A numeral-grounding check against `orchestrator._grounding_for` (goal, raw text, the task's own description and requirements, and its prerequisites' results -- deliberately NOT the synthesizer's corpus, which includes every sibling result and so launders fabrication) is DEFERRED, not rejected: run 5's request contained zero numerals while 18 of 30 REPORTs asserted at least one, so the check would flag 100% and could not separate fabricated from derived. It needs a run where the user supplies data before a threshold means anything. PATCH 16 is the part that works without a corpus.
+Numeral grounding (`orchestrator._grounding_for`, `_ungrounded_figures`, `_labelled_derivations`) and Tier-3 request/tool context forwarding (`request_labels`, `tool_output`, `tool_code`, `built_on`, `labelled_estimates`) are now built for data-supplying runs (`supplies_data=True`), though prose-only requests without supplied numerals still rely on semantic and critic checks.
 
-Inter-agent communication is still text. `probes/` holds the three experiments gating the move to KV-cache passing: VRAM census (how many agents fit), think→decide cache bridge (skip re-tokenizing the prompt), and cache splice with RoPE offset (can agent B read agent A's state). Target is [LatentMAS](https://arxiv.org/abs/2511.20639).
+Inter-agent communication is still text. `probes/` holds the experiments gating the move to KV-cache passing: VRAM census (`probe1`), think→decide cache bridge (`probe2`), cache splice with RoPE offset (`probe3`), and serving comparisons (`probe4`). Target is [LatentMAS](https://arxiv.org/abs/2511.20639).
 
 ## License
 

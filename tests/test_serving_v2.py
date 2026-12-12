@@ -1,7 +1,6 @@
 """W1: HIVE_SERVING=v2 serves the model the way the v2 adapter was trained
 (TRAINING_SPEC §3-§4), and the default (legacy) path is unchanged."""
 import contextlib
-import importlib
 import os
 import sys
 from types import SimpleNamespace
@@ -12,18 +11,87 @@ import torch
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
-# The phaser module imports sentence_transformers at the top; stub it where it
-# is not installed (as tests/test_phaser_text_cleanup.py does).
-if importlib.util.find_spec("sentence_transformers") is None:
-    sys.modules.setdefault("sentence_transformers", SimpleNamespace(SentenceTransformer=object))
-
 import serving  # noqa: E402
 from agent_node import Agent  # noqa: E402
 from colony_state import AgentNode  # noqa: E402
 from event_queue import Messenger  # noqa: E402
 
-TOK_DIR = os.path.join(ROOT, "fine_tuned_params_v1")
+TOK_DIR = os.environ.get("HIVE_TOKENIZER_DIR") or os.path.join(ROOT, "fine_tuned_params_v1")
 needs_tok = pytest.mark.skipif(not os.path.isdir(TOK_DIR), reason="needs the local Qwen3 tokenizer")
+
+
+class _FakeChatTokenizer:
+    """Minimal chat-templated tokenizer stand-in so serving/decide parity tests run without weights."""
+    eos_token_id = 151645
+
+    def __init__(self):
+        self._vocab = {"<|im_end|>": 151645, "<|endoftext|>": 151643}
+        self._next_id = 100
+        self._inv = {v: k for k, v in self._vocab.items()}
+
+    def __len__(self):
+        return max(151646, self._next_id)
+
+    def convert_tokens_to_ids(self, token):
+        return self._vocab.get(token)
+
+    def _encode_str(self, text):
+        # Tokenize special markers explicitly, then split remaining chunks on whitespace boundaries
+        ids = []
+        i = 0
+        specials = ("<|im_end|>", "<|endoftext|>", "<|im_start|>", "<think>", "</think>")
+        while i < len(text):
+            matched = False
+            for sp in specials:
+                if text.startswith(sp, i):
+                    if sp not in self._vocab:
+                        self._vocab[sp] = self._next_id
+                        self._inv[self._next_id] = sp
+                        self._next_id += 1
+                    ids.append(self._vocab[sp])
+                    i += len(sp)
+                    matched = True
+                    break
+            if not matched:
+                ch = text[i]
+                if ch not in self._vocab:
+                    self._vocab[ch] = self._next_id
+                    self._inv[self._next_id] = ch
+                    self._next_id += 1
+                ids.append(self._vocab[ch])
+                i += 1
+        return ids
+
+    def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=True, enable_thinking=False):
+        parts = []
+        for m in messages:
+            parts.append(f"<|im_start|>{m['role']}\n{m['content']}<|im_end|>\n")
+        if add_generation_prompt:
+            parts.append("<|im_start|>assistant\n")
+            if not enable_thinking:
+                parts.append(serving.EMPTY_THINK_TAIL)
+            else:
+                parts.append("<think>\n")
+        rendered = "".join(parts)
+        return self._encode_str(rendered) if tokenize else rendered
+
+    def __call__(self, text, add_special_tokens=True, return_tensors=None, **kw):
+        ids = self._encode_str(text)
+        if return_tensors == "pt":
+            class _Batch(dict):
+                def to(self, device):
+                    return _Batch({k: v.to(device) for k, v in self.items()})
+            return _Batch({"input_ids": torch.tensor([ids], dtype=torch.long)})
+        return {"input_ids": ids}
+
+    def decode(self, ids, skip_special_tokens=False):
+        out = []
+        for tid in ids:
+            tok = self._inv.get(int(tid), "")
+            if skip_special_tokens and tok in ("<|im_end|>", "<|endoftext|>"):
+                continue
+            out.append(tok)
+        return "".join(out)
 
 
 @pytest.fixture(scope="module")
@@ -171,10 +239,60 @@ def test_adapter_off_raises_for_a_model_that_cannot_switch_it_off(v2):
 
 def test_adapter_off_lets_the_base_arm_through(v2):
     base = SimpleNamespace(hive_no_adapter=True)  # main.load_model("none") marks it
+    entered = False
     with serving.adapter_off(base):
-        pass
+        entered = True
+    assert entered
 
 
 def test_adapter_off_does_nothing_under_legacy(legacy):
-    with serving.adapter_off(object()):
-        pass
+    class _Stub:
+        called = False
+        @contextlib.contextmanager
+        def disable_adapter(self):
+            self.called = True
+            yield
+    stub = _Stub()
+    entered = False
+    with serving.adapter_off(stub):
+        entered = True
+    assert entered and not stub.called
+
+
+def test_serving_render_and_stop_ids_fake_tok():
+    ftok = _FakeChatTokenizer()
+    assert serving.stop_ids(ftok) == [151645, 151643]
+    text = serving.render_text(ftok, "Hello", prefill="VERDICT:")
+    assert text.endswith(serving.EMPTY_THINK_TAIL + "VERDICT:")
+    ids = serving.render(ftok, "Hello", prefill="VERDICT:")
+    assert ids == ftok(text, add_special_tokens=False)["input_ids"]
+
+
+def test_serving_call_fn_prefill_fake_tok(v2):
+    from judge import Judge
+    ftok = _FakeChatTokenizer()
+    model = FakeModel(ftok, " accept. Checked.<|im_end|>")
+    call = serving.call_fn(model, ftok, greedy=True, prefill=Judge.VERDICT_PREFILL)
+    out = call("Critique.\n" + Judge.VERDICT_PREFILL)
+    rec = model.calls[0]
+    assert rec["off"] is True and rec["do_sample"] is False
+    assert rec["ids"] == serving.render(ftok, "Critique.\n", prefill=Judge.VERDICT_PREFILL)
+    assert out == "accept. Checked."
+
+
+def test_decide_v2_vs_legacy_fake_tok(monkeypatch):
+    ftok = _FakeChatTokenizer()
+    monkeypatch.setenv("HIVE_SERVING", "v2")
+    model = FakeModel(ftok, "ACTION: REPORT\nPAYLOAD: 42<|im_end|>")
+    agent, prompt = _agent(ftok, model)
+    action, payload = agent.decide()
+    assert (action, payload) == ("REPORT", "42")
+    assert model.calls[0]["ids"] == serving.render(ftok, prompt)
+    assert model.calls[0]["off"] is False
+
+    monkeypatch.delenv("HIVE_SERVING", raising=False)
+    model2 = FakeModel(ftok, "ACTION: REPORT\nPAYLOAD: 42")
+    agent2, prompt2 = _agent(ftok, model2)
+    action2, payload2 = agent2.decide()
+    assert (action2, payload2) == ("REPORT", "42")
+    assert model2.calls[0]["ids"] == ftok(prompt2)["input_ids"]

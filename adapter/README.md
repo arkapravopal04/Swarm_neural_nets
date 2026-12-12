@@ -1,24 +1,22 @@
-# Hive decision adapter
+# Hive decision adapter (`v2.1-s0`)
 
-LoRA adapter for [Qwen/Qwen3-4B](https://huggingface.co/Qwen/Qwen3-4B) that teaches the model Hive's agent decision format: given an agent's role, task and recent thoughts, answer with exactly one `ACTION:` (`THINK`, `SPAWN`, `TOOL`, `REPORT`, `DIE`) and its `PAYLOAD:`.
+LoRA adapter for [Qwen/Qwen3-4B](https://huggingface.co/Qwen/Qwen3-4B) trained for Project Hive's `decide()` action/payload turn (`ACTION:` of `THINK`, `SPAWN`, `TOOL`, `REPORT`, `DIE` and its `PAYLOAD:`), promoted from `v2.1-lora-full-lr0.0002-s0/best`.
 
-| | |
+| Field | Value |
 |---|---|
-| Base model | `Qwen/Qwen3-4B`, loaded in fp16 |
-| Method | LoRA, supervised fine-tuning with TRL |
-| Rank / alpha / dropout | 16 / 32 / 0.05 |
-| Target modules | `q_proj`, `k_proj`, `v_proj`, `o_proj` |
-| Training data | 836 instruction/response pairs in [`../fine_tune/`](../fine_tune) |
-| Size | ~47 MB |
+| Source checkpoint | `adapters/v2.1/adapters.zip` -> `v2.1-lora-full-lr0.0002-s0/best` |
+| Base model | `Qwen/Qwen3-4B` (loaded in fp16) |
+| Method | LoRA (`PEFT 0.21.3`) |
+| Rank / alpha / dropout | `16` / `32` / `0.05` |
+| Target modules | `q_proj`, `k_proj`, `v_proj`, `o_proj`, `gate_proj`, `up_proj`, `down_proj` |
+| Serving contract | `HIVE_SERVING=v2` (configured in `serving.json`) |
 
-`main.py` loads it from here by default. Set `HIVE_ADAPTER_PATH` to use a different one.
+`main.py` loads this adapter from `adapter/` by default and enables `HIVE_SERVING=v2` automatically from `serving.json` when `HIVE_SERVING` is unset. Set `HIVE_ADAPTER_PATH` to load a different adapter, or `"none"` for the unadapted base arm.
+
+> Note: `adapter/` currently holds `v2.1-s0`; promotion of `v2.2` weights awaits the Kaggle GPU `v2.2` training and locked gate run (`fine_tune_v2/train_v2_dora_kaggle.ipynb`, `TAG = 'v2.2'`).
 
 ```python
-from transformers import AutoModelForCausalLM
-from peft import PeftModel
+import main
 
-base = AutoModelForCausalLM.from_pretrained("Qwen/Qwen3-4B", torch_dtype="float16", device_map="auto")
-model = PeftModel.from_pretrained(base, "adapter")
+model, tokeniser = main.load_model()  # loads adapter/ and reads adapter/serving.json
 ```
-
-The training script is not in the repo yet; the data and resulting weights are.

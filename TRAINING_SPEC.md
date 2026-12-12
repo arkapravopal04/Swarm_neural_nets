@@ -809,3 +809,12 @@ The first build (`fine_tune_v2/build.py`, report in `fine_tune_v2/data/REPORT.md
     family. V4 compares the printed answer as a string, so ledger rows whose report writes
     "5,750" for "5750" were dropped (quota still met). v2.1: more multi-part families and part-
     wording variants, harvested context, V4 numeric comparison.
+
+---
+
+## 18. v2.2 pipeline fixes (Phase 5 summary)
+
+- **Menu & prompt parity:** `U3` states set `spawn_closed=True` or `non_terminal_cycles=3` so `[NOTHING TO REPORT` activates; executor `REPORT` instruction matches working-before-answer; `_refuse_root_replan` preserves genuine `U2` recovery; `prompt_builder_hash()` hashes prompt-shaping ASTs.
+- **Data integrity & coverage:** Disjoint `E1`/`E2` on overlapping scenarios, canonical prompt dedup, V9 per-`(class, family)` cap `<= 3`, interleaved `E8` histories, explicit `Part.answer_value`/`answer_kind`, guarded `gamblers_ruin`/`ledger_replay`, shifted `compliance_choice` (`"D"`), concise `event_terminal`, 3-level `branch_opening`/`expo_plan`, and missing failure/block/tool states (`tools_blocked`, `disabled_tool`, `cycles_capped`, tool-fail `E6`, `U2 REPORT`, `verify_math`).
+- **Validation & scoring:** `v1_decide` checks `serving.render_text` under `HIVE_SERVING=v2`; `v3_arithmetic` / `score_eval` evaluate expressions via AST; `score_eval` uses ordered `answer_figures`, bipartite `spawn_check`, cached sandboxed `run_tool`, strict `prompt_sources`, `U2` action matching by variant, and `None`-safe `gates()`.
+- **Training & eval reproducibility:** `fine_tuning.py` selects checkpoints by `(row_correct, payload_valid, -dev_loss)`, saves `best/` before `last/`, and pins `Qwen/Qwen3-4B` (`1cfa9a7208912126459214e8b04321603b3df60c`, `transformers==5.22.2`, `peft==0.21.3`, `accelerate==1.15.0`). Promoting `v2.2` into `adapter/` awaits the Kaggle retrain and locked gate run.

@@ -1,21 +1,12 @@
 """PATCH 63 (retries use the request's own words), the same-part dedup bar,
 and PATCH 64 (budget floor from the request's parts), against run 21."""
-import importlib.machinery
-import importlib.util
 import os
 import sys
-import types
 import zlib
 
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-
-if importlib.util.find_spec("sentence_transformers") is None:
-    _stub = types.ModuleType("sentence_transformers")
-    _stub.__spec__ = importlib.machinery.ModuleSpec("sentence_transformers", None)
-    _stub.SentenceTransformer = object
-    sys.modules.setdefault("sentence_transformers", _stub)
 
 from colony_state import AgentNode, ColonyState  # noqa: E402
 from event_queue import Event, Messenger  # noqa: E402

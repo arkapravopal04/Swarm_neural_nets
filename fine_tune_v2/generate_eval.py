@@ -86,6 +86,8 @@ def main():
 
     kw = {"revision": args.revision} if args.revision else {}
     tok = AutoTokenizer.from_pretrained(args.base, **kw)
+    if tok.pad_token_id is None:
+        tok.pad_token = tok.eos_token
     tok.padding_side = "left"
     cuda = torch.cuda.is_available()
     dev = 0 if cuda else "cpu"
@@ -103,6 +105,7 @@ def main():
     with open(args.rows, encoding="utf-8") as f:
         rows = [json.loads(line) for line in f if line.strip()][:args.limit]
     encoded = [(r["id"], serving.render(tok, r["prompt"])) for r in rows]
+    fixed_batches = batches(encoded, args.batch_tokens)
     stop_ids = [tok.convert_tokens_to_ids("<|im_end|>"), tok.convert_tokens_to_ids("<|endoftext|>")]
     os.makedirs(args.out_dir, exist_ok=True)
 
@@ -119,9 +122,9 @@ def main():
                         pass
             with open(path, "w", encoding="utf-8", newline="\n") as f:
                 f.writelines(kept)
-        todo = [e for e in encoded if e[0] not in done]
-        print(f"== {arm} {mode} seed {seed}: {len(todo)} rows to go ({len(done)} done) -> {path}", flush=True)
-        if not todo:
+        todo_count = sum(1 for rid, _ in encoded if rid not in done)
+        print(f"== {arm} {mode} seed {seed}: {todo_count} rows to go ({len(done)} done) -> {path}", flush=True)
+        if not todo_count:
             continue
         if arm != "base":
             model.set_adapter(arm)
@@ -130,11 +133,11 @@ def main():
         gen_kw.update(dict(do_sample=True, temperature=0.7, top_p=0.9) if mode == "sampled"
                       else dict(do_sample=False))
         t0, n_tok = time.time(), 0
-        bl = batches(todo, args.batch_tokens)
+        pending_batches = [b for b in fixed_batches if any(rid not in done for rid, _ in b)]
         with open(path, "a", encoding="utf-8", newline="\n") as out:
-            for bi, batch in enumerate(bl):
+            for bi, batch in enumerate(pending_batches):
                 enc = tok.pad({"input_ids": [ids for _, ids in batch]}, return_tensors="pt").to(dev)
-                # Seeded by the batch's rows, not its position in the run.
+                # Fixed-batch deterministic seed invariant across --resume interruptions.
                 torch.manual_seed(seed * 1_000_003 + zlib.crc32("|".join(i for i, _ in batch).encode()))
                 with torch.no_grad(), torch.autocast("cuda", dtype=dtype, enabled=cuda):
                     if arm == "base" and adapters:
@@ -144,6 +147,8 @@ def main():
                         seqs = model.generate(**enc, **gen_kw)
                 width = enc["input_ids"].shape[1]
                 for (rid, _), seq in zip(batch, seqs):
+                    if rid in done:
+                        continue
                     new = seq[width:].tolist()
                     cut = next((i for i, t in enumerate(new) if t in stop_ids), None)
                     kept = new if cut is None else new[:cut]
@@ -153,9 +158,9 @@ def main():
                                           "n_new": len(kept) + (0 if cut is None else 1)},
                                          ensure_ascii=False) + "\n")
                 out.flush()
-                if bi % 10 == 0 or bi == len(bl) - 1:
+                if bi % 10 == 0 or bi == len(pending_batches) - 1:
                     el = time.time() - t0
-                    print(f"   batch {bi + 1}/{len(bl)} ({len(batch)} rows)  {n_tok / max(el, 1e-9):.0f} tok/s  "
+                    print(f"   batch {bi + 1}/{len(pending_batches)} ({len(batch)} rows)  {n_tok / max(el, 1e-9):.0f} tok/s  "
                           f"{el / 60:.1f} min", flush=True)
 
 

@@ -40,21 +40,29 @@ CLOSE_TEXT = "\n</think>\n\nPLAN:\n"
 FORCE_ANSWER_TEXT = "\nANSWER:"
 ANSWER_TOKENS = 40
 
-_ANSWER_RE = re.compile(r"^[ \t>*#]*ANSWER[ \t*]*:[ \t*]*(.*?)[ \t*]*$", re.M | re.I)
-_PLAN_RE = re.compile(r"^[ \t>*#]*PLAN[ \t*]*:(.*?)(?=^[ \t>*#]*ANSWER[ \t*]*:|\Z)",
+_ANSWER_RE = re.compile(r"^[ \t>*#\-\u2022]*ANSWER[ \t*]*:[ \t*]*(.*?)[ \t*]*$", re.M | re.I)
+_PLAN_RE = re.compile(r"^[ \t>*#\-\u2022]*PLAN[ \t*]*:(.*?)(?=^[ \t>*#\-\u2022]*ANSWER[ \t*]*:|\Z)",
                       re.M | re.I | re.S)
 _NUM_PREFIX_RE = re.compile(
     r"\s*(?:(?:about|approximately|approx\.?|roughly|~|≈)\s*"
-    r"|[A-Za-z_][\w]{0,15}\s*(?:=|≈)\s*)?", re.I)
-_NUM_SUFFIX_RE = re.compile(r"\s*(?:[A-Za-z][\w/^·\-]*)?\s*[.)]?\s*")
-_CHOICE_RE = re.compile(r"\s*\(?([A-Da-d])\)?\.?\s*")   # the grader's labels are A-D too
-_BOXED_MARK_RE = re.compile(r"^\s*ANSWER:\s*|\s*$")
+    r"|[A-Za-z_][\w]{0,15}\s*(?:=|≈)\s*)?"
+    r"(?:(?:Rs\.?|INR|USD|EUR|GBP|US\$|\$|₹|€|£)\s*)?",
+    re.I,
+)
+_PROSE_STOP_WORDS = frozenset(
+    "per of each and or to for in because if when that is are was were by with from".split()
+)
+_NUM_SUFFIX_RE = re.compile(
+    r"\s*(?:([A-Za-z][\w/^·\-]*)(?:\s+([A-Za-z][\w/^·\-]*))?)?\s*[.)]?\s*"
+)
+_CHOICE_RE = re.compile(r"\s*(?:(?:option|choice)\s+)?\(?([A-Da-d])\)?\.?\s*", re.I)   # the grader's labels are A-D too
+_BOXED_MARK_RE = re.compile(r"(?:^|\n)\s*ANSWER:\s*|\s*$")
 
 
 def visible(text):
-    """The part of a thinking-mode run after </think> ('' if it never closed)."""
+    """The part of a thinking-mode run after the last </think> ('' if unclosed)."""
     if "</think>" in text:
-        return text.split("</think>", 1)[1].strip()
+        return text.rsplit("</think>", 1)[1].strip()
     return "" if "<think>" in text else text.strip()
 
 
@@ -92,8 +100,10 @@ def parse_vote(value, choice_item):
     v = value.strip().strip("*`$").rstrip(".").strip()
     if not v or v.upper() == "NONE":
         return None
-    # _clean rewrites \boxed{x} to "\nANSWER: x\n"; take the x back out.
-    text = _BOXED_MARK_RE.sub("", hive_grader._clean(v)).strip()
+    # _clean rewrites \boxed{x} to "\nANSWER: x\n"; take the x back out even mid-string.
+    text = _BOXED_MARK_RE.sub(" ", hive_grader._clean(v)).strip()
+    # Collapse unary sign spaces left by hive_grader._frac (e.g. "-\frac{1}{3}" -> "- 1/3").
+    text = re.sub(r"(^|[\s(=≈])([\-−+])\s+(?=\d)", r"\1\2", text)
     if choice_item:
         m = _CHOICE_RE.fullmatch(text)
         return ("choice", m.group(1).upper()) if m else None
@@ -104,13 +114,35 @@ def parse_vote(value, choice_item):
     if not _NUM_PREFIX_RE.fullmatch(text[:tok.start]):
         return None
     rest = text[tok.end:]
-    if tok.unit and rest.lstrip().startswith(tok.unit):
-        rest = rest.lstrip()[len(tok.unit):]
-        if not re.fullmatch(r"\s*[.)]?\s*", rest):
+    if tok.unit:
+        rest_norm = re.sub(r"^([^\s/]+)(?:\s+per\s+|\s*/\s*)(?=\w)", r"\1/", rest.lstrip())
+        if rest_norm.startswith(tok.unit):
+            rest_tail = rest_norm[len(tok.unit):]
+            if not re.fullmatch(r"\s*(?:RMS|rms|peak|pp|p-p|dc|ac|abs|gauge)?\s*[.)]?\s*", rest_tail):
+                return None
+        else:
             return None
-    elif not _NUM_SUFFIX_RE.fullmatch(rest):
-        return None
+    else:
+        m_suf = _NUM_SUFFIX_RE.fullmatch(rest)
+        if not m_suf:
+            return None
+        for w in m_suf.groups():
+            if w and w.lower() in _PROSE_STOP_WORDS:
+                return None
     return ("num", tok.value, tok.unit)
+
+
+def _to_kelvin(val, unit):
+    """Convert a temperature value+unit to Kelvin so 100 °C != 100 K != 100 °F."""
+    u = (unit or "").strip()
+    ul = u.lower()
+    if ul in ("k", "kelvin"):
+        return val
+    if u in ("°C", "degC", "C") or ul in ("degc", "celsius", "°c"):
+        return val + 273.15
+    if u in ("°F", "degF", "F") or ul in ("degf", "fahrenheit", "°f"):
+        return (val - 32.0) * 5.0 / 9.0 + 273.15
+    return None
 
 
 def agree(a, b):
@@ -122,6 +154,11 @@ def agree(a, b):
     ia, ib = hive_grader.unit_info(ua), hive_grader.unit_info(ub)
     # abs_tol stays 0: tiny quantities (pA, pF) must not all agree.
     if ia and ib:
+        if ia[0] in ("kelvin", "celsius", "fahrenheit") and ib[0] in ("kelvin", "celsius", "fahrenheit"):
+            ka, kb = _to_kelvin(va, ua), _to_kelvin(vb, ub)
+            if ka is not None and kb is not None:
+                return math.isclose(ka, kb, rel_tol=AGREE_REL_TOL)
+            return (ua or "").strip() == (ub or "").strip() and math.isclose(va, vb, rel_tol=AGREE_REL_TOL)
         return ia[0] == ib[0] and math.isclose(va * ia[1], vb * ib[1], rel_tol=AGREE_REL_TOL)
     if ua and ub and ua.strip() != ub.strip():
         # Two units, one unknown to the grader: no conversion is possible,
@@ -137,18 +174,29 @@ def decide(runs, choice_item):
     lines = [answer_value(r["text"]) for r in runs]
     votes = [parse_vote(l, choice_item) for l in lines]
 
+    def _has_unit(v):
+        return v is not None and v[0] == "num" and bool(v[2])
+
+    # Seed unit-bearing / choice votes before unitless votes, and require
+    # mutual agreement with ALL group members so unitless "20" never bridges
+    # "20 mA" and "20 V" into one group.
+    order_idx = (
+        [i for i, v in enumerate(votes) if v is not None and (v[0] == "choice" or _has_unit(v))]
+        + [i for i, v in enumerate(votes) if v is not None and v[0] == "num" and not _has_unit(v)]
+    )
     groups = []
-    for i, v in enumerate(votes):
-        if v is None:
-            continue
+    for i in order_idx:
+        v = votes[i]
         for g in groups:
-            if agree(votes[g[0]], v):
+            if all(agree(votes[j], v) for j in g):
                 g.append(i)
                 break
         else:
             groups.append([i])
+    for g in groups:
+        g.sort()
     # Biggest group; ties go to the one with an uncapped run, then the earliest.
-    best = max(groups, key=lambda g: (len(g), any(not runs[i]["capped"] for i in g)),
+    best = max(groups, key=lambda g: (len(g), any(not runs[i]["capped"] for i in g), -min(g)),
                default=[])
     best_uncapped = [i for i in best if not runs[i]["capped"]]
 
@@ -160,13 +208,26 @@ def decide(runs, choice_item):
     agreed_run = best_uncapped[0] if settles and best_uncapped else None
 
     # Fallback (the gate's thinker-only answer): plurality, else the first
-    # uncapped run with an ANSWER line, else the first ANSWER line at all.
-    with_line = [i for i, l in enumerate(lines) if l]
+    # uncapped run with a usable parsed ANSWER line, else uncapped usable line.
+    def _usable_line(l):
+        if not l:
+            return False
+        s = l.strip().strip("*`$").rstrip(".").strip()
+        return bool(s) and s.upper() != "NONE"
+
+    with_line = [i for i, l in enumerate(lines) if _usable_line(l)]
+    parsed_idx = [i for i in with_line if votes[i] is not None]
     if len(best) >= 2:
         fallback_run = (best_uncapped or best)[0]
     else:
-        fallback_run = next((i for i in with_line if not runs[i]["capped"]),
-                            with_line[0] if with_line else None)
+        fallback_run = None
+        for group in ([i for i in parsed_idx if not runs[i]["capped"]],
+                      parsed_idx,
+                      [i for i in with_line if not runs[i]["capped"]],
+                      with_line):
+            if group:
+                fallback_run = group[0]
+                break
 
     # Plan: the plurality group (uncapped first), else any uncapped run,
     # else any capped one.
@@ -194,7 +255,7 @@ class Thinker:
     """`generate_fn(prompt, n) -> [{"text", "capped", "tokens"}]`; the
     default runs the model. Tests pass a fake."""
 
-    def __init__(self, model=None, tokeniser=None, n=3, max_new_tokens=4096, generate_fn=None,
+    def __init__(self, model=None, tokeniser=None, n=1, max_new_tokens=4096, generate_fn=None,
                  settle=True):
         self.model, self.tokeniser = model, tokeniser
         self.n, self.max_new_tokens = n, max_new_tokens
@@ -219,45 +280,53 @@ class Thinker:
         import torch
         model, tok = self.model, self.tokeniser
         stops = serving.stop_ids(tok)
-        pad = tok.pad_token_id if tok.pad_token_id is not None else stops[-1]
-        ids = torch.tensor([serving.render(tok, prompt, thinking=True)], device=model.device)
+        pad = tok.pad_token_id if tok.pad_token_id is not None else (stops[-1] if stops else None)
+        ids = torch.tensor([serving.render(tok, prompt, thinking=True)], device=serving._model_device(model))
         runs = []
-        with torch.no_grad(), serving.adapter_off(model):
-            out = model.generate(input_ids=ids, attention_mask=torch.ones_like(ids),
-                                 max_new_tokens=self.max_new_tokens, do_sample=True,
-                                 temperature=0.6, top_p=0.95, top_k=20, num_return_sequences=n,
-                                 eos_token_id=stops, pad_token_id=pad)
-            for row in out:
-                new = row[ids.shape[1]:].tolist()
-                end = next((k for k, t in enumerate(new) if t in stops), None)
-                capped = end is None
-                used = new if capped else new[:end]
-                text = tok.decode(used, skip_special_tokens=False)
-                if capped:
-                    # A capped row ran to max_new_tokens, so it carries no padding.
-                    seq = row.unsqueeze(0)
-                    if "</think>" not in text:
-                        seq, more = self._continue(seq, CLOSE_TEXT, CLOSE_TOKENS, stops, pad)
-                        text += CLOSE_TEXT + more
-                    if not answer_value(text):   # none, or an empty "ANSWER:" at the closure's end
-                        seq, more = self._continue(seq, FORCE_ANSWER_TEXT, ANSWER_TOKENS, stops, pad)
-                        text += FORCE_ANSWER_TEXT + more
-                for sp in ("<|im_end|>", "<|endoftext|>"):
-                    text = text.replace(sp, "")
-                runs.append({"text": text, "capped": capped, "tokens": len(used)})
+        try:
+            with torch.no_grad(), serving.adapter_off(model, force=True):
+                out = model.generate(input_ids=ids, attention_mask=torch.ones_like(ids),
+                                     max_new_tokens=self.max_new_tokens, do_sample=True,
+                                     temperature=0.6, top_p=0.95, top_k=20, num_return_sequences=n,
+                                     eos_token_id=stops, pad_token_id=pad)
+                for row in out:
+                    new = row[ids.shape[1]:].tolist()
+                    end = next((k for k, t in enumerate(new) if t in stops), None)
+                    capped = end is None
+                    used = new if capped else new[:end]
+                    total_tokens = len(used)
+                    text = tok.decode(used, skip_special_tokens=False)
+                    if capped:
+                        # A capped row ran to max_new_tokens, so it carries no padding.
+                        seq = row.unsqueeze(0)
+                        if "</think>" not in text:
+                            seq, more, n_cont = self._continue(seq, CLOSE_TEXT, CLOSE_TOKENS, stops, pad)
+                            text += CLOSE_TEXT + more
+                            total_tokens += n_cont
+                        if not answer_value(text):   # none, or an empty "ANSWER:" at the closure's end
+                            seq, more, n_cont = self._continue(seq, FORCE_ANSWER_TEXT, ANSWER_TOKENS, stops, pad)
+                            text += FORCE_ANSWER_TEXT + more
+                            total_tokens += n_cont
+                    for sp in ("<|im_end|>", "<|endoftext|>"):
+                        text = text.replace(sp, "")
+                    runs.append({"text": text, "capped": capped, "tokens": total_tokens})
+        finally:
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
         return runs
 
     def _continue(self, seq, text, max_new_tokens, stops, pad):
         """Append `text` to the sequence and continue it greedily. Returns the
-        extended sequence and the decoded continuation, cut at a stop token."""
+        extended sequence, decoded continuation (cut at a stop token), and token count."""
         import torch
         tail = self.tokeniser(text, return_tensors="pt", add_special_tokens=False
                               )["input_ids"].to(seq.device)
         ids = torch.cat([seq, tail], dim=1)
         out = self.model.generate(input_ids=ids, attention_mask=torch.ones_like(ids),
                                   max_new_tokens=max_new_tokens, do_sample=False,
+                                  temperature=None, top_p=None, top_k=None,
                                   eos_token_id=stops, pad_token_id=pad)
         new = out[0, ids.shape[1]:].tolist()
         new = new[:next((k for k, t in enumerate(new) if t in stops), len(new))]
         cont = torch.tensor([new], dtype=ids.dtype, device=ids.device)
-        return torch.cat([ids, cont], dim=1), self.tokeniser.decode(new, skip_special_tokens=False)
+        return torch.cat([ids, cont], dim=1), self.tokeniser.decode(new, skip_special_tokens=False), len(new)

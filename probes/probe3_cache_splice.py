@@ -35,8 +35,7 @@ import torch
 import torch.nn.functional as F
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-from _cache_compat import (cache_len, clone_cache, concat_caches, crop_cache,
-                           describe_cache)
+from _cache_compat import cache_len, clone_cache, describe_cache, keep_sink_and_last
 
 # A computes something specific and numeric. B needs that number. If the
 # transfer works, B should reach for A's figure rather than inventing one --
@@ -123,8 +122,10 @@ def main():
     ap.add_argument("--agent-b", default=DEFAULT_B)
     ap.add_argument("--max-new-tokens", type=int, default=60)
     ap.add_argument("--slice-last", type=int, default=0,
-                    help="also test transferring only A's last N cache tokens "
+                    help="also test transferring only A's sink + last N cache tokens "
                          "(partial transfer, which is what a real colony would send)")
+    ap.add_argument("--sink-tokens", type=int, default=4,
+                    help="number of initial attention-sink tokens to keep with --slice-last")
     args = ap.parse_args()
 
     print(f"Loading {args.model} ...")
@@ -188,14 +189,13 @@ def main():
     # nobody ships a 4096-token cache per message.
     if args.slice_last:
         n = min(args.slice_last, p)
-        sliced = crop_cache(clone_cache(a_cache), n)
-        # NOTE: cropping keeps A's ORIGINAL rotations for those tokens, which
-        # now sit at cache slots 0..n-1. Offsetting B by n is therefore only
-        # approximately right -- part of what this arm is measuring.
+        sliced = keep_sink_and_last(a_cache, n, sink=args.sink_tokens)
+        # Cropped keys retain A's original RoPE rotations up to position p - 1,
+        # so B starts at start_pos = p to keep relative offsets to the tail exact.
         sl_logits, sl_text = forward_arm(
-            model, tok, b_ids, cache=sliced, start_pos=n,
+            model, tok, b_ids, cache=sliced, start_pos=p,
             max_new_tokens=args.max_new_tokens)
-        results[f"SPLICE_LAST_{n}"] = (sl_logits, sl_text)
+        results[f"SPLICE_SINK{args.sink_tokens}_LAST_{n}"] = (sl_logits, sl_text)
 
     print("\n" + "=" * 70)
     print("NEXT-TOKEN AGREEMENT WITH GOLD  (lower KL = closer to the text path)")

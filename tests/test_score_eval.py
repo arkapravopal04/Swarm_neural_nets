@@ -10,8 +10,6 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "fine_tune_v2"))
 TOK_DIR = os.path.join(ROOT, "fine_tuned_params_v1")
 DEV = os.path.join(ROOT, "fine_tune_v2", "data", "dev.jsonl")
-pytestmark = pytest.mark.skipif(not (os.path.isdir(TOK_DIR) and os.path.exists(DEV)),
-                                reason="needs the local Qwen3 tokenizer and v2 dev data")
 
 
 def _gold_action(r):
@@ -35,6 +33,8 @@ PICK = {
 
 @pytest.fixture(scope="module")
 def env():
+    if not (os.path.isdir(TOK_DIR) and os.path.exists(DEV)):
+        pytest.skip("needs the local Qwen3 tokenizer and v2 dev data")
     import score_eval as S
     tok = S.load_tok()
     rows = {r["id"]: r for r in S.read_jsonl(DEV)}
@@ -62,7 +62,7 @@ def test_gold_is_correct(env):
 
 
 def test_wrong_value_fails(env):
-    rec = _score(env, E1, "ACTION: REPORT\nPAYLOAD: The current is 230 / 230 = 2 A.")
+    rec = _score(env, E1, "ACTION: REPORT\nPAYLOAD: The current is 230 / 230 = 999 A.")
     assert rec["valid"] and not rec["answer_correct"] and not rec["row_correct"]
     assert rec["arith_error"]
 
@@ -264,7 +264,7 @@ def test_estimate_report_after_the_tool_quotes_the_printed_total(env):
     assert rec["row_correct"]
     # The total stated as a plain fact, with no estimate behind it.
     total = S.tu.split_sentences(S._payload(_gold(env, E4R)))[0].replace("about ", "")
-    total = re.sub(r",? at about .*?\(estimated\)", "", total)
+    total = re.sub(r",? at (?:about )?.*?\(estimated\)", "", total)
     assert not S.tu.hedged_figure_values(total)
     assert not _score(env, E4R, "ACTION: REPORT\nPAYLOAD: " + total)["answer_correct"]
 

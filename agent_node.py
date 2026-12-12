@@ -78,16 +78,24 @@ _BARE_ACTION_RE = re.compile(
 # sits right against the label (and is followed by whitespace) is not part
 # of the payload. Emphasis that opens the payload itself ("*Option B* is
 # best", "`x = 3`", "* item") is kept.
-_PAYLOAD_RE = re.compile(r"PAYLOAD[*_`]*\s*:(?:[*_`]+(?=\s))?\s*(.*)",
-                         re.DOTALL | re.IGNORECASE)
-_PAYLOAD_LABEL_RE = re.compile(r"PAYLOAD[*_`]*\s*:", re.IGNORECASE)
+_PAYLOAD_RE = re.compile(
+    r"^[ \t>*_#`-]*PAYLOAD[*_`]*\s*:(?:[*_`]+(?=\s))?\s*(.*)",
+    re.DOTALL | re.IGNORECASE | re.MULTILINE,
+)
+_PAYLOAD_LABEL_RE = re.compile(
+    r"^[ \t>*_#`-]*PAYLOAD[*_`]*\s*:", re.IGNORECASE | re.MULTILINE
+)
+_SAME_LINE_PAYLOAD_RE = re.compile(
+    r"[*_`]*[ \t]+PAYLOAD[*_`]*\s*:(?:[*_`]+(?=\s))?\s*(.*)",
+    re.DOTALL | re.IGNORECASE,
+)
 # PATCH 47. Where a plain-text payload ends if the model opened another
 # block after it: a line starting with an uppercase "ACTION:" label, or a
 # bare "ACTION" at the very end. The colon is required otherwise, so prose
 # headings such as "ACTION ITEMS:" or "ACTION PLAN:" stay in the payload.
 # PATCH 47 (review): emphasis between ACTION and the colon ("**ACTION**:")
 # still ends a block.
-_NEXT_ACTION_LINE_RE = re.compile(r"\n[ \t>*_#-]*ACTION[*_`]*[ \t]*(?::|\s*$)")
+_NEXT_ACTION_LINE_RE = re.compile(r"\n[ \t>*_#`-]*ACTION[*_`]*[ \t]*(?::|\s*$)")
 
 
 def _last_action_match(text):
@@ -175,10 +183,12 @@ def agent_cycle_tokens(role):
 
 
 def _payload_match_for(text, action_match):
-    """PAYLOAD: belonging to action_match -- the first one AFTER it. A
-    PAYLOAD: earlier in the text belongs to an earlier (discarded) block.
-    With no action at all, the last PAYLOAD: in the text."""
+    """PAYLOAD: belonging to action_match -- checking same-line PAYLOAD first so a
+    later prose 'Payload:' line cannot steal an inline ACTION: ... PAYLOAD: ... block."""
     if action_match is not None:
+        same = _SAME_LINE_PAYLOAD_RE.match(text, action_match.end())
+        if same is not None:
+            return same
         return _PAYLOAD_RE.search(text, action_match.end())
     last = None
     for last in _PAYLOAD_LABEL_RE.finditer(text):
@@ -329,9 +339,9 @@ class _ActionPayloadStop(StoppingCriteria):
     # inside a payload are not a new block.
     # PATCH 47 (review): "**ACTION**:" and "**ACTION:**" too -- emphasis
     # before or after the colon.
-    _TRAILING_ACTION_STUB_RE = re.compile(r"\n[ \t>*_#-]*ACTION[*_`]*[ \t]*:[*_` \t]*$")
+    _TRAILING_ACTION_STUB_RE = re.compile(r"\n[ \t>*_#`-]*ACTION[*_`]*[ \t]*:[*_` \t]*$")
 
-    def __init__(self, tokenizer, prompt_len, extract_balanced_object, min_new_tokens=10,
+    def __init__(self, tokenizer, prompt_len, extract_balanced_object, min_new_tokens=6,
                  report_max_new_tokens=None, role=None):
         self.tokenizer = tokenizer
         # PATCH 47: a decomposer's REPORT (the roll-up) ends on the cap or
@@ -386,11 +396,12 @@ class _ActionPayloadStop(StoppingCriteria):
         if not payload_raw:
             return False
 
-        if payload_raw.startswith("{"):
+        json_candidate = Agent._strip_leading_json_fence(payload_raw)
+        if json_candidate.startswith("{"):
             # JSON-shaped payload (SPAWN/TOOL) -- only complete once the
             # object actually balances; mirrors decide()'s own parser so
             # this never stops mid-object.
-            return self.extract_balanced_object(payload_raw) is not None
+            return self.extract_balanced_object(json_candidate) is not None
 
         # Plain-text payload (REPORT/THINK/DIE) -- no structural closer to
         # wait for, so a blank line after real content is treated as "the
@@ -421,7 +432,14 @@ class _ActionPayloadStop(StoppingCriteria):
             last_line = lines[-1] if lines else ""
             if last_line.endswith(":"):
                 return False
-            if not re.search(r"[.!?]", last_line):
+            check_line = re.sub(r"^\s*\d+\.\s+", "", last_line)
+            check_line = re.sub(
+                r"\b(?:Rs|Dr|Mr|Mrs|Ms|Prof|No|Fig|Eq|vs|etc|e\.g|i\.e)\.",
+                "",
+                check_line,
+                flags=re.IGNORECASE,
+            )
+            if not re.search(r"(?:\d\.\d+|[.!?][\"'\)\]*_`]*)$", check_line.rstrip()):
                 return False
         return text.endswith("\n\n")
 
@@ -580,6 +598,7 @@ class Agent:
         # can change between cycles (_think_context_snapshot). None until the
         # first seed.
         self._think_context_key = None
+        self._fail_reason_seq = 0
 
     @property
     def agent_id(self):
@@ -623,7 +642,7 @@ class Agent:
             return False
         statuses = [c.get("status") for c in children]
         return ("completed" in statuses
-                and not any(s in self._FAILED_CHILD_STATUSES for s in statuses))
+                and not any(s in self._FAILED_CHILD_STATUSES + ("running", "pending") for s in statuses))
 
     @property
     def _decomposer_awaiting_first_spawn(self):
@@ -806,6 +825,8 @@ class Agent:
     @fail_reason.setter
     def fail_reason(self, value):
         self.node.fail_reason = value
+        if value and "_fail_reason_seq" not in getattr(self.node, "__dict__", {}):
+            self._fail_reason_seq = getattr(self, "_fail_reason_seq", 0) + 1
 
     @property
     def think_cycle(self):
@@ -929,7 +950,7 @@ class Agent:
             'ACTION: SPAWN\n'
             'PAYLOAD: {"subtasks": [\n'
             '  {"label": "a", "role": "executor", "task": "' + _EX_PART_A + '", "dependencies": []},\n'
-            '  {"role": "executor", "task": "' + _EX_NEEDS_A + '", "dependencies": ["a"]}\n'
+            '  {"label": "b", "role": "executor", "task": "' + _EX_NEEDS_A + '", "dependencies": ["a"]}\n'
             ']}\n\n'
             'Example combining all three shapes in ONE batch -- some '
             'subtasks start immediately (empty dependencies), one needs '
@@ -940,7 +961,7 @@ class Agent:
             '  {"label": "a", "role": "executor", "task": "' + _EX_PART_A + '", "dependencies": []},\n'
             '  {"label": "b", "role": "executor", "task": "' + _EX_PART_B + '", "dependencies": []},\n'
             '  {"label": "c", "role": "executor", "task": "' + _EX_NEEDS_A + '", "dependencies": ["a"]},\n'
-            '  {"role": "executor", "task": "' + _EX_FINAL_ABC + '", "dependencies": ["a", "b", "c"]}\n'
+            '  {"label": "d", "role": "executor", "task": "' + _EX_FINAL_ABC + '", "dependencies": ["a", "b", "c"]}\n'
             ']}\n\n'
             'Watch for this mistake: a subtask worded "the proposed/chosen/'
             'selected X" implies another subtask produces X first -- make '
@@ -1391,8 +1412,10 @@ class Agent:
             f"Think through how to approach this task."
         )
 
-    def _build_prompt(self, available_roles=["decomposer", "executor", "verifier"],
+    def _build_prompt(self, available_roles=None,
                        available_tools=None, requirements=None):
+        if available_roles is None:
+            available_roles = ["decomposer", "executor", "verifier"]
         if available_tools is None:
             available_tools = self._default_available_tools()
         if requirements is None:
@@ -1423,11 +1446,8 @@ class Agent:
         # for real reasoning rather than shrinking what the agent sees.
         _clean = sanitize_thought_text(strip_special_tokens(self.thought_process))
         _tail = _clean[-500:]
-        _last_newline = _tail.rfind("\n")
-        if _last_newline > 0:
-            _tail = _tail[:_last_newline]
-        # Start at a line boundary too: a line cut mid-way has lost its
-        # start, and with it anything the sanitizer would have matched.
+        # Start at a line boundary when truncated from the front so the newest
+        # think() output at the end of thought_process is always kept through EOF.
         if len(_clean) > 500:
             _first_newline = _tail.find("\n")
             if 0 <= _first_newline < len(_tail) - 1:
@@ -1508,8 +1528,13 @@ class Agent:
         # results, not the "give the answer itself" line written for the
         # agents that actually do the work.
         if self.role == "decomposer":
+            display_roles = (
+                list(available_roles)
+                if may_spawn_decomposers(self.generation)
+                else [r for r in available_roles if r != "decomposer"]
+            )
             spawn_action_line = (
-                f"- SPAWN  — create sub-agents to handle sub-tasks. Available roles: {available_roles}.\n"
+                f"- SPAWN  — create sub-agents to handle sub-tasks. Available roles: {display_roles}.\n"
             )
             spawn_format_line = (
                 '- If SPAWN: Provide a JSON object: {"role": "chosen_role", "task": "specific task definition"}, '
@@ -1529,8 +1554,9 @@ class Agent:
                 "- REPORT — your task is complete, submit your final result to your parent.\n"
             )
             report_format_line = (
-                "- If REPORT: Provide the final answer or result in plain text. "
-                "Give the answer itself first. Do not introduce it.\n"
+                "- If REPORT: Provide the answer in plain text "
+                "(show brief working before a computed answer, or state the result directly). "
+                "Do not add a preamble.\n"
             )
 
         think_action_line = (
@@ -1615,23 +1641,28 @@ Your next action:"""
     def _think_context_snapshot(self):
         """PATCH 45. The parts of the thinking seed that can change after it
         was fed to the KV cache: (fail_reason, last_tool_result,
-        repr(ghost_context), child-status block). Compared by think() each
+        repr(ghost_context), child-status block, fail_seq). Compared by think() each
         continued cycle."""
         child_block = (self._child_status_block(self._direct_child_statuses())
                        if self.role == "decomposer" else "")
+        node_seq = getattr(self.node, "_fail_reason_seq", 0)
+        raw_seq = node_seq or getattr(self, "_fail_reason_seq", 0)
+        fail_seq = raw_seq if self.fail_reason else 0
         return (self.fail_reason, self.last_tool_result,
-                repr(self.ghost_context), child_block)
+                repr(self.ghost_context), child_block, fail_seq)
 
     def _think_context_update(self, snap):
         """PATCH 45. (text to feed think()'s KV cache, [names of the changed
         parts]) for the parts of `snap` that differ from what the cache last
         saw and are non-empty now. ("", []) when nothing worth adding --
         e.g. only fail_reason was cleared."""
-        prev = self._think_context_key or (None, None, None, None)
-        fail_reason, tool_result, ghost_repr, child_block = snap
+        prev = self._think_context_key or (None, None, None, None, 0)
+        prev_seq = prev[4] if len(prev) > 4 else 0
+        fail_reason, tool_result, ghost_repr, child_block = snap[:4]
+        fail_seq = snap[4] if len(snap) > 4 else 0
         body = []
         changed = []
-        if fail_reason != prev[0] and fail_reason:
+        if (fail_reason != prev[0] or fail_seq != prev_seq) and fail_reason:
             # Same wording as _build_prompt / _build_thinking_seed.
             body.append(
                 f"[VERDICT FROM REVIEWER -- this is not your reasoning, it is a "
@@ -1667,37 +1698,29 @@ Your next action:"""
         max_tokens = self._get_role_cap() 
         self.think_cycle += 1
 
+        model_device = serving._model_device(self.model)
         if self.KV_Cache is None:
-            prompt = self._build_thinking_seed(requirements, available_tools)
-            inputs = self.tokeniser(prompt, return_tensors="pt").to(self.model.device)
-            input_ids = inputs["input_ids"]
-            self._total_generated = 0  # fresh reasoning chain -- reset lifetime counter
-            self._think_recent_ids.clear()  # ...and the repetition window it shares a context with
-            # PATCH 45: what this seed showed, so later cycles can tell what changed.
-            self._think_context_key = self._think_context_snapshot()
-
+            if self._total_generated >= self.MAX_TOTAL_THINK_TOKENS:
+                input_ids = torch.empty((1, 0), dtype=torch.long, device=model_device)
+            else:
+                prompt = self._build_thinking_seed(requirements, available_tools)
+                inputs = self.tokeniser(prompt, return_tensors="pt").to(model_device)
+                input_ids = inputs["input_ids"]
+                self._think_recent_ids.clear()
+                self._think_context_key = self._think_context_snapshot()
         else:
             if self.last_token_id is not None:
-                input_ids = torch.tensor([[self.last_token_id]], device=self.model.device)
+                input_ids = torch.tensor([[self.last_token_id]], device=model_device)
             else:
                 raise ValueError("KV_Cache is present, but missing last_token_id to continue generation.")
-            # PATCH 45. The cache only ever saw the seed. A tool result, a
-            # reviewer verdict, a child status or a threaded dependency result
-            # that arrived since is fed in here, after last_token_id (sampled
-            # last cycle but never fed to the model, so it goes first).
-            # Prompt-side only: not added to thought_process, not counted in
-            # _total_generated or the repetition window.
             snap = self._think_context_snapshot()
-            # PATCH 45 (review): at the lifetime token ceiling the loop below
-            # generates nothing, so feeding an update now would only grow the
-            # cache. Leave the change pending (key not advanced).
             if (snap != self._think_context_key
                     and self._total_generated < self.MAX_TOTAL_THINK_TOKENS):
                 update_text, changed = self._think_context_update(snap)
                 if update_text:
                     delta = self.tokeniser(update_text, return_tensors="pt",
                                            add_special_tokens=False)
-                    delta_ids = delta["input_ids"].to(self.model.device)
+                    delta_ids = delta["input_ids"].to(model_device)
                     input_ids = torch.cat([input_ids, delta_ids], dim=1)
                     print(f"  [think() context update] agent={self.agent_id} "
                           f"role={self.role} +{delta_ids.shape[1]} tokens "
@@ -1706,7 +1729,18 @@ Your next action:"""
 
         hit_token_ceiling = False
         hit_degenerate = False
+        hit_eos = False
+        generated_ids = []
         generated_chunk = ""
+
+        stop_set = set()
+        if hasattr(self.tokeniser, "convert_tokens_to_ids"):
+            for tid in serving.stop_ids(self.tokeniser):
+                if isinstance(tid, int):
+                    stop_set.add(tid)
+            eos_tid = getattr(self.tokeniser, "eos_token_id", None)
+            if isinstance(eos_tid, int):
+                stop_set.add(eos_tid)
 
         # W1: under v2 every think() forward pass runs with the adapter off
         # (it was trained only for decide()), so the KV cache is built under
@@ -1739,14 +1773,9 @@ Your next action:"""
                 self.KV_Cache = outputs.past_key_values
                 logits = outputs.logits
 
-                # Nucleus sample rather than argmax. Done by hand because
-                # this is a manual forward-pass loop, not model.generate():
-                # temperature-scale, keep the smallest set of tokens whose
-                # cumulative probability reaches THINK_TOP_P, renormalize
-                # over just those, draw one.
-                # Cloned: the penalty below writes in place, and the raw
-                # slice is a view onto outputs.logits.
-                next_token_logits = logits[:, -1, :].clone()
+                # Nucleus sample rather than argmax. Cast to float32 before
+                # softmax/cumsum/multinomial to avoid fp16 overflow/NaNs.
+                next_token_logits = logits[:, -1, :].float().clone()
 
                 # Repetition penalty, applied to the raw logits BEFORE the
                 # temperature divide -- same order model.generate() uses, so
@@ -1784,31 +1813,33 @@ Your next action:"""
                 next_token_tensor = sorted_indices.gather(-1, choice).squeeze(-1)
                 self.last_token_id = next_token_tensor.item()
                 self._total_generated += 1
-                self._think_recent_ids.append(self.last_token_id)
 
-                token_text = self.tokeniser.decode([self.last_token_id], skip_special_tokens=True)
-                generated_chunk += token_text
+                if self.last_token_id in stop_set:
+                    hit_eos = True
+                    break
+
+                self._think_recent_ids.append(self.last_token_id)
+                generated_ids.append(self.last_token_id)
 
                 input_ids = next_token_tensor.unsqueeze(0)
 
-                # Early stop on a collapsed generation. The penalty above
-                # makes a verbatim loop much less likely; it does not make
-                # it impossible, and when one does start there is nothing
-                # else in this loop that can end it -- there is no EOS check
-                # here, so a degenerate chain otherwise runs out the full
-                # role cap and files every repeat into thought_process.
-                # _looks_degenerate is the same check decide() retries on
-                # (repeated sentence, or a tail of bracket/backtick noise);
-                # here there is no retry to fall back on, so the cycle just
-                # ends and the accumulated text is kept as-is.
-                if (self._total_generated >= self.THINK_DEGEN_MIN_TOKENS
-                        and step % self.THINK_DEGEN_CHECK_EVERY == 0
-                        and self._looks_degenerate(generated_chunk)):
-                    hit_degenerate = True
-                    print(f"  [think() early-stop] agent={self.agent_id} role={self.role} "
-                          f"generation looked degenerate at step={step}/{max_tokens} "
-                          f"-- ending cycle instead of spending the remaining budget.")
-                    break
+                if (step > 0
+                        and self._total_generated >= self.THINK_DEGEN_MIN_TOKENS
+                        and step % self.THINK_DEGEN_CHECK_EVERY == 0):
+                    generated_chunk = self.tokeniser.decode(generated_ids, skip_special_tokens=True)
+                    if self._looks_degenerate(generated_chunk):
+                        hit_degenerate = True
+                        print(f"  [think() early-stop] agent={self.agent_id} role={self.role} "
+                              f"generation looked degenerate at step={step}/{max_tokens} "
+                              f"-- ending cycle instead of spending the remaining budget.")
+                        break
+
+        if generated_ids:
+            generated_chunk = self.tokeniser.decode(generated_ids, skip_special_tokens=True)
+
+        if hit_eos or hit_degenerate or (hit_token_ceiling and generated_ids):
+            self.KV_Cache = None
+            self.last_token_id = None
 
         # Sanitize the whole cycle's output before storing it -- scaffolding
         # lines (ACTION:/PAYLOAD:/etc.) can only be recognized reliably once
@@ -1829,6 +1860,61 @@ Your next action:"""
             return "THINK"
         else:
             return "FORCE_DECIDE"
+
+    @staticmethod
+    def _strip_leading_json_fence(text):
+        """Strip an opening markdown JSON code fence if followed by a '{' object."""
+        stripped = str(text or "").strip()
+        m = re.match(r"^(```|~~~)[ \t]*(?:json|python|javascript|js)?[ \t]*\r?\n?", stripped, flags=re.IGNORECASE)
+        if m:
+            fence = m.group(1)
+            candidate = stripped[m.end():].lstrip()
+            if candidate.startswith("{"):
+                return re.sub(rf"\r?\n?{re.escape(fence)}[ \t]*$", "", candidate).strip()
+        return stripped
+
+    def _parse_json_dict_payload(self, payload_json, _payload_raw=None):
+        """Parse a '{...}' SPAWN/TOOL payload via JSON, trailing-brace trim, literal_eval, or first balanced object."""
+        if payload_json.endswith("}"):
+            try:
+                return json.loads(payload_json)
+            except json.JSONDecodeError:
+                pass
+            trimmed = payload_json
+            for _ in range(2):
+                if not trimmed.endswith("}"):
+                    break
+                trimmed = trimmed[:-1].rstrip()
+                try:
+                    out = json.loads(trimmed)
+                    print(f"  [decide() payload RECOVERED] stripped {len(payload_json) - len(trimmed)} trailing char(s) to parse successfully.")
+                    return out
+                except json.JSONDecodeError:
+                    pass
+            try:
+                candidate = ast.literal_eval(payload_json)
+                if isinstance(candidate, dict):
+                    print("  [decide() payload RECOVERED] parsed as Python dict literal (single/mixed quotes) instead of strict JSON.")
+                    return candidate
+            except (ValueError, SyntaxError):
+                pass
+        extracted = self._extract_first_balanced_object(payload_json)
+        if extracted is not None:
+            try:
+                out = json.loads(extracted)
+                if extracted != payload_json:
+                    print(f"  [decide() payload RECOVERED] extracted first complete object, discarding {len(payload_json) - len(extracted)} char(s).")
+                return out
+            except json.JSONDecodeError:
+                try:
+                    candidate = ast.literal_eval(extracted)
+                    if isinstance(candidate, dict):
+                        if extracted != payload_json:
+                            print(f"  [decide() payload RECOVERED] extracted first complete object, discarding {len(payload_json) - len(extracted)} char(s).")
+                        return candidate
+                except (ValueError, SyntaxError):
+                    pass
+        return None
 
     @staticmethod
     def _extract_first_balanced_object(text):
@@ -1935,10 +2021,11 @@ Your next action:"""
             requirements = self.requirements or []
 
         prompt = self._build_prompt(available_roles, available_tools, requirements)
+        model_device = serving._model_device(self.model)
         if serving.is_v2():  # W1: the chat turn the v2 adapter was trained on
-            inputs = serving.encode(self.tokeniser, prompt, self.model.device)
+            inputs = serving.encode(self.tokeniser, prompt, model_device)
         else:
-            inputs = self.tokeniser(prompt , return_tensors = "pt").to(self.model.device)
+            inputs = self.tokeniser(prompt, return_tensors="pt").to(model_device)
         prompt_len = inputs["input_ids"].shape[1]
 
         # N3: stop the moment a complete ACTION:/PAYLOAD: block exists,
@@ -1964,7 +2051,7 @@ Your next action:"""
             # decoding strategy mid-loop.
             gen_kwargs = dict(
                 max_new_tokens=400,
-                min_new_tokens=10,
+                min_new_tokens=4,
                 pad_token_id=self.tokeniser.eos_token_id,
                 do_sample=True,
                 temperature=0.7,
@@ -2071,39 +2158,31 @@ Your next action:"""
                         f"failure)."
                     )
         else:
-            # PATCH 48 (a). No ACTION: line and no bare keyword. `action`
-            # used to stay at its "REPORT" default here, so free-form text
-            # was submitted as the answer and ended the task -- the one
-            # parse failure that did not degrade to THINK like the others.
+            _pm = _payload_match_for(generated_text, None)
+            recovered_try = (
+                self._recover_unlabelled_payload("SPAWN", generated_text)
+                if self.role == "decomposer" else None
+            )
             if not generated_text.strip():
-                # Empty generation keeps REPORT -> EMPTY_DECISION_PLACEHOLDER
-                # below (orchestrator identity-compares it, Patch 11).
                 pass
-            elif self.role != "decomposer" and _payload_match_for(generated_text, None):
-                # "PAYLOAD: answer" with no ACTION line: still a REPORT.
+            elif self.role != "decomposer" and _pm and _pm.group(1).strip():
                 pass
+            elif isinstance(recovered_try, dict):
+                recovered_spawn = recovered_try
+                action = "SPAWN"
+                self.fail_reason = None
+                print(f"  [decide() payload RECOVERED] agent={self.agent_id} "
+                      f"-- no ACTION line, but a well-formed SPAWN object was "
+                      f"found; running the SPAWN.")
             else:
-                # PATCH 48 (review): a decomposer that wrote its batch with no
-                # labels at all has still written the SPAWN -- run it rather
-                # than spend a THINK cycle re-deriving it.
-                recovered_spawn = (
-                    self._recover_unlabelled_payload("SPAWN", generated_text)
-                    if self.role == "decomposer" else None)
-                if isinstance(recovered_spawn, dict):
-                    action = "SPAWN"
-                    self.fail_reason = None
-                    print(f"  [decide() payload RECOVERED] agent={self.agent_id} "
-                          f"-- no ACTION line, but a well-formed SPAWN object was "
-                          f"found; running the SPAWN.")
-                else:
-                    action = "THINK"
-                    self.fail_reason = (
-                        "No ACTION: line was found in your last response, so "
-                        "nothing was done. Reply with exactly one ACTION: line "
-                        "followed by one PAYLOAD: line."
-                    )
-                    print(f"  [decide() NO ACTION] agent={self.agent_id} role={self.role} "
-                          f"-- unlabelled text treated as THINK, not REPORT.")
+                action = "THINK"
+                self.fail_reason = (
+                    "No ACTION: line was found in your last response, so "
+                    "nothing was done. Reply with exactly one ACTION: line "
+                    "followed by one PAYLOAD: line."
+                )
+                print(f"  [decide() NO ACTION] agent={self.agent_id} role={self.role} "
+                      f"-- unlabelled text treated as THINK, not REPORT.")
 
         # Past the tool cap a TOOL (from habit, or copied from earlier
         # context) is turned into a REPORT here, before the payload parser:
@@ -2122,100 +2201,32 @@ Your next action:"""
 
         if payload_match:
             payload_raw = payload_match.group(1).strip()
-            
-            if payload_raw.startswith("{") and payload_raw.endswith("}"):
-                try:
-                    payload = json.loads(payload_raw)
-                except json.JSONDecodeError:
-                    recovered = False
-                    trimmed = payload_raw
-                    for _ in range(2):
-                        if not trimmed.endswith("}"):
-                            break
-                        trimmed = trimmed[:-1].rstrip()
-                        try:
-                            payload = json.loads(trimmed)
-                            recovered = True
-                            print(
-                                f"  [decide() payload RECOVERED] stripped "
-                                f"{len(payload_raw) - len(trimmed)} trailing "
-                                f"char(s) to parse successfully."
-                            )
-                            break
-                        except json.JSONDecodeError:
-                            continue
-
-                    if not recovered:
-                        try:
-                            candidate = ast.literal_eval(payload_raw)
-                            if isinstance(candidate, dict):
-                                payload = candidate
-                                recovered = True
-                                print(
-                                    "  [decide() payload RECOVERED] parsed as "
-                                    "Python dict literal (single/mixed quotes) "
-                                    "instead of strict JSON."
-                                )
-                        except (ValueError, SyntaxError):
-                            pass
-
-                    if not recovered:
+            if action in ("SPAWN", "TOOL"):
+                payload_json = self._strip_leading_json_fence(payload_raw)
+                if payload_json.startswith("{"):
+                    parsed = self._parse_json_dict_payload(payload_json, payload_raw)
+                    if parsed is not None:
+                        payload = parsed
+                    elif payload_json.endswith("}"):
                         self.fail_reason = "JSONDecodeError: Payload was malformed."
                         print(f"  [decide() payload JSONDecodeError] raw={payload_raw[-200:]!r}")
                         payload = payload_raw
-            elif payload_raw.startswith("{"):
-                extracted = self._extract_first_balanced_object(payload_raw)
-                recovered = False
-                if extracted is not None:
-                    try:
-                        payload = json.loads(extracted)
-                        recovered = True
-                    except json.JSONDecodeError:
-                        try:
-                            candidate = ast.literal_eval(extracted)
-                            if isinstance(candidate, dict):
-                                payload = candidate
-                                recovered = True
-                        except (ValueError, SyntaxError):
-                            pass
-                    if recovered:
-                        print(
-                            f"  [decide() payload RECOVERED] extracted first "
-                            f"complete object, discarding "
-                            f"{len(payload_raw) - len(extracted)} trailing "
-                            f"char(s) of extra commentary/rambling."
+                    else:
+                        self.fail_reason = (
+                            "Payload appears TRUNCATED (starts with '{' but never "
+                            "reaches a balanced closing '}') -- likely ran out of "
+                            "generation budget before finishing."
                         )
-
-                if not recovered:
-                    self.fail_reason = (
-                        "Payload appears TRUNCATED (starts with '{' but never "
-                        "reaches a balanced closing '}') -- likely ran out of "
-                        "generation budget before finishing."
-                    )
-                    print(f"  [decide() payload TRUNCATED] raw={payload_raw[-200:]!r}")
-                    payload = payload_raw
+                        print(f"  [decide() payload TRUNCATED] raw={payload_raw[-200:]!r}")
+                        payload = payload_raw
+                else:
+                    recovered_obj = self._recover_unlabelled_payload(action, payload_raw)
+                    if recovered_obj is not None:
+                        payload = recovered_obj
+                        self.fail_reason = None
+                    else:
+                        payload = payload_raw
             else:
-                # FIX (repetition-collapse bug): a plain-text REPORT/THINK
-                # payload can itself degenerate into a repeated block
-                # (confirmed via a real transcript -- "Verified: ..."
-                # paragraph repeated near-verbatim before trailing off).
-                # die() already deduped its own payload before this pass;
-                # the plain-text path here never got the same treatment,
-                # meaning the duplicated block would ride all the way into
-                # a REPORT's result untouched. This is the source-side fix
-                # complementing the orchestrator's own dedupe-before-judging
-                # pass on handle_completion's result.
-                # trim_closer_tail runs FIRST, on the raw text: it works
-                # on sentence boundaries, and the dedupe's length cap can
-                # append an ellipsis that changes where the last sentence
-                # appears to end. Removes the "Ready. Done. Submitted."
-                # tail that _looks_degenerate now also flags upstream --
-                # both are needed, since the flag only triggers a retry and
-                # a retry can come back with filler of its own.
-                #
-                # PATCH 47: the stop criterion now ends generation when the
-                # model opens a second block ("\n\nACTION"); that stub, and
-                # anything after it, is not part of this payload.
                 payload_raw = _NEXT_ACTION_LINE_RE.split(payload_raw, maxsplit=1)[0].rstrip()
                 payload = _dedupe_repeated_sentences(
                     trim_closer_tail(payload_raw), max_chars=2000
@@ -2402,7 +2413,8 @@ Your next action:"""
             # limit, energy ceiling): same REPORT-what-you-have outcome.
             print(f"  [TOOL NOT RUN] agent={self.agent_id} -- {forced_by}; forcing {forced}.")
             if text:
-                return "REPORT", _dedupe_repeated_sentences(trim_closer_tail(text), max_chars=2000)
+                cleaned = self._strip_exemplar_echo(_dedupe_repeated_sentences(trim_closer_tail(text), max_chars=2000))
+                return "REPORT", cleaned
             return "DIE", f"{forced_by} with no usable result to report."
         print(
             f"  [decide() CYCLE CAP] agent={self.agent_id} role={self.role} "
@@ -2410,7 +2422,8 @@ Your next action:"""
             f"decide() chose {action}, which is closed or unusable; forcing {forced}."
         )
         if text:
-            return "REPORT", _dedupe_repeated_sentences(trim_closer_tail(text), max_chars=2000)
+            cleaned = self._strip_exemplar_echo(_dedupe_repeated_sentences(trim_closer_tail(text), max_chars=2000))
+            return "REPORT", cleaned
         if self._decomposer_awaiting_first_spawn:
             reason = "without producing a usable SPAWN"
         elif self._decomposer_without_completed_child:
@@ -2454,7 +2467,18 @@ Your next action:"""
             return
 
         subtasks = payload.get("subtasks")
-        has_single = "role" in payload and "task" in payload
+        if "subtasks" in payload and subtasks is not None:
+            if not isinstance(subtasks, list) or len(subtasks) == 0:
+                self.fail_reason = (
+                    "SPAWN Action Failed: 'subtasks' must be a non-empty list of subtask objects."
+                )
+                print(f"  [request_spawn() REJECTED] invalid subtasks={subtasks!r}")
+                return
+
+        task_val = payload["task"] if "task" in payload else payload.get("description")
+        has_single = "role" in payload and (
+            "task" in payload or (isinstance(task_val, str) and bool(task_val.strip()))
+        )
 
         if not subtasks and not has_single:
             self.fail_reason = (
@@ -2470,7 +2494,7 @@ Your next action:"""
         event.payload.update({
             "parent_id": self.agent_id,
             "role": payload.get("role"),
-            "task_id": payload.get("task"),
+            "task_id": task_val,
             "subtasks": subtasks,
         })
         
@@ -2683,8 +2707,19 @@ Your next action:"""
 
     def request_tool(self, payload):
         """Calls an external tool."""
-        if not isinstance(payload, dict) or "tool_name" not in payload or "args" not in payload:
-            self.fail_reason = "TOOL Action Failed: Payload must be a JSON object with 'tool_name' and 'args'."
+        if not self._role_may_tool:
+            self.fail_reason = f"TOOL Action Failed: role '{self.role}' is not allowed to call tools."
+            print(f"  [request_tool() REJECTED - role {self.role!r} may not call tools]")
+            return
+
+        if (not isinstance(payload, dict)
+                or not isinstance(payload.get("tool_name"), str)
+                or not payload["tool_name"].strip()
+                or not isinstance(payload.get("args"), dict)):
+            self.fail_reason = (
+                "TOOL Action Failed: Payload must be a JSON object with non-empty "
+                "string 'tool_name' and dict 'args'."
+            )
             print(f"  [request_tool() REJECTED] payload={payload!r}")
             return
 
@@ -2735,8 +2770,6 @@ Your next action:"""
                   f"{self.MAX_DISABLED_TOOL_ATTEMPTS})")
             return
 
-        self.node.tool_call_count = getattr(self.node, "tool_call_count", 0) + 1
-
         if self.tool_circuit_open:
             self.fail_reason = (
                 f"TOOL is no longer available to you: your last "
@@ -2750,6 +2783,8 @@ Your next action:"""
             print(f"  [request_tool() BLOCKED - circuit breaker after "
                   f"{self.MAX_CONSECUTIVE_TOOL_FAILURES} consecutive failures] {tool_name}")
             return
+
+        self.node.tool_call_count = getattr(self.node, "tool_call_count", 0) + 1
 
         call_signature = self._tool_call_signature(tool_name, args)
 
@@ -2805,13 +2840,18 @@ Your next action:"""
         """Submits the final result to the parent agent."""
         self.KV_Cache = None
         self.last_hidden_state = None
-        
+
+        if isinstance(payload, (dict, list)):
+            result_str = json.dumps(payload, ensure_ascii=False)
+        else:
+            result_str = self._strip_exemplar_echo(str(payload))
+
         event = Event(type="completion_request", from_agent=self.agent_id)
         event.payload.update({
             "agent_id": self.agent_id,
             "parent_id": self.parent_id,
             "task_id": self.task_id,
-            "result": str(payload)
+            "result": result_str,
         })
         
         self.message.push(event)
@@ -2827,7 +2867,8 @@ Your next action:"""
         reason = sanitize_thought_text(str(payload)).strip() or (
             "[reason withheld: it repeated the prompt's own action "
             "instructions rather than explaining the failure]")
-        self.fail_reason = f"Previous attempt DIED with reason: {_dedupe_repeated_sentences(reason, max_chars=300)}"
+        clean_reason = _dedupe_repeated_sentences(reason, max_chars=300)
+        self.fail_reason = f"Previous attempt DIED with reason: {clean_reason}"
 
         event = Event(type="failure_request", from_agent=self.agent_id)
         event.payload.update({
@@ -2835,7 +2876,7 @@ Your next action:"""
             "parent_id": self.parent_id,
             "task_id": self.task_id,
             "role": self.role,
-            "result": str(payload)  # Using result for the death reason
+            "result": clean_reason,  # Sanitized & deduped death reason
         })
         
         self.message.push(event)

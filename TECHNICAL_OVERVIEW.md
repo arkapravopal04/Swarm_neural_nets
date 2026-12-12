@@ -59,10 +59,11 @@ call the orchestrator directly; they only post to the mailbox.
 | 2 | `semantic_check` — cosine vs. goal embedding | one dot product | when embeddings exist |
 | 3 | `deep_critique` — full LLM critique of engagement | a whole generation | promotion attempts only |
 
-Tier 2 verdicts: ≤ 0.3 similarity is `execute` (kill), ≤ 0.6 is `warn` (a correction is
-written into the agent's `fail_reason` and it gets another pass), 3 warnings is a strike-out.
-Short factual answers (< 12 words) skip tier 2 entirely rather than be punished by a
-similarity score that means nothing at that length.
+Tier 2 verdicts: ≤ 0.3 is `execute` (kill), ≤ 0.6 is `warn` (a correction is written into
+the agent's `fail_reason` and it gets another pass, escalating to `execute` on repeated drift).
+Answers of 12 words or fewer (and code outputs on non-root tasks) skip tier 2 rather than
+be punished by a similarity score that means nothing at that length. Tier 3 uses a `VERDICT:`
+assistant prefill and extracts the leading verdict line, with an arithmetic recheck pass.
 
 On `execute`, `_kill_and_respawn()` calls `ghost_extractor.extract()` — role, task,
 failure type (`SELF_REPORTED` / `SEMANTIC_DRIFT` / `TIER_1_CRASH`), reason, thought process —
@@ -77,6 +78,9 @@ verifier 2) and thinking (`max(1, new_chars // 100)` per tick, per agent). Below
 remaining the colony is *stressed* and attempts consolidation; at or below 5 it dies and
 returns whatever partial synthesis it can. Fan-out is capped independently of energy —
 3 subtasks from root, 2 from anyone else — which is what actually bounds concurrent KV caches.
+Admission control (`ADMISSION_CONTROL = True`) reserves each task's expected own cost plus
+unresolved children before admitting new spawns, conversions, or respawns, and enforces a
+per-task cumulative ceiling (`4 × own_cost` + conversion sunk spend).
 
 ## Tools
 
@@ -92,10 +96,11 @@ Compliance cannot call `run_code` at all.
 | Component | Choice |
 |---|---|
 | Base model | Qwen3-4B, fp16, one shared instance |
-| Adaptation | LoRA adapter (r=16, ~47 MB, in `adapter/`) trained on the colony's own decision format |
+| Adaptation | LoRA/DoRA adapter (r=16, in `adapter/`) trained on the colony's decision format (`serving.py` v2 contract) |
+| Think-first | `thinker.py` optional pre-colony solver (`n=1` default) handing shared plans to `think()` |
 | Embeddings | `all-MiniLM-L6-v2` (384-d), one shared instance |
-| Vector store | FAISS `IndexIDMap(IndexFlatIP)` — ghosts on disk, successes in memory |
-| Compute | Kaggle T4s, 16 GB each |
+| Vector store | FAISS `IndexIDMap(IndexFlatIP)` — atomic ghosts on disk, successes in memory |
+| Compute | Kaggle T4s (16 GB each, single or T4×2) |
 
 `main.py` constructs every expensive object exactly once and injects it downstream; nothing
 below it loads its own copy of a model.
@@ -104,10 +109,7 @@ below it loads its own copy of a model.
 
 - `ColonyState.consolidate_idle_agents()` is a permanent no-op: nothing sets
   `status = "idle"` any more, so the MERGE relief valve never releases energy.
-- Sibling dependencies within one SPAWN batch aren't addressable — the task graph supports
-  dependency gating, but an agent can't name a sibling's task ID in the same decision.
 - Energy is one flat currency; the two-currency (compute + confidence-debt) design isn't built.
-- Inter-agent communication is still text. The `probes/` directory holds the three
-  experiments gating the move to KV-cache latent passing: VRAM census (how many agents fit),
-  think→decide cache bridge (skip re-tokenizing the prompt), and cache splice with RoPE
-  offset (can agent B read agent A's state).
+- Inter-agent communication is still text. The `probes/` directory holds the experiments
+  gating the move to KV-cache latent passing: VRAM census (`probe1`), think→decide cache
+  bridge (`probe2`), cache splice with RoPE offset (`probe3`), and serving checks (`probe4`).

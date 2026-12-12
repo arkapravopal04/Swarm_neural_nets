@@ -24,14 +24,20 @@ def quantile(xs, q):
     return xs[min(len(xs) - 1, int(q * len(xs)))]
 
 
-def fit_line(points):
-    """Least squares y = a + b*x; None with fewer than two distinct x."""
-    if len({x for x, _ in points}) < 2:
+def fit_line(points, weights=None):
+    """Weighted least squares y = a + b*x; None with fewer than two distinct x."""
+    if not points or len({x for x, _ in points}) < 2:
         return None
-    mx = st.mean(x for x, _ in points)
-    my = st.mean(y for _, y in points)
-    b = (sum((x - mx) * (y - my) for x, y in points)
-         / sum((x - mx) ** 2 for x, _ in points))
+    ws = list(weights) if weights is not None else [1.0] * len(points)
+    W = sum(ws)
+    if W <= 0:
+        return None
+    mx = sum(w * x for (x, _), w in zip(points, ws)) / W
+    my = sum(w * y for (_, y), w in zip(points, ws)) / W
+    denom = sum(w * (x - mx) ** 2 for (x, _), w in zip(points, ws))
+    if denom == 0:
+        return None
+    b = sum(w * (x - mx) * (y - my) for (x, y), w in zip(points, ws)) / denom
     return my - b * mx, b
 
 
@@ -77,7 +83,9 @@ def main():
     by_k = {k: v for k, v in sorted(decs.items())}
     for k, v in by_k.items():
         print(f"  decomposer k={k} n={len(v):3d}  p{int(q * 100)} = {quantile(v, q):5.1f}")
-    line = fit_line([(k, quantile(v, q)) for k, v in by_k.items() if v])
+    pts = [(k, quantile(v, q)) for k, v in by_k.items() if v]
+    ws = [len(v) for k, v in by_k.items() if v]
+    line = fit_line(pts, weights=ws)
     if line:
         print(f"  -> alpha = {line[0]:5.1f}   beta = {line[1]:4.2f}")
     else:

@@ -135,7 +135,7 @@ def test_chained_keyerror_reports_the_final_exception():
 
 
 def test_sandbox_guard_reports_the_agents_line():
-    result = ToolRegistry.run_code("x = 1\nopen('C:/Windows/win.ini').read()")
+    result = ToolRegistry.run_code("x = 1\nopen('../outside_sandbox_probe').read()")
     assert result["status"] == "error"
     message = result["message"]
     assert "PermissionError" in message
@@ -240,7 +240,7 @@ def test_verify_math_trig_solutions_are_flagged(_sympy):
 
 def test_verify_math_inequality_takes_old_path(_sympy):
     result = ToolRegistry.verify_math("x <= 3")
-    assert result["status"] in {"success", "error"}
+    assert result == {"status": "success", "data": "x <= 3"}
 
 
 def test_verify_math_plain_expression_unchanged(_sympy):

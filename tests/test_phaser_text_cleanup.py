@@ -122,18 +122,6 @@ def test_real_constraints_are_kept():
 
 # --------------------------- reasoning filter: review probes that were dropped
 
-import importlib.util
-import types
-
-# _clean_requirements is pure text handling; only the module's top-level
-# import needs sentence_transformers. Stub it where it is not installed so
-# these run in a sandbox without the model stack instead of being skipped.
-if importlib.util.find_spec("sentence_transformers") is None:
-    sys.modules.setdefault(
-        "sentence_transformers",
-        types.SimpleNamespace(SentenceTransformer=object),
-    )
-
 from problem_phaser import Problem_Phaser  # noqa: E402
 
 _LONG_CONSTRAINT = (

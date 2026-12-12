@@ -79,10 +79,11 @@ def load_prompts(path):
 
 def make_splits(prompts, dev_per_tier=10, seed=24):
     """{"dev": [...], "validation": [...]} for main tiers 1-5, balanced by
-    domain: within a tier, items are dealt round-robin over shuffled
-    domains, and the first dev_per_tier dealt go to dev."""
+    domain: each tier fills `dev` with distinct domains prioritized toward domains
+    that already have validation coverage so every domain reaches validation."""
     rng = random.Random(seed)
     out = {"seed": seed, "dev": [], "validation": []}
+    val_domain_counts = {}
     for tier in sorted({r["tier"] for r in prompts.values()}):
         by_domain = {}
         for r in sorted(prompts.values(), key=lambda r: r["id"]):
@@ -90,6 +91,9 @@ def make_splits(prompts, dev_per_tier=10, seed=24):
                 by_domain.setdefault(r["domain"], []).append(r["id"])
         domains = sorted(by_domain)
         rng.shuffle(domains)
+        # Prefer putting domains with higher validation counts into dev first so
+        # underrepresented domains remain available for validation.
+        domains.sort(key=lambda d: -val_domain_counts.get(d, 0))
         for ids in by_domain.values():
             rng.shuffle(ids)
         dealt = []
@@ -97,8 +101,13 @@ def make_splits(prompts, dev_per_tier=10, seed=24):
             for d in domains:
                 if by_domain[d]:
                     dealt.append(by_domain[d].pop())
-        out["dev"] += sorted(dealt[:dev_per_tier])
-        out["validation"] += sorted(dealt[dev_per_tier:])
+        dev_ids = dealt[:dev_per_tier]
+        val_ids = dealt[dev_per_tier:]
+        for vid in val_ids:
+            dom = prompts[vid]["domain"]
+            val_domain_counts[dom] = val_domain_counts.get(dom, 0) + 1
+        out["dev"] += sorted(dev_ids)
+        out["validation"] += sorted(val_ids)
     return out
 
 
@@ -120,11 +129,56 @@ class _Tee:
         return getattr(self.stream, name)
 
 
+def _heal_jsonl(path, id_key="id"):
+    """Load valid JSONL rows, healing a truncated final line or missing trailing newline."""
+    if not path.exists():
+        return []
+    with open(path, encoding="utf-8-sig") as f:
+        raw_lines = f.read().splitlines(keepends=True)
+    kept_lines, rows = [], []
+    repaired = False
+    for idx, line in enumerate(raw_lines):
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+            if id_key is not None and not isinstance(row, dict):
+                raise TypeError("expected JSON object")
+            if id_key is not None and id_key not in row:
+                raise KeyError(id_key)
+        except (ValueError, KeyError, TypeError):
+            if idx == len(raw_lines) - 1 or all(not l.strip() for l in raw_lines[idx + 1:]):
+                repaired = True
+                break
+            raise
+        if not line.endswith("\n"):
+            repaired = True
+            line = line + "\n"
+        kept_lines.append(line)
+        rows.append(row)
+    if repaired:
+        with open(path, "w", encoding="utf-8") as f:
+            f.writelines(kept_lines)
+    return rows
+
+
 def _done_ids(answers_path):
-    if not answers_path.exists():
-        return set()
-    with open(answers_path, encoding="utf-8") as f:
-        return {json.loads(line)["id"] for line in f if line.strip()}
+    return {r["id"] for r in _heal_jsonl(answers_path, id_key="id")}
+
+
+def _upsert_jsonl(path, row, id_key="id"):
+    """Append row, or replace an existing row with the same id (e.g. error retried on resume)."""
+    rows = _heal_jsonl(path, id_key=id_key) if path.exists() else []
+    rid = row.get(id_key)
+    if any(r.get(id_key) == rid for r in rows):
+        updated = [row if r.get(id_key) == rid else r for r in rows]
+        with open(path, "w", encoding="utf-8") as f:
+            for item in updated:
+                f.write(json.dumps(item, ensure_ascii=False) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+        return
+    _append(path, row)
 
 
 def _append(path, row):
@@ -158,9 +212,11 @@ def _summary(item, orch, status, seconds, peak_mb, error=None):
         # P1: how the root split the request (1 = a single question passed
         # down whole, R4), and which roles it asked for -- over all of the
         # root's attempts, so read it with root_respawns.
-        "root_children": [getattr(t, "required_role", None) for t in (root.tasks.values() if root else ())
-                          if getattr(t, "parent_task_id", None) == orch.root_task_id],
+        "root_children": ([getattr(t, "required_role", None) for t in root.tasks.values()
+                           if getattr(t, "parent_task_id", None) == orch.root_task_id]
+                          if root is not None and getattr(orch, "root_task_id", None) is not None else []),
         "root_respawns": (getattr(orch, "respawn_counts", {}) or {}).get(getattr(orch, "root_task_id", None), 0),
+        "tool_calls": getattr(orch, "tool_calls_executed", 0),
         **_thinker_fields(orch),
     }
 
@@ -203,10 +259,20 @@ def run_bench(make_colony, items, out_dir, fixtures_root=None, manifest=None, se
     (out / "logs").mkdir(parents=True, exist_ok=True)
     answers_path, summary_path = out / "answers.jsonl", out / "summary.jsonl"
     done = _done_ids(answers_path)
+    _heal_jsonl(summary_path, id_key="id")
+    _heal_jsonl(out / "thinker.jsonl", id_key="id")
     try:
         import torch
     except Exception:  # no torch: runs on CPU stand-ins in tests
         torch = None
+    try:
+        import numpy as np
+    except Exception:
+        np = None
+    try:
+        import tools as _tools
+    except Exception:
+        _tools = None
     written = []
     for i, item in enumerate(items):
         if item["id"] in done:
@@ -214,38 +280,61 @@ def run_bench(make_colony, items, out_dir, fixtures_root=None, manifest=None, se
             continue
         item_seed = seed * 1000 + i
         random.seed(item_seed)
+        if np is not None:
+            np.random.seed(item_seed % (2 ** 32))
         if torch is not None:
             torch.manual_seed(item_seed)
             if torch.cuda.is_available():
                 torch.cuda.reset_peak_memory_stats()
         work = out / "work" / item["id"]
         work.mkdir(parents=True, exist_ok=True)
+        artifacts_dir = work / "artifacts"
+        artifacts_dir.mkdir(parents=True, exist_ok=True)
         fixture = _mount_fixture(item, fixtures_root, manifest, work)
         orch, answer, status, error = None, None, "ok", None
         t0 = time.time()
+        old_roots = (
+            (getattr(_tools, "SAFE_READ_ROOT", None),
+             getattr(_tools, "SAFE_WRITE_ROOT", None),
+             getattr(_tools, "SANDBOX_FIXTURE_ROOT", None))
+            if _tools is not None else None
+        )
+        if _tools is not None:
+            _tools.SAFE_READ_ROOT = str(work)
+            _tools.SAFE_WRITE_ROOT = str(artifacts_dir)
+            _tools.SANDBOX_FIXTURE_ROOT = str(work) if fixture else None
         with open(out / "logs" / f"{item['id']}.log", "w", encoding="utf-8") as log:
-            real_stdout = sys.stdout
+            real_stdout, real_stderr = sys.stdout, sys.stderr
             sys.stdout = _Tee(real_stdout, log)
+            sys.stderr = _Tee(real_stderr, log)
             try:
                 print(f"[bench] item {item['id']} (tier {item.get('tier')}) seed={item_seed}"
                       + (f" fixture={fixture}" if fixture else ""))
                 orch = make_colony()
+                if getattr(orch, "item_id", None) is None:
+                    orch.item_id = item["id"]
+                if item.get("tool_policy") == "forbidden":
+                    orch.tools_enabled = False
                 answer = orch.run(colony_text(item))
             except Exception as e:  # one bad item must not end the batch
                 status, error = "error", f"{type(e).__name__}: {e}"
                 traceback.print_exc(file=sys.stdout)
             finally:
                 sys.stdout = real_stdout
+                sys.stderr = real_stderr
+                if _tools is not None and old_roots is not None:
+                    _tools.SAFE_READ_ROOT, _tools.SAFE_WRITE_ROOT, _tools.SANDBOX_FIXTURE_ROOT = old_roots
         peak = None
         if torch is not None and torch.cuda.is_available():
             peak = round(torch.cuda.max_memory_allocated() / 2 ** 20, 1)
         row = _summary(item, orch, status, time.time() - t0, peak, error)
-        _append(answers_path, {"id": item["id"], "answer": None if answer is None else str(answer),
-                               "unit": item.get("unit")})
-        _append(summary_path, row)
+        _upsert_jsonl(summary_path, row)
         if getattr(orch, "thinker_result", None):
             # THINK_FIRST.md P4: the full thinker runs, Watch Tower data later.
-            _append(out / "thinker.jsonl", {"id": item["id"], **orch.thinker_result})
+            _upsert_jsonl(out / "thinker.jsonl", {"id": item["id"], **orch.thinker_result})
+        if status == "ok":
+            _append(answers_path, {"id": item["id"], "answer": None if answer is None else str(answer)})
+            done.add(item["id"])
         written.append(row)
         print(f"[bench] {item['id']}: {status} in {row['seconds']}s "
               f"(root status {row['root_status']}, abandoned {row['abandoned']}).")

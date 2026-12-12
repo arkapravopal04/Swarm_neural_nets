@@ -11,9 +11,9 @@ context and the Shared-state dependency block come from a real Orchestrator
 Orchestrator._summarize_tool_result and Agent.receive_tool_result, and decision
 records through text_utils.record_decision_text.
 """
+import hashlib
 import os
 import sys
-import uuid
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -109,13 +109,27 @@ def summarize_tool_result(result: dict) -> str:
     return text.replace("\r\n", "\n")
 
 
+def _det_ids(state: State) -> tuple[str, str]:
+    sig = "|".join([
+        state.role, str(state.generation), state.request, state.task,
+        str(state.fail_reason or ""), str(len(state.earlier_choices)),
+        str(len(state.tool_calls)), str(bool(state.has_spawned)),
+        str(bool(state.spawn_closed)), str(state.non_terminal_cycles),
+        str(state.disabled_tool_attempts), str(state.tool_call_count),
+        ",".join(state.available_tools or ()),
+    ])
+    digest = hashlib.sha256(sig.encode("utf-8")).hexdigest()
+    return f"agent_{digest[:8]}", f"task_{digest[8:14]}"
+
+
 def build_agent(state: State) -> Agent:
-    # Ids are fixed on the state the first time, so every rebuild of the same
-    # state (render, then validation) produces the identical prompt.
+    # Ids are deterministic and fixed on the state, so every rebuild of the
+    # same state produces the identical prompt across runs and platforms.
+    det_agent, det_task = _det_ids(state)
     if not state.agent_id:
-        state.agent_id = f"agent_{uuid.uuid4().hex[:8]}"
+        state.agent_id = det_agent
     if not state.task_id:
-        state.task_id = f"task_{uuid.uuid4().hex[:6]}"
+        state.task_id = det_task
     agent_id = state.agent_id
     node = AgentNode(
         agent_id=agent_id, role=state.role, status="running",
@@ -128,21 +142,25 @@ def build_agent(state: State) -> Agent:
     node.has_spawned = state.has_spawned
     agent = Agent(tokeniser=None, model=None, message=Messenger(), node=node)
     # thought_process in the order the runtime writes it: think() text, then
-    # decision records, tool results and injected child results.
+    # interleaved (decision record, tool result) pairs, then any extra choices/
+    # tool results and injected child results.
     if state.thought:
         agent.thought_process += state.thought
-    for raw in state.earlier_choices:
-        agent.thought_process += "\n" + record_decision_text(raw) + "\n"
-    for call in state.tool_calls:
-        ok = call.result.get("status") == "success"
-        agent.receive_tool_result(call.name, summarize_tool_result(call.result), ok)
+    target_calls = state.tool_call_count if state.tool_call_count is not None else len(state.tool_calls)
+    n_steps = max(len(state.earlier_choices), len(state.tool_calls))
+    for i in range(n_steps):
+        if i < len(state.earlier_choices):
+            agent.thought_process += "\n" + record_decision_text(state.earlier_choices[i]) + "\n"
+        if i < len(state.tool_calls):
+            node.tool_call_count += 1
+            if i == len(state.tool_calls) - 1 and target_calls > node.tool_call_count:
+                node.tool_call_count = target_calls
+            call = state.tool_calls[i]
+            ok = call.result.get("status") == "success"
+            agent.receive_tool_result(call.name, summarize_tool_result(call.result), ok)
     for child_id, text in state.child_results:
         agent.thought_process += f"\n[CHILD RESULT - {child_id}]: {text[:400]}" + (
             "..." if len(text) > 400 else "") + "\n"
-    if state.tool_call_count is not None:
-        node.tool_call_count = state.tool_call_count
-    elif state.tool_calls:
-        node.tool_call_count = len(state.tool_calls)
     agent.disabled_tool_attempts = state.disabled_tool_attempts
     agent.spawn_closed = state.spawn_closed
     agent.non_terminal_cycles = state.non_terminal_cycles

@@ -5,18 +5,21 @@ this is where the tools get called to and run
 
 import os
 import re
+import shutil
 import sys
 import signal
 import subprocess
 import json
 import logging
 import inspect
+import math
+import secrets
 import traceback
 import tempfile
 import threading
 import time
 import difflib
-from typing import Dict, Any, Union, Tuple
+from typing import Dict, Any, Optional, Union, Tuple
 from text_utils import normalize_identifier
 
 # Optional heavy domain imports - handled gracefully if missing or during environment boot
@@ -32,7 +35,6 @@ except ImportError:
 
 # Configure logging to capture tool-level security breaches and failures
 logger = logging.getLogger("Hive.Tools")
-logging.basicConfig(level=logging.INFO)
 
 # Global Semaphore to prevent host-level File Descriptor & Process exhaustion (Edge Case 4)
 MAX_CONCURRENT_TOOLS = 8
@@ -53,6 +55,7 @@ os.makedirs(SAFE_WRITE_ROOT, exist_ok=True)
 # filesystem.
 SAFE_READ_ROOT = os.path.join(tempfile.gettempdir(), "hive_inputs")
 os.makedirs(SAFE_READ_ROOT, exist_ok=True)
+SANDBOX_FIXTURE_ROOT: Optional[str] = None
 
 # Maximum bytes permitted for a single write_file call
 WRITE_FILE_MAX_BYTES = 10_000_000  # 10 MB
@@ -109,28 +112,21 @@ BLOCKED_TOOLS_BY_DOMAIN: Dict[str, set] = {
 
 def _validate_int_arg(name: str, value: Any, min_v: int, max_v: int, default: int) -> int:
     """
-    Validates and coerces an integer argument.
-
-    Args:
-        name: Argument name (for error messages).
-        value: The value to validate (can be int, float, str, or None).
-        min_v: Minimum allowed value (inclusive).
-        max_v: Maximum allowed value (inclusive).
-        default: Default value to use if value is None.
-
-    Returns:
-        The validated integer value.
-
-    Raises:
-        ValueError: If value cannot be coerced to int, or is outside [min_v, max_v].
+    Validates and coerces an integer argument. Rejects bools and non-integer floats.
     """
     if value is None:
         return default
-
-    try:
+    if isinstance(value, bool):
+        raise ValueError(f"Argument '{name}' must be an integer, got bool")
+    if isinstance(value, float):
+        if not math.isfinite(value) or not value.is_integer():
+            raise ValueError(f"Argument '{name}' must be an integer, got non-integer float {value!r}")
         coerced = int(value)
-    except (TypeError, ValueError):
-        raise ValueError(f"Argument '{name}' must be an integer, got {type(value).__name__}")
+    else:
+        try:
+            coerced = int(value)
+        except (TypeError, ValueError):
+            raise ValueError(f"Argument '{name}' must be an integer, got {type(value).__name__}")
 
     if not (min_v <= coerced <= max_v):
         raise ValueError(f"Argument '{name}' must be in range [{min_v}, {max_v}], got {coerced}")
@@ -140,25 +136,22 @@ def _validate_int_arg(name: str, value: Any, min_v: int, max_v: int, default: in
 
 def _assert_within_root(path: str, root: str) -> str:
     """
-    Resolves `path` and verifies it is inside (or equal to) `root`.
-
-    Shared jail helper for safe file reads/writes. The resolved path is
-    returned on success so callers use the canonical form (not the raw
-    caller-supplied path, which may contain symlinks or '..' segments).
-
-    Args:
-        path: Caller-supplied path to jail.
-        root: Allowed root directory.
-
-    Returns:
-        The resolved (realpath) path.
-
-    Raises:
-        ValueError: If the resolved path is outside `root`.
+    Resolves `path` and verifies it is strictly inside `root` (case-insensitive on Windows).
     """
+    if not isinstance(path, str) or not path.strip():
+        raise ValueError(
+            f"Read rejected: path is outside the permitted read root. "
+            f"Files must live under {root}."
+        )
     resolved = os.path.realpath(path)
     allowed_root = os.path.realpath(root)
-    if not (resolved == allowed_root or resolved.startswith(allowed_root + os.sep)):
+    norm_resolved = os.path.normcase(resolved)
+    norm_root = os.path.normcase(allowed_root)
+    try:
+        inside = os.path.commonpath([norm_root, norm_resolved]) == norm_root
+    except ValueError:
+        inside = False
+    if not inside or norm_resolved == norm_root:
         raise ValueError(
             f"Read rejected: path is outside the permitted read root. "
             f"Files must live under {root}."
@@ -191,6 +184,27 @@ DOMAIN_TIMEOUT_SCALE: Dict[str, float] = {
     "Professional Communications": 1.0,
     "General Discourse": 1.0,
 }
+
+_FRAME_HEADER_RE = re.compile(r'^File "([^"]+)", line (\d+)(?:, in (.+))?$')
+
+
+def _normalize_domain(domain: Any) -> str:
+    """Extract and canonicalize macro-discipline from phaser strings like
+    'Legal & Compliance Analysis > Corporate Law (Focus: ...)'."""
+    if not isinstance(domain, str) or not domain.strip():
+        return "General Discourse"
+    macro = domain.split(">", 1)[0].strip()
+    known = (
+        tuple(DOMAIN_TIMEOUT_SCALE.keys())
+        + tuple(BLOCKED_TOOLS_BY_DOMAIN.keys())
+    )
+    if macro in known:
+        return macro
+    folded = macro.casefold()
+    for key in known:
+        if key.casefold() == folded:
+            return key
+    return macro
 
 
 # Name of the file every sandbox script is written to; traceback frames
@@ -244,16 +258,13 @@ class TracebackSummarizer:
             if line_stripped == "Traceback (most recent call last):":
                 saw_traceback = True
 
-            if 'File "' in line and 'line' in line:
-                try:
-                    parts = line_stripped.split(',')
-                    file_name = os.path.basename(parts[0].split('"')[1])
-                    line_no = parts[1].strip()
-                    func_name = parts[2].strip() if len(parts) > 2 else ""
-                    frames.append([file_name, line_no, func_name, ""])
-                    last_frame_index = index
-                except Exception:
-                    pass
+            frame_m = _FRAME_HEADER_RE.match(line_stripped)
+            if frame_m:
+                file_name = os.path.basename(frame_m.group(1))
+                line_no = f"line {frame_m.group(2)}"
+                func_name = f"in {frame_m.group(3).strip()}" if frame_m.group(3) else ""
+                frames.append([file_name, line_no, func_name, ""])
+                last_frame_index = index
 
             # A caret/tilde marker line ("      ^^^^") is indented like source
             # but is not source. Left unguarded it overwrote the offending line
@@ -515,6 +526,10 @@ try:
     _ctypes_gate.PyDLL = _secure_process_block
     _ctypes_gate.WinDLL = _secure_process_block
     _ctypes_gate.OleDLL = _secure_process_block
+    _ctypes_gate.cdll = _secure_process_block
+    _ctypes_gate.windll = _secure_process_block
+    _ctypes_gate.oledll = _secure_process_block
+    _ctypes_gate.pythonapi = _secure_process_block
     if hasattr(_ctypes_c_gate, "dlopen"):        # POSIX
         _ctypes_c_gate.dlopen = _secure_process_block
     if hasattr(_ctypes_c_gate, "LoadLibrary"):   # Windows
@@ -557,18 +572,51 @@ import builtins as _builtins_gate
 import io as _io_gate
 import os as _fs_os_gate
 import shutil as _shutil_gate
+import sys as _sys_gate
+
+try:
+    import _io as _c_io_gate
+except ImportError:
+    _c_io_gate = None
 
 _SANDBOX_ROOT_GATE = _fs_os_gate.path.realpath(_fs_os_gate.getcwd())
 _SAFE_READ_ROOT_GATE = _fs_os_gate.path.realpath({safe_read_root!r})
+try:
+    import site as _site_gate
+    _site_dirs = list(getattr(_site_gate, "getsitepackages", lambda: [])())
+    _user_site = getattr(_site_gate, "getusersitepackages", lambda: None)()
+    if _user_site:
+        _site_dirs.append(_user_site)
+except Exception:
+    _site_dirs = []
+
+_PYTHON_LIB_ROOTS_GATE = tuple(
+    _fs_os_gate.path.realpath(p)
+    for p in dict.fromkeys(
+        _site_dirs
+        + [
+            getattr(_sys_gate, "prefix", ""),
+            getattr(_sys_gate, "base_prefix", ""),
+            getattr(_sys_gate, "exec_prefix", ""),
+            getattr(_sys_gate, "base_exec_prefix", ""),
+        ]
+    )
+    if p
+)
 
 def _in_root(target, root):
-    return target == root or target.startswith(root + _fs_os_gate.sep)
+    nt = _fs_os_gate.path.normcase(target)
+    nr = _fs_os_gate.path.normcase(root)
+    return nt == nr or nt.startswith(nr + _fs_os_gate.sep)
 
-def _secure_path_check(path, write=False, *_a, **_kw):
+def _secure_path_check(path, write=False, allow_stdlib=False, *_a, **_kw):
+    if isinstance(path, int):
+        return
     try:
-        target = _fs_os_gate.path.realpath(
-            path if not hasattr(path, "__fspath__") else _fs_os_gate.fspath(path)
-        )
+        raw = path if not hasattr(path, "__fspath__") else _fs_os_gate.fspath(path)
+        if isinstance(raw, bytes):
+            raw = _fs_os_gate.fsdecode(raw)
+        target = _fs_os_gate.path.realpath(raw)
     except Exception:
         raise PermissionError(
             "Project Hive Security Protocol Violation: "
@@ -577,6 +625,8 @@ def _secure_path_check(path, write=False, *_a, **_kw):
     if _in_root(target, _SANDBOX_ROOT_GATE):
         return
     if not write and _in_root(target, _SAFE_READ_ROOT_GATE):
+        return
+    if not write and allow_stdlib and any(_in_root(target, r) for r in _PYTHON_LIB_ROOTS_GATE):
         return
     raise PermissionError(
         "Project Hive Security Protocol Violation: "
@@ -587,11 +637,25 @@ def _secure_path_check(path, write=False, *_a, **_kw):
 _real_open_gate = _builtins_gate.open
 
 def _secure_open_block(path, mode="r", *args, **kwargs):
-    _secure_path_check(path, write=("w" in mode or "a" in mode or "+" in mode or "x" in mode))
+    _wr = ("w" in mode or "a" in mode or "+" in mode or "x" in mode)
+    _secure_path_check(path, write=_wr, allow_stdlib=not _wr)
     return _real_open_gate(path, mode, *args, **kwargs)
 
 _builtins_gate.open = _secure_open_block
 _io_gate.open = _secure_open_block
+if _c_io_gate is not None:
+    _c_io_gate.open = _secure_open_block
+
+if hasattr(_io_gate, "FileIO"):
+    _RealFileIO = _io_gate.FileIO
+    class _GatedFileIO(_RealFileIO):
+        def __init__(self, file, mode="r", closefd=True, opener=None):
+            _wr = ("w" in mode or "a" in mode or "+" in mode or "x" in mode)
+            _secure_path_check(file, write=_wr, allow_stdlib=not _wr)
+            super().__init__(file, mode=mode, closefd=closefd, opener=opener)
+    _io_gate.FileIO = _GatedFileIO
+    if _c_io_gate is not None:
+        _c_io_gate.FileIO = _GatedFileIO
 
 _real_os_open_gate = _fs_os_gate.open
 _WRITE_FLAGS_GATE = (
@@ -600,23 +664,82 @@ _WRITE_FLAGS_GATE = (
 )
 
 def _secure_os_open_block(path, flags, *args, **kwargs):
-    _secure_path_check(path, write=bool(flags & _WRITE_FLAGS_GATE))
+    if kwargs.get("dir_fd") is not None:
+        raise PermissionError("Project Hive Security Protocol Violation: dir_fd is prohibited.")
+    _wr = bool(flags & _WRITE_FLAGS_GATE)
+    _secure_path_check(path, write=_wr, allow_stdlib=not _wr)
     return _real_os_open_gate(path, flags, *args, **kwargs)
 
 _fs_os_gate.open = _secure_os_open_block
 
+def _make_dir_gate(real_fn):
+    def _gated(path="."):
+        if isinstance(path, int):
+            raise PermissionError("Project Hive Security Protocol Violation: fd listing prohibited.")
+        _secure_path_check(path, write=False, allow_stdlib=True)
+        return real_fn(path)
+    return _gated
+
+_real_listdir_gate = _fs_os_gate.listdir
+_secure_listdir_block = _make_dir_gate(_real_listdir_gate)
+_fs_os_gate.listdir = _secure_listdir_block
+_real_scandir_gate = _fs_os_gate.scandir
+_secure_scandir_block = _make_dir_gate(_real_scandir_gate)
+_fs_os_gate.scandir = _secure_scandir_block
+
 def _secure_destructive_block(*args, **kwargs):
     raise PermissionError(
         "Project Hive Security Protocol Violation: "
-        "deleting, renaming, or moving files is strictly prohibited in "
+        "deleting, renaming, linking, or changing metadata on files is prohibited in "
         "this agent context."
     )
 
-for _attr in ("remove", "unlink", "rmdir", "rename", "replace"):
+for _attr in ("remove", "unlink", "rmdir", "rename", "replace", "link", "symlink",
+              "truncate", "chmod", "utime", "chown"):
     if hasattr(_fs_os_gate, _attr):
         setattr(_fs_os_gate, _attr, _secure_destructive_block)
 _shutil_gate.rmtree = _secure_destructive_block
 _shutil_gate.move = _secure_destructive_block
+
+for _os_impl_name in ("nt", "posix"):
+    _os_impl = _sys_gate.modules.get(_os_impl_name)
+    if _os_impl is not None:
+        _os_impl.open = _secure_os_open_block
+        if hasattr(_os_impl, "listdir"):
+            _os_impl.listdir = _secure_listdir_block
+        if hasattr(_os_impl, "scandir"):
+            _os_impl.scandir = _secure_scandir_block
+        for _attr in ("remove", "unlink", "rmdir", "rename", "replace", "link", "symlink",
+                      "truncate", "chmod", "utime", "chown", "system", "popen", "fork",
+                      "execv", "execve", "spawnv", "spawnve", "posix_spawn", "startfile"):
+            if hasattr(_os_impl, _attr):
+                setattr(_os_impl, _attr, _secure_destructive_block)
+
+_BLOCKED_AUDIT_EVENTS = frozenset({{
+    "subprocess.Popen", "os.system", "os.posix_spawn", "os.spawn", "os.fork", "os.exec",
+    "os.startfile", "os.utime", "os.chown",
+    "ctypes.dlopen", "ctypes.dlsym",
+    "socket.connect", "socket.sendto", "socket.sendmsg", "socket.bind",
+    "socket.getaddrinfo", "socket.getnameinfo", "socket.gethostbyname",
+    "socket.gethostbyname_ex", "socket.gethostbyaddr", "socket.socketpair",
+    "socket.sethostname",
+    "os.remove", "os.unlink", "os.rmdir", "os.rename", "os.truncate", "os.chmod",
+    "os.link", "os.symlink",
+}})
+
+def _hive_audit_hook(event, args):
+    if event in _BLOCKED_AUDIT_EVENTS:
+        raise PermissionError(f"Project Hive Security Protocol Violation: audit blocked '{{event}}'")
+    if event == "os.mkdir" and args:
+        _secure_path_check(args[0], write=True, allow_stdlib=False)
+    elif event == "open" and args:
+        _p = args[0]
+        _m = str(args[1] or "r") if len(args) > 1 and args[1] is not None else ""
+        _fl = int(args[2]) if len(args) > 2 and isinstance(args[2], int) else 0
+        _wr = ("w" in _m or "a" in _m or "+" in _m or "x" in _m or bool(_fl & _WRITE_FLAGS_GATE))
+        _secure_path_check(_p, write=_wr, allow_stdlib=not _wr)
+
+_sys_gate.addaudithook(_hive_audit_hook)
 """
 
     MODULE_GATING_PREAMBLE = """
@@ -781,31 +904,28 @@ except Exception:
         original_code: str,
         domain: str,
         effective_timeout: int = 60,
-    ) -> str:
-        """Assembles safety preambles, network blocks, and the original run script.
+    ) -> Tuple[str, int]:
+        """Assembles safety preambles, network blocks, and the original run script."""
+        gate_body = "\n".join([
+            cls.NETWORK_GATING_PREAMBLE,
+            cls.PROCESS_GATING_PREAMBLE,
+            cls.FILE_GATING_PREAMBLE.format(safe_read_root=SAFE_READ_ROOT),
+            cls.MODULE_GATING_PREAMBLE,
+        ])
+        indented_gates = "\n".join(
+            f"    {ln}" if ln.strip() else "" for ln in gate_body.splitlines()
+        )
+        closure_block = (
+            "def _hive_install_sandbox_gates():\n"
+            + indented_gates
+            + "\n_hive_install_sandbox_gates()\n"
+            + "del _hive_install_sandbox_gates\n"
+        )
 
-        Returns (assembled_script, preamble_line_count). The second value is
-        what TracebackSummarizer needs to translate an absolute traceback line
-        number back into a line of the agent's own code -- without it the agent
-        is handed line numbers from a file it never saw.
-
-        effective_timeout is the domain-scaled wall-clock budget run_code
-        computed for this execution; it feeds the RLIMIT_CPU backstop at
-        2x that value (T18). The resource-limit preamble is appended AFTER
-        the domain preamble -- which may import pandas/numpy -- so the
-        1 GB RLIMIT_AS cap never chokes trusted preamble imports, exactly
-        the arrangement the Data Engineering-only limit used historically,
-        while agent code below always runs under the caps.
-        """
-        assembled_parts = []
-
-        assembled_parts.append(cls.NETWORK_GATING_PREAMBLE)
-        assembled_parts.append(cls.PROCESS_GATING_PREAMBLE)
-        assembled_parts.append(cls.FILE_GATING_PREAMBLE.format(safe_read_root=SAFE_READ_ROOT))
-        assembled_parts.append(cls.MODULE_GATING_PREAMBLE)
-
-        if domain in cls.DOMAIN_PREAMBLES:
-            assembled_parts.append(cls.DOMAIN_PREAMBLES[domain])
+        assembled_parts = [closure_block]
+        norm_domain = _normalize_domain(domain)
+        if norm_domain in cls.DOMAIN_PREAMBLES:
+            assembled_parts.append(cls.DOMAIN_PREAMBLES[norm_domain])
 
         assembled_parts.append(
             cls.RLIMIT_PREAMBLE.format(
@@ -854,17 +974,23 @@ class ToolRegistry:
 
     @staticmethod
     def execute(tool_name: str, args: Dict[str, Any], domain: str = "General Discourse", agent_id: str = None) -> Dict[str, Any]:
-        # FIX: an agent occasionally wraps/mangles a tool name (e.g.
-        # "__run_code__") rather than emitting it bare. Resolve against the
-        # allowlist BEFORE the blocked-domain and allowlist checks below, so
-        # both gates -- and the handler dispatch further down -- see the
-        # real tool the agent meant, instead of bouncing a call that would
-        # have reached the sandbox under its canonical name.
+        if not isinstance(tool_name, str) or not tool_name.strip():
+            return {
+                "status": "error",
+                "message": f"Invalid tool_name: expected non-empty string, got {type(tool_name).__name__}.",
+            }
+        if domain is not None and not isinstance(domain, str):
+            return {
+                "status": "error",
+                "message": f"Invalid domain: expected string, got {type(domain).__name__}.",
+            }
+        norm_domain = _normalize_domain(domain)
+
         normalized_tool_name = normalize_identifier(tool_name, TOOL_ALLOWLIST, cutoff=0.75)
         if normalized_tool_name:
             tool_name = normalized_tool_name
 
-        blocked = BLOCKED_TOOLS_BY_DOMAIN.get(domain, set())
+        blocked = BLOCKED_TOOLS_BY_DOMAIN.get(norm_domain, set())
         if tool_name in blocked:
             return {
                 "status": "error",
@@ -884,16 +1010,10 @@ class ToolRegistry:
                 ),
             }
 
-        logger.info(f"Concurrently executing tool '{tool_name}' for domain '{domain}'.")
+        logger.info(f"Concurrently executing tool '{tool_name}' for domain '{norm_domain}'.")
         try:
             if tool_name not in TOOL_ALLOWLIST:
-                # normalize_identifier above already tried (and failed) to
-                # resolve this confidently at cutoff=0.75. Still surface the
-                # closest allowlist entry here, uncapped, purely as a "did
-                # you mean" hint -- so the agent has something concrete to
-                # self-correct toward on its next attempt, instead of only
-                # a flat list of every valid tool name.
-                folded_allowlist = {t.casefold(): t for t in TOOL_ALLOWLIST}
+                folded_allowlist = {t.casefold(): t for t in ADVERTISED_TOOLS}
                 nearest = difflib.get_close_matches(
                     str(tool_name).casefold(), list(folded_allowlist.keys()), n=1, cutoff=0.0
                 )
@@ -902,7 +1022,7 @@ class ToolRegistry:
                     "status": "error",
                     "message": (
                         f"Tool '{tool_name}' not found. Available tools: "
-                        f"{', '.join(TOOL_ALLOWLIST)}.{hint}"
+                        f"{', '.join(ADVERTISED_TOOLS)}.{hint}"
                     ),
                 }
 
@@ -916,34 +1036,11 @@ class ToolRegistry:
                 }
 
             handler = getattr(ToolRegistry, tool_name)
-
-            # Work on a copy: args is the caller's live event payload (e.g.
-            # orchestrator's event.payload["args"]), and the domain/agent_id
-            # injection below must not mutate it out from under the caller.
             args = dict(args)
 
-            # FIX: a wrong/misspelled argument name used to fall through as a
-            # plain kwarg to handler(**args), raising a TypeError that the
-            # broad except below swallowed into an opaque "Tool execution
-            # crashed" message -- indistinguishable from a real internal
-            # failure. Given the role/task-name garbling already seen from
-            # agents, a wrong key is the common case, not the exception, so
-            # it gets its own clean, actionable message instead.
-            allowed_params = set(inspect.signature(handler).parameters)
-
-            # INJECTED_PARAMS are supplied by the caller (orchestrator), not
-            # by the agent: "domain" comes from the colony's problem spec
-            # (it gates BLOCKED_TOOLS_BY_DOMAIN above and scales the sandbox
-            # timeout) and "agent_id" comes from the requesting event's
-            # sender. They're excluded from the "valid arguments" hint so
-            # the model isn't invited to pass them, and force-overwritten
-            # below so it can't.
+            sig = inspect.signature(handler)
+            allowed_params = set(sig.parameters)
             agent_settable = allowed_params - INJECTED_PARAMS
-            # Note: unknown_keys is measured against the FULL signature, not
-            # agent_settable -- an agent that does pass domain/agent_id gets
-            # the value silently overwritten below (and logged), which is
-            # more useful than a hard error on an argument it shouldn't have
-            # been thinking about in the first place.
             unknown_keys = set(args) - allowed_params
             if unknown_keys:
                 return {
@@ -951,6 +1048,22 @@ class ToolRegistry:
                     "message": (
                         f"Tool '{tool_name}' does not accept argument(s): "
                         f"{', '.join(sorted(unknown_keys))}. Valid arguments: "
+                        f"{', '.join(sorted(agent_settable))}."
+                    ),
+                }
+
+            missing = [
+                p_name for p_name, p in sig.parameters.items()
+                if p_name not in INJECTED_PARAMS
+                and p.default is inspect.Parameter.empty
+                and p_name not in args
+            ]
+            if missing:
+                return {
+                    "status": "error",
+                    "message": (
+                        f"Tool '{tool_name}' missing required argument(s): "
+                        f"{', '.join(sorted(missing))}. Valid arguments: "
                         f"{', '.join(sorted(agent_settable))}."
                     ),
                 }
@@ -1008,20 +1121,138 @@ class ToolRegistry:
         return cleaned, seed_value
 
     @staticmethod
-    def _stop_sandbox_process(process, force: bool = False) -> None:
-        """Stop a sandboxed subprocess.
+    def _win32_kernel32():
+        import ctypes
+        from ctypes import wintypes
+        k32 = ctypes.windll.kernel32
+        if not getattr(k32, "_hive_configured", False):
+            k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+            k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+            k32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.c_void_p]
+            k32.Process32FirstW.restype = wintypes.BOOL
+            k32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.c_void_p]
+            k32.Process32NextW.restype = wintypes.BOOL
+            k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+            k32.CreateJobObjectW.restype = wintypes.HANDLE
+            k32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+            k32.SetInformationJobObject.restype = wintypes.BOOL
+            k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+            k32.AssignProcessToJobObject.restype = wintypes.BOOL
+            k32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+            k32.TerminateJobObject.restype = wintypes.BOOL
+            k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            k32.OpenProcess.restype = wintypes.HANDLE
+            k32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+            k32.TerminateProcess.restype = wintypes.BOOL
+            k32.CloseHandle.argtypes = [wintypes.HANDLE]
+            k32.CloseHandle.restype = wintypes.BOOL
+            k32._hive_configured = True
+        return k32
 
-        POSIX: signals the whole process group (SIGTERM, or SIGKILL when
-        force=True) so any child the sandbox managed to spawn cannot
-        outlive its parent. Windows (T20): taskkill /T /F terminates the
-        whole process tree -- bare terminate()/kill() both reduce to
-        TerminateProcess on the direct process only, orphaning any child
-        that slipped past the in-process spawn gate (the gate is
-        Python-level patching; the OS-level backend is Phase F, so the
-        tree-kill is the actual guarantee). Missing/racy targets
-        (ProcessLookupError and friends) are swallowed; the caller's
-        bounded reap handles stragglers.
-        """
+    @staticmethod
+    def _win32_descendant_pids(root_pid: int) -> list:
+        """Walk Win32 process snapshot and return descendant PIDs in children-first order."""
+        import ctypes
+        from ctypes import wintypes
+
+        class _PROCESSENTRY32W(ctypes.Structure):
+            _fields_ = [
+                ("dwSize", wintypes.DWORD),
+                ("cntUsage", wintypes.DWORD),
+                ("th32ProcessID", wintypes.DWORD),
+                ("th32DefaultHeapID", ctypes.POINTER(ctypes.c_ulong)),
+                ("th32ModuleID", wintypes.DWORD),
+                ("cntThreads", wintypes.DWORD),
+                ("th32ParentProcessID", wintypes.DWORD),
+                ("pcPriClassBase", ctypes.c_long),
+                ("dwFlags", wintypes.DWORD),
+                ("szExeFile", wintypes.WCHAR * 260),
+            ]
+
+        k32 = ToolRegistry._win32_kernel32()
+        snap = k32.CreateToolhelp32Snapshot(0x00000002, 0)  # TH32CS_SNAPPROCESS
+        if snap == wintypes.HANDLE(-1).value or not snap:
+            return []
+        children_map = {}
+        try:
+            pe = _PROCESSENTRY32W()
+            pe.dwSize = ctypes.sizeof(_PROCESSENTRY32W)
+            ok = k32.Process32FirstW(snap, ctypes.byref(pe))
+            while ok:
+                children_map.setdefault(int(pe.th32ParentProcessID), []).append(int(pe.th32ProcessID))
+                ok = k32.Process32NextW(snap, ctypes.byref(pe))
+        finally:
+            k32.CloseHandle(snap)
+
+        order = []
+        stack = list(children_map.get(int(root_pid), ()))
+        seen = {int(root_pid)}
+        while stack:
+            pid = stack.pop()
+            if pid in seen:
+                continue
+            seen.add(pid)
+            order.append(pid)
+            stack.extend(children_map.get(pid, ()))
+        return list(reversed(order))
+
+    @staticmethod
+    def _win32_attach_job(process) -> None:
+        """Attach a Win32 Job Object with KILL_ON_JOB_CLOSE so child trees die together."""
+        import ctypes
+        from ctypes import wintypes
+
+        class _JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+            _fields_ = [
+                ("PerProcessUserTimeLimit", ctypes.c_int64),
+                ("PerJobUserTimeLimit", ctypes.c_int64),
+                ("LimitFlags", wintypes.DWORD),
+                ("MinimumWorkingSetSize", ctypes.c_size_t),
+                ("MaximumWorkingSetSize", ctypes.c_size_t),
+                ("ActiveProcessLimit", wintypes.DWORD),
+                ("Affinity", ctypes.c_size_t),
+                ("PriorityClass", wintypes.DWORD),
+                ("SchedulingClass", wintypes.DWORD),
+            ]
+
+        class _IO_COUNTERS(ctypes.Structure):
+            _fields_ = [
+                ("ReadOperationCount", ctypes.c_uint64),
+                ("WriteOperationCount", ctypes.c_uint64),
+                ("OtherOperationCount", ctypes.c_uint64),
+                ("ReadTransferCount", ctypes.c_uint64),
+                ("WriteTransferCount", ctypes.c_uint64),
+                ("OtherTransferCount", ctypes.c_uint64),
+            ]
+
+        class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+            _fields_ = [
+                ("BasicLimitInformation", _JOBOBJECT_BASIC_LIMIT_INFORMATION),
+                ("IoInfo", _IO_COUNTERS),
+                ("ProcessMemoryLimit", ctypes.c_size_t),
+                ("JobMemoryLimit", ctypes.c_size_t),
+                ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                ("PeakJobMemoryUsed", ctypes.c_size_t),
+            ]
+
+        try:
+            k32 = ToolRegistry._win32_kernel32()
+            job = k32.CreateJobObjectW(None, None)
+            if not job:
+                return
+            info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+            info.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            ok = k32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info))
+            if ok and k32.AssignProcessToJobObject(job, int(process._handle)):
+                process._hive_job_handle = job
+            else:
+                k32.CloseHandle(job)
+        except Exception:
+            pass
+
+    @staticmethod
+    def _stop_sandbox_process(process, force: bool = False) -> None:
+        """Stop a sandboxed subprocess tree cleanly on POSIX and Windows."""
         if hasattr(os, "killpg") and hasattr(os, "getpgid"):
             try:
                 os.killpg(
@@ -1031,23 +1262,56 @@ class ToolRegistry:
             except OSError:
                 pass
         elif sys.platform == "win32":
-            # Windows has no process groups or POSIX signals, so the
-            # force flag is meaningless there (terminate() and kill()
-            # are both TerminateProcess). taskkill /T /F kills the
-            # process and every descendant regardless of force; a
-            # nonzero exit just means the target already exited.
-            # CREATE_NO_WINDOW prevents a console window flashing up on
-            # GUI hosts.
-            subprocess.run(
-                ["taskkill", "/PID", str(process.pid), "/T", "/F"],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                creationflags=(
-                    subprocess.CREATE_NO_WINDOW
-                    if hasattr(subprocess, "CREATE_NO_WINDOW")
-                    else 0
-                ),
-            )
+            k32 = ToolRegistry._win32_kernel32()
+            job = getattr(process, "_hive_job_handle", None)
+            terminated_job = False
+            if job:
+                try:
+                    terminated_job = bool(k32.TerminateJobObject(job, 1))
+                    k32.CloseHandle(job)
+                except Exception:
+                    pass
+                process._hive_job_handle = None
+            if terminated_job and process.poll() is not None:
+                return
+
+            descendants = []
+            try:
+                descendants = ToolRegistry._win32_descendant_pids(process.pid)
+            except Exception:
+                pass
+
+            try:
+                subprocess.run(
+                    ["taskkill", "/PID", str(process.pid), "/T", "/F"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=5,
+                    creationflags=(
+                        subprocess.CREATE_NO_WINDOW
+                        if hasattr(subprocess, "CREATE_NO_WINDOW")
+                        else 0
+                    ),
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+
+            try:
+                for pid in descendants:
+                    h = k32.OpenProcess(0x0001, False, int(pid))  # PROCESS_TERMINATE
+                    if h:
+                        try:
+                            k32.TerminateProcess(h, 1)
+                        finally:
+                            k32.CloseHandle(h)
+            except Exception:
+                pass
+
+            try:
+                if process.poll() is None:
+                    process.kill()
+            except OSError:
+                pass
         elif force:
             process.kill()
         else:
@@ -1055,13 +1319,7 @@ class ToolRegistry:
 
     @staticmethod
     def _reap_sandbox_process(process) -> None:
-        """Bounded reap so a stopped sandbox cannot zombie or linger.
-
-        SIGTERM can be ignored by hostile script code (the RLIMIT_CPU
-        backstop from T18 eventually kills CPU burners, but the reap
-        window here is bounded regardless): escalate to SIGKILL after a
-        short grace period.
-        """
+        """Bounded reap so a stopped sandbox cannot zombie or linger."""
         try:
             process.wait(timeout=3)
         except subprocess.TimeoutExpired:
@@ -1077,30 +1335,17 @@ class ToolRegistry:
         domain: str = "General Discourse",
         timeout: int = 15,
     ) -> Dict[str, Any]:
-        """
-        Runs the python script inside a secure, insulated temp-folder (Edge Case 1).
-        Enforces runtime process group terminations for runaway threads.
+        """Runs the python script inside an isolated temp sandbox directory."""
+        norm_domain = _normalize_domain(domain)
+        if "run_code" in BLOCKED_TOOLS_BY_DOMAIN.get(norm_domain, set()):
+            return {
+                "status": "error",
+                "message": (
+                    f"Tool 'run_code' is not permitted in domain '{domain}' "
+                    f"for compliance and security reasons."
+                ),
+            }
 
-        FIX (timeout clamp): timeout used to flow straight into
-        process.communicate(timeout=...) with zero validation. A negative
-        value raised a confusing ValueError deep inside subprocess, and a
-        huge value (10**6, 10**9, ...) multiplied by the domain scale
-        produced an effectively unbounded wall-clock budget -- one runaway
-        script ran for ~11 days before being killed externally. timeout is
-        now coerced and range-checked via _validate_int_arg to
-        [1, MAX_BASE_TIMEOUT]; negative or absurd values are rejected as
-        tool errors instead of being honored, and effective_timeout is
-        recomputed from the clamped value before the domain scale applies.
-
-        FIX (T18/T19): every sandbox now runs under the common RLIMIT
-        preamble -- 1 GB RLIMIT_AS (memory bombs die with MemoryError
-        instead of OOM-killing the host) and RLIMIT_CPU at 2x
-        effective_timeout (kernel backstop for SIGTERM-ignoring CPU
-        burners) -- and stdout/stderr capture is capped at
-        MAX_CAPTURE_BYTES per stream via reader threads, killing the
-        sandbox with reason "output_overflow" instead of buffering
-        unbounded output into host memory.
-        """
         try:
             timeout = _validate_int_arg(
                 "timeout", timeout, 1, MAX_BASE_TIMEOUT, 15
@@ -1108,35 +1353,62 @@ class ToolRegistry:
         except ValueError as e:
             return {"status": "error", "message": str(e)}
 
-        scale = DOMAIN_TIMEOUT_SCALE.get(domain, 1.0)
+        scale = DOMAIN_TIMEOUT_SCALE.get(norm_domain, 1.0)
         effective_timeout = int(timeout * scale)
 
         sanitized_script, preamble_line_count = CodeSandboxManager.assemble_script(
-            code_string, domain, effective_timeout
+            code_string, norm_domain, effective_timeout
         )
 
-        with tempfile.TemporaryDirectory() as temp_sandbox_dir:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp_sandbox_dir:
+            fixture_root = SANDBOX_FIXTURE_ROOT
+            if fixture_root and os.path.isdir(fixture_root):
+                for walk_root, dirnames, filenames in os.walk(fixture_root):
+                    dirnames[:] = [
+                        d for d in dirnames
+                        if not os.path.islink(os.path.join(walk_root, d)) and d != "artifacts"
+                    ]
+                    rel_dir = os.path.relpath(walk_root, fixture_root)
+                    for fname in filenames:
+                        src_f = os.path.join(walk_root, fname)
+                        if os.path.islink(src_f):
+                            continue
+                        dst_dir = (
+                            temp_sandbox_dir if rel_dir == "."
+                            else os.path.join(temp_sandbox_dir, rel_dir)
+                        )
+                        os.makedirs(dst_dir, exist_ok=True)
+                        shutil.copy2(src_f, os.path.join(dst_dir, fname))
+
             temp_file_path = os.path.join(temp_sandbox_dir, "sandbox_executor.py")
 
-            # BUG (Windows encoding): no encoding was specified here, so
-            # this fell back to the platform default (cp1252 on Windows).
-            # The gating preambles above use box-drawing characters
-            # ("──") in their comments, which cp1252 cannot encode --
-            # every run_code call raised UnicodeEncodeError before the
-            # sandbox ever executed, on Windows specifically. Force utf-8
-            # to match how the subprocess's stdout/stderr are decoded
-            # below.
             with open(temp_file_path, "w", encoding="utf-8") as f:
                 f.write(sanitized_script)
+
+            run_env = dict(SANDBOX_ENV)
+            run_env["TEMP"] = temp_sandbox_dir
+            run_env["TMP"] = temp_sandbox_dir
+            run_env["TMPDIR"] = temp_sandbox_dir
+            run_env["OPENBLAS_NUM_THREADS"] = "1"
+            run_env["OMP_NUM_THREADS"] = "1"
+            run_env["MKL_NUM_THREADS"] = "1"
+            run_env["NUMEXPR_NUM_THREADS"] = "1"
+
+            popen_kwargs: Dict[str, Any] = {
+                "stdout": subprocess.PIPE,
+                "stderr": subprocess.PIPE,
+                "cwd": temp_sandbox_dir,
+                "env": run_env,
+            }
+            if sys.platform != "win32":
+                popen_kwargs["start_new_session"] = True
+            elif hasattr(subprocess, "CREATE_NO_WINDOW"):
+                popen_kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
 
             try:
                 process = subprocess.Popen(
                     [sys.executable, temp_file_path],
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    cwd=temp_sandbox_dir,
-                    env=SANDBOX_ENV,
-                    preexec_fn=os.setsid if hasattr(os, "setsid") else None,
+                    **popen_kwargs,
                 )
             except Exception as e:
                 return {
@@ -1145,14 +1417,9 @@ class ToolRegistry:
                     "message": f"Sandbox failed to execute: {str(e)}",
                 }
 
-            # T19: capped capture. communicate() cannot cap output -- a
-            # runaway print loop would stream unbounded bytes into host
-            # memory and the orchestrator's context. Reader threads pull
-            # binary chunks off each pipe and trip an overflow event the
-            # moment a stream exceeds MAX_CAPTURE_BYTES; the wait loop
-            # below then kills the sandbox. Binary chunk reads (not text
-            # readline) so a giant single-line dump is detected promptly
-            # instead of blocking forever waiting for a newline.
+            if sys.platform == "win32":
+                ToolRegistry._win32_attach_job(process)
+
             overflow_event = threading.Event()
             stdout_chunks: list = []
             stderr_chunks: list = []
@@ -1189,30 +1456,44 @@ class ToolRegistry:
             t_out.start()
             t_err.start()
 
-            deadline = time.monotonic() + effective_timeout
             timed_out = False
-            while process.poll() is None:
-                if overflow_event.is_set():
-                    break
-                if time.monotonic() >= deadline:
-                    timed_out = True
-                    break
-                time.sleep(0.05)
+            try:
+                deadline = time.monotonic() + effective_timeout
+                while process.poll() is None:
+                    if overflow_event.is_set():
+                        break
+                    if time.monotonic() >= deadline:
+                        timed_out = True
+                        break
+                    time.sleep(0.05)
 
-            # Stop only if still alive; a self-exited process is reaped by
-            # wait() below. Overflow gets SIGKILL immediately (the stream
-            # is misbehaving and there is no CPU-time backstop for it);
-            # timeout gets SIGTERM with _reap_sandbox_process escalating.
-            if process.poll() is None:
-                ToolRegistry._stop_sandbox_process(
-                    process, force=overflow_event.is_set()
-                )
-                ToolRegistry._reap_sandbox_process(process)
-            else:
-                process.wait(timeout=5)
-
-            t_out.join(timeout=5)
-            t_err.join(timeout=5)
+                if process.poll() is None:
+                    ToolRegistry._stop_sandbox_process(
+                        process, force=overflow_event.is_set()
+                    )
+                    ToolRegistry._reap_sandbox_process(process)
+                else:
+                    try:
+                        process.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        ToolRegistry._stop_sandbox_process(process, force=True)
+                        ToolRegistry._reap_sandbox_process(process)
+            finally:
+                t_out.join(timeout=5)
+                t_err.join(timeout=5)
+                for pipe in (process.stdout, process.stderr):
+                    if pipe is not None:
+                        try:
+                            pipe.close()
+                        except OSError:
+                            pass
+                job = getattr(process, "_hive_job_handle", None)
+                if job:
+                    try:
+                        ToolRegistry._win32_kernel32().CloseHandle(job)
+                    except Exception:
+                        pass
+                    process._hive_job_handle = None
 
             if overflow_event.is_set():
                 return {
@@ -1306,11 +1587,17 @@ class ToolRegistry:
                 "status": "error",
                 "message": f"Target file '{filepath}' does not exist on disk.",
             }
+        if not os.path.isfile(resolved):
+            return {
+                "status": "error",
+                "message": f"Read rejected: '{filepath}' is not a regular file.",
+            }
 
         try:
             file_size = os.path.getsize(resolved)
-            with open(resolved, 'r', encoding='utf-8', errors='ignore') as f:
-                content = f.read(max_bytes)
+            with open(resolved, "rb") as f:
+                raw = f.read(max_bytes)
+            content = raw.decode("utf-8", errors="ignore")
 
             if file_size > max_bytes:
                 return {
@@ -1321,13 +1608,19 @@ class ToolRegistry:
                         "Downstream verification required."
                     ),
                     "total_bytes": file_size,
-                    "read_bytes": len(content),
+                    "read_bytes": len(raw),
                     "data": content,
                 }
 
             return {"status": "success", "total_bytes": file_size, "data": content}
         except Exception as e:
             return {"status": "error", "message": f"IO Error reading target path: {str(e)}"}
+
+    _WINDOWS_RESERVED_DEVICES = frozenset({
+        "CON", "PRN", "AUX", "NUL",
+        *(f"COM{i}" for i in range(1, 10)),
+        *(f"LPT{i}" for i in range(1, 10)),
+    })
 
     @staticmethod
     def write_file(filepath: str, content: str, agent_id: str = None) -> Dict[str, Any]:
@@ -1361,6 +1654,8 @@ class ToolRegistry:
         is also reachable directly (e.g. from tests) without going through
         execute().
         """
+        if not isinstance(filepath, str) or not filepath.strip():
+            return {"status": "error", "message": "Write rejected: 'filepath' must be a non-empty string."}
         if not isinstance(content, str):
             return {
                 "status": "error",
@@ -1387,7 +1682,8 @@ class ToolRegistry:
         if not agent_id:
             agent_id = "anon"
         elif (
-            os.sep in agent_id
+            not isinstance(agent_id, str)
+            or os.sep in agent_id
             or (os.altsep is not None and os.altsep in agent_id)
             or ".." in agent_id
             or not AGENT_ID_RE.fullmatch(agent_id)
@@ -1401,17 +1697,24 @@ class ToolRegistry:
                 ),
             }
 
-        normalized_filename = f"{agent_id}_{os.path.basename(filepath)}"
+        base_name = os.path.basename(filepath)
+        base_stem = base_name.split(".", 1)[0].upper()
+        if (
+            base_name != base_name.strip()
+            or base_name.endswith(".")
+            or not re.fullmatch(r"[A-Za-z0-9._-]+", base_name)
+            or base_name in (".", "..")
+            or ".." in base_name
+            or base_stem in ToolRegistry._WINDOWS_RESERVED_DEVICES
+        ):
+            return {
+                "status": "error",
+                "message": f"Write rejected: unsafe filename {base_name!r}.",
+            }
+
+        normalized_filename = f"{agent_id}_{base_name}"
         safe_path = os.path.join(SAFE_WRITE_ROOT, normalized_filename)
 
-        # VULN (symlink TOCTOU): safe_path is deterministic from
-        # agent_id + basename, and open(path, 'w') follows an existing
-        # symlink rather than truncating it in place. If anything ever
-        # plants a symlink at that exact path ahead of the write, this
-        # jail is bypassed even though the join above can never itself
-        # escape SAFE_WRITE_ROOT. Refuse to write through a pre-existing
-        # symlink -- legitimate use never needs one here, since every
-        # write is a fresh, fully-namespaced destination.
         if os.path.islink(safe_path):
             return {
                 "status": "error",
@@ -1419,8 +1722,14 @@ class ToolRegistry:
             }
 
         try:
-            with open(safe_path, 'w', encoding='utf-8') as f:
-                f.write(content)
+            nofollow = getattr(os, "O_NOFOLLOW", 0)
+            if nofollow:
+                fd = os.open(safe_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | nofollow, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    f.write(content)
+            else:
+                with open(safe_path, "w", encoding="utf-8") as f:
+                    f.write(content)
             return {
                 "status": "success",
                 "message": f"File '{normalized_filename}' written successfully.",
@@ -1432,26 +1741,10 @@ class ToolRegistry:
     @staticmethod
     def verify_math(expression: str, mode: str = "computational", domain: str = "General Discourse") -> Dict[str, Any]:
         """Bifurcated math checking that returns structured analysis instead of
-        hallucinating logic.
+        hallucinating logic."""
+        if not isinstance(expression, str) or not expression.strip():
+            return {"status": "error", "message": "Mathematical evaluation fault: expression must be a non-empty string."}
 
-        FIX (sandbox-escape gap): sympy.sympify() internally relies on an
-        eval()-based parser that is NOT fully locked down -- there is prior
-        CVE history of sympify enabling arbitrary code execution via
-        crafted input (e.g. constructs reaching __import__ or abusing
-        Symbol/Function construction). This previously ran directly in the
-        orchestrator's own process with none of run_code's protections --
-        no network gating, no process gating, no subprocess boundary, no
-        temp-directory isolation. An agent (or a garbled/adversarially-
-        influenced prompt) supplying a crafted `expression` had a plausible
-        path to code execution in the HOST process, not a sandboxed one.
-
-        Now routes actual evaluation through the same CodeSandboxManager-
-        wrapped subprocess run_code already uses, rather than trying to
-        harden sympify() in place (evaluate=False alone doesn't fully close
-        this -- SymPy's parser can still trigger constructor side effects).
-        Cost is a subprocess round-trip instead of an in-process call;
-        acceptable given the alternative is an unsandboxed eval path.
-        """
         if mode == "computational":
             # PATCH 54: sympify() rejects "=", so "2+2=4" or "x**2 - 4 = 0" --
             # the most natural thing to hand a verifier -- used to fail. The
@@ -1503,6 +1796,8 @@ class ToolRegistry:
                 "                _msg = f'FALSE: the sides differ by exactly {_d}'\n"
                 "            else:\n"
                 "                _tol = 1e-9 * max(abs(_L), abs(_R))\n"
+                "                if _d.has(sympy.Float) and not (sympy.sympify(_lhs, evaluate=False).is_Number and sympy.sympify(_rhs, evaluate=False).is_Number):\n"
+                "                    _tol = max(_tol, sympy.Float('1e-12'))\n"
                 "                if abs(_n) <= _tol:\n"
                 "                    _msg = ('TRUE: both sides are equal to within 1e-9 relative; '\n"
                 "                            'sympy could not prove it exactly')\n"
@@ -1620,16 +1915,16 @@ class ToolRegistry:
             }
 
         EXT_READERS = {
-            ".csv":     pd.read_csv,
-            ".parquet": pd.read_parquet,
-            ".json":    pd.read_json,
-            ".xlsx":    pd.read_excel,
-            ".xls":     pd.read_excel,
+            ".csv":     "pd.read_csv",
+            ".parquet": "pd.read_parquet",
+            ".json":    "pd.read_json",
+            ".xlsx":    "pd.read_excel",
+            ".xls":     "pd.read_excel",
         }
 
         ext = os.path.splitext(resolved)[1].lower()
-        reader = EXT_READERS.get(ext)
-        if not reader:
+        reader_call = EXT_READERS.get(ext)
+        if not reader_call:
             return {
                 "status": "error",
                 "message": (
@@ -1638,83 +1933,61 @@ class ToolRegistry:
                 ),
             }
 
+        if action not in ("summary", "query"):
+            return {"status": "error", "message": f"Unknown query task: {action}"}
+        if action == "query" and (not isinstance(query, str) or not query.strip()):
+            return {
+                "status": "error",
+                "message": "Must provide a logical pandas dataframe query string.",
+            }
+
+        marker = f"__HIVE_DF_{secrets.token_hex(8)}__:"
         if action == "summary":
-            try:
-                df = reader(resolved)
-                summary_info = {
-                    "shape": df.shape,
-                    "columns": list(df.columns),
-                    "types": {col: str(t) for col, t in df.dtypes.items()},
-                    "head": df.head(3).to_dict(orient="records"),
-                }
-                return {"status": "success", "data": summary_info}
-            except Exception as e:
-                return {"status": "error", "message": f"Pandas operation exception: {str(e)}"}
-
-        elif action == "query":
-            if not query:
-                return {
-                    "status": "error",
-                    "message": "Must provide a logical pandas dataframe query string.",
-                }
-
-            # T16: the query string is NEVER evaluated on the host. It is
-            # embedded (repr-quoted) into a sandbox script that loads the
-            # already-jailed, already-size-gated file and runs
-            # DataFrame.query inside the same gated subprocess run_code
-            # uses -- network/process/module gates apply, exactly like
-            # verify_math. The subprocess prints a single marker-prefixed
-            # JSON payload line that the host parses back. No engine
-            # fallback is attempted on the host: whatever the sandbox's
-            # pandas engine does with the string stays in the sandbox.
-            reader_call = {
-                ".csv":     "pd.read_csv",
-                ".parquet": "pd.read_parquet",
-                ".json":    "pd.read_json",
-                ".xlsx":    "pd.read_excel",
-                ".xls":     "pd.read_excel",
-            }[ext]
-
-            code_string = (
-                "import json\n"
-                "import pandas as pd\n"
-                f"_frame = {reader_call}({resolved!r})\n"
-                f"_query_expr = {query!r}\n"
-                "_filtered = _frame.query(_query_expr)\n"
+            body = (
+                "_payload = {\n"
+                "    'shape': list(_frame.shape),\n"
+                "    'columns': [str(c) for c in _frame.columns],\n"
+                "    'types': {str(col): str(t) for col, t in _frame.dtypes.items()},\n"
+                "    'head': json.loads(_frame.head(3).to_json(orient='records')),\n"
+                "}\n"
+            )
+        else:
+            body = (
+                f"_filtered = _frame.query({query!r})\n"
                 "_payload = {\n"
                 "    'matched_rows': len(_filtered),\n"
                 "    'head': json.loads(_filtered.head(5).to_json(orient='records')),\n"
                 "}\n"
-                "print('__HIVE_QUERY_RESULT__:' + json.dumps(_payload))\n"
             )
 
-            sandbox_result = ToolRegistry.run_code(code_string, domain=domain, timeout=15)
-            if sandbox_result.get("status") != "success":
-                return {
-                    "status": "error",
-                    "message": (
-                        f"Query execution fault: "
-                        f"{sandbox_result.get('message', 'unknown error')}"
-                    ),
-                }
-
-            marker = "__HIVE_QUERY_RESULT__:"
-            stdout = sandbox_result.get("data", "")
-            for line in stdout.splitlines():
-                if line.startswith(marker):
-                    try:
-                        payload = json.loads(line[len(marker):].strip())
-                    except (json.JSONDecodeError, TypeError):
-                        return {
-                            "status": "error",
-                            "message": "Query execution produced an undecodable result payload.",
-                        }
-                    return {"status": "success", "data": payload}
-
+        code_string = (
+            "import json\n"
+            "import pandas as pd\n"
+            f"_frame = {reader_call}({resolved!r})\n"
+            f"{body}"
+            f"print({marker!r} + json.dumps(_payload))\n"
+        )
+        sandbox_result = ToolRegistry.run_code(code_string, domain=domain, timeout=15)
+        if sandbox_result.get("status") != "success":
+            err_prefix = "Pandas operation exception" if action == "summary" else "Query execution fault"
             return {
                 "status": "error",
-                "message": "Query execution finished without producing a result payload.",
+                "message": f"{err_prefix}: {sandbox_result.get('message', 'unknown error')}",
             }
 
-        else:
-            return {"status": "error", "message": f"Unknown query task: {action}"}
+        for line in sandbox_result.get("data", "").splitlines():
+            if line.startswith(marker):
+                try:
+                    payload = json.loads(line[len(marker):].strip())
+                except (json.JSONDecodeError, TypeError):
+                    break
+                if action == "summary":
+                    payload["shape"] = tuple(payload["shape"])
+                return {"status": "success", "data": payload}
+
+        msg = (
+            "Pandas summary failed to produce a decodable payload."
+            if action == "summary"
+            else "Query execution finished without producing a result payload."
+        )
+        return {"status": "error", "message": msg}

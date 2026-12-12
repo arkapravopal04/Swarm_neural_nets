@@ -31,7 +31,9 @@ verdict regex.
 import gc
 import os
 import random
-import subprocess
+
+os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
+os.environ.setdefault("HUGGINGFACE_HUB_DISABLE_UPDATE_CHECK", "1")
 
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
@@ -49,27 +51,57 @@ from memory_state import MemoryStore
 from synthesizer import Synthesizer
 from orchestrator import Orchestrator
 
-os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
-os.environ.setdefault("HUGGINGFACE_HUB_DISABLE_UPDATE_CHECK", "1")
-
 MODEL_NAME = "Qwen/Qwen3-4B"
-BASE_REVISION = os.environ.get("HIVE_BASE_REVISION") or None
 
 
-def _check_serving_profile(adapter_path, tokeniser):
-    """S7: an adapter trained for v2 ships serving.json. Say so plainly when
-    this run serves it differently from how it was trained."""
+def _base_revision_from_env():
+    raw = os.environ.get("HIVE_BASE_REVISION", "")
+    cleaned = raw.strip()
+    return cleaned or None
+
+
+def _adapter_path_from_env():
+    default_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "adapter")
+    raw = os.environ.get("HIVE_ADAPTER_PATH")
+    if raw is None:
+        return default_path
+    cleaned = raw.strip()
+    return cleaned or default_path
+
+
+BASE_REVISION = _base_revision_from_env()
+
+
+def _load_serving_profile(adapter_path):
     path = os.path.join(adapter_path, "serving.json")
     if not os.path.exists(path):
-        return
+        return None
     import json
-    with open(path, encoding="utf-8") as f:
-        prof = json.load(f)
+    try:
+        with open(path, encoding="utf-8") as f:
+            prof = json.load(f)
+    except (OSError, ValueError) as exc:
+        print(f"[SERVING] WARNING: failed to read {path}: {exc}")
+        return None
+    if not isinstance(prof, dict):
+        print(f"[SERVING] WARNING: ignoring non-object serving profile at {path}")
+        return None
+    return prof
+
+
+def _check_serving_profile(adapter_path, tokeniser, base_revision=None, prof=None):
+    """S7: an adapter trained for v2 ships serving.json. Say so plainly when
+    this run serves it differently from how it was trained."""
+    if prof is None:
+        prof = _load_serving_profile(adapter_path)
+    if not prof:
+        return
+    rev = _base_revision_from_env() if base_revision is None else base_revision
     if (prof.get("HIVE_SERVING") == "v2") != serving.is_v2():
         print(f"[SERVING] WARNING: adapter was trained for HIVE_SERVING={prof.get('HIVE_SERVING')}, "
               f"this run serves {'v2' if serving.is_v2() else 'legacy'}.")
-    if prof.get("base_revision") != BASE_REVISION:
-        print(f"[SERVING] WARNING: adapter base revision {prof.get('base_revision')} != {BASE_REVISION}.")
+    if prof.get("base_revision") != rev:
+        print(f"[SERVING] WARNING: adapter base revision {prof.get('base_revision')} != {rev}.")
     if prof.get("chat_template_sha256") not in (None, serving.chat_template_sha256(tokeniser)):
         print("[SERVING] WARNING: chat template differs from the one the adapter was trained with.")
     here = serving.prompt_builder_hash()
@@ -78,14 +110,10 @@ def _check_serving_profile(adapter_path, tokeniser):
         # not only an edit to a prompt string.
         print(f"[SERVING] NOTE: prompt-builder files hash {here}, the adapter's data was built at "
               f"{prof.get('prompt_builder_hash')}. If a prompt string changed since, re-render and retrain.")
-LOCAL_MODEL_DIR = "/kaggle/working/qwen3-4b-local"
 
 # The LoRA adapter ships in the repo under adapter/. HIVE_ADAPTER_PATH
 # overrides it, e.g. to point at a Kaggle dataset input instead.
-ADAPTER_PATH = os.environ.get(
-    "HIVE_ADAPTER_PATH",
-    os.path.join(os.path.dirname(os.path.abspath(__file__)), "adapter"),
-)
+ADAPTER_PATH = _adapter_path_from_env()
 
 EMBED_MODEL_NAME = "sentence-transformers/all-MiniLM-L6-v2"
 GHOST_PERSIST_PATH = "./hive_memory/ghosts"
@@ -173,68 +201,13 @@ def _report_vram(label: str):
     print(f"[VRAM:{label}] allocated={allocated:.1f}MB reserved={reserved:.1f}MB")
 
 
-def _ensure_local_model(model_name: str, local_dir: str) -> str:
-    """
-    Downloads the base model once to a local directory via the `hf` CLI with
-    Xet explicitly disabled, skipping the download if it's already present.
-    """
-    marker_file = os.path.join(local_dir, "model-00001-of-00003.safetensors")
-    if os.path.exists(local_dir) and os.path.exists(marker_file):
-        print(f"Local model already present at {local_dir}, skipping download.")
-        return local_dir
-
-    print(f"Local model not found at {local_dir}, downloading {model_name} ...")
-    env = os.environ.copy()
-    env["HF_HUB_DISABLE_XET"] = "1"
-    env["HUGGINGFACE_HUB_DISABLE_UPDATE_CHECK"] = "1"
-    result = subprocess.run(
-        ["hf", "download", model_name, "--local-dir", local_dir],
-        input="n\n",
-        capture_output=True,
-        text=True,
-        env=env,
-    )
-    if result.returncode != 0:
-        print("STDOUT:", result.stdout[-2000:])
-        print("STDERR:", result.stderr[-2000:])
-        raise RuntimeError(
-            f"`hf download` failed with exit code {result.returncode} -- "
-            f"see output above."
-        )
-    print(f"Download complete: {local_dir}")
-    return local_dir
-
-
-def build_llm_call_fn(model, tokeniser):
-    """
-    One shared closure for plain-text prompt -> text completions. Used by
-    Judge.deep_critique and Synthesizer.format_output -- neither owns a model
-    instance, both take exactly this (prompt: str) -> str signature.
-
-    FIX: added min_new_tokens=10 (prevents zero-token EOS collapse -- see
-    module docstring) and repetition_penalty (prevents greedy decoding
-    from looping the same sentence once it runs out of real content to
-    synthesize).
-
-    FIX (confirmed via a real run): 1.3 was too aggressive for
-    deep_critique specifically -- its prompt structurally needs the model
-    to write "accept"/"reject" multiple times across a longer critique
-    (especially when self-correcting), and a repetition penalty that
-    strong pushed the model to avoid repeating those exact tokens by
-    breaking the words into oddly-spaced subword fragments instead (e.g.
-    "ac ce pt" instead of "accept") -- which then couldn't match
-    judge.py's verdict-parsing regex at all, silently discarding what may
-    have been the model's actual final determination. Reduced to 1.15,
-    gentle enough to still suppress verbatim sentence-level looping
-    (the original problem) without corrupting short, structurally
-    necessary repeated keywords.
-    """
+def build_llm_call_fn(model, tokeniser, max_new_tokens: int = 300):
     def llm_call_fn(prompt: str) -> str:
         inputs = tokeniser(prompt, return_tensors="pt").to(model.device)
         with torch.no_grad():
             out = model.generate(
                 **inputs,
-                max_new_tokens=300,
+                max_new_tokens=max_new_tokens,
                 min_new_tokens=10,
                 do_sample=True,
                 temperature=0.7,
@@ -251,11 +224,16 @@ def load_model(adapter_path=None):
     """Base model + tokenizer (+ adapter), as this run serves them. Shared by
     build_orchestrator() and hive_kaggle.ipynb so both load the same way.
     An adapter_path of "none" loads no adapter (the base arm)."""
-    adapter_path = adapter_path or ADAPTER_PATH
+    adapter_path = (adapter_path.strip() if isinstance(adapter_path, str) else None) or _adapter_path_from_env()
+    prof = _load_serving_profile(adapter_path) if adapter_path.lower() != "none" else None
+    if not (os.environ.get("HIVE_SERVING") or "").strip() and prof and prof.get("HIVE_SERVING") == "v2":
+        os.environ["HIVE_SERVING"] = "v2"
+        print("[SERVING] HIVE_SERVING unset; adapter serving.json specifies 'v2' -> enabling HIVE_SERVING=v2.")
+    base_rev = _base_revision_from_env()
     # S5: the base revision the adapter was trained on (HIVE_BASE_REVISION);
     # unset loads the hub's current one, as before.
-    rev = {"revision": BASE_REVISION} if BASE_REVISION else {}
-    print(f"Loading model: {MODEL_NAME} {BASE_REVISION or '(latest)'} | serving: "
+    rev = {"revision": base_rev} if base_rev else {}
+    print(f"Loading model: {MODEL_NAME} {base_rev or '(latest)'} | serving: "
           f"{'v2' if serving.is_v2() else 'legacy'} ...")
     tokeniser = AutoTokenizer.from_pretrained(MODEL_NAME, **rev)
     if tokeniser.pad_token_id is None:
@@ -272,7 +250,7 @@ def load_model(adapter_path=None):
     else:
         print(f"Loading LoRA adapter: {adapter_path} ...")
         model = PeftModel.from_pretrained(base_model, adapter_path)
-        _check_serving_profile(adapter_path, tokeniser)
+        _check_serving_profile(adapter_path, tokeniser, base_revision=base_rev, prof=prof)
     model.eval()
 
     if hasattr(model, "hf_device_map"):
@@ -286,14 +264,13 @@ def load_model(adapter_path=None):
 
 
 def build_call_fns(model, tokeniser):
-    """(judge_fn, synth_fn). Legacy: one shared closure, as before. v2: the
-    judge rules greedily with its "VERDICT:" as the assistant's first words;
-    the synthesizer stays sampled; both with the adapter off."""
+    """(judge_fn, synth_fn). Legacy: shared prompt format, synth gets a higher token budget.
+    v2: judge rules greedily with VERDICT: prefill; synthesizer stays sampled; both adapter-off."""
     if serving.is_v2():
         return (serving.call_fn(model, tokeniser, greedy=True, prefill=Judge.VERDICT_PREFILL),
-                serving.call_fn(model, tokeniser))
-    shared = build_llm_call_fn(model, tokeniser)
-    return shared, shared
+                serving.call_fn(model, tokeniser, max_new_tokens=700))
+    return (build_llm_call_fn(model, tokeniser, max_new_tokens=300),
+            build_llm_call_fn(model, tokeniser, max_new_tokens=700))
 
 
 def build_orchestrator() -> Orchestrator:
@@ -339,7 +316,7 @@ def build_orchestrator() -> Orchestrator:
         tokeniser=tokeniser,
         embed_model=shared_embedder,
         budget_override=budget_override,
-        energy_trace_path=os.environ.get(ENERGY_TRACE_ENV, DEFAULT_ENERGY_TRACE) or None,
+        energy_trace_path=os.environ.get(ENERGY_TRACE_ENV, DEFAULT_ENERGY_TRACE).strip() or None,
     )
     return orchestrator
 

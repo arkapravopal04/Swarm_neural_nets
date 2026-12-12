@@ -5,7 +5,8 @@
 torch>=2.1
 transformers>=4.51        # Qwen3 support
 accelerate                # device_map="auto" in main.py
-peft>=0.19                # the adapter was saved with peft 0.19.1
+peft>=0.21.3             # matches adapter/adapter_config.json
+safetensors               # adapter_model.safetensors serialization
 sentence-transformers
 faiss-cpu
 numpy

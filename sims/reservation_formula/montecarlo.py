@@ -23,6 +23,12 @@ MAX_AGENTS = 4
 
 
 def pick(rng, table):
+    for p, _ in table:
+        if p < 0:
+            raise ValueError(f"negative probability in pick table: {p}")
+    total = sum(p for p, _ in table)
+    if total > 1.0 + 1e-9:
+        raise ValueError(f"pick probabilities sum to {total} > 1.0")
     r = rng.random()
     acc = 0.0
     for p, v in table:
@@ -69,8 +75,9 @@ def random_tree(seed, fail_mult=1.0):
         k = pick(rng, [(0.10, 0), (0.25, 1), (0.50, 2), (0.15, 3)])
         kids = [leaf_behaviour(rng, f"Part {i}.{j} of the cleanup plan", fail_mult)
                 for j in range(1, k + 1)]
-        roll = pick(rng, [(0.85, ("promote",)), (0.10 * fail_mult, ("warn", "promote")),
-                          (0.05 * fail_mult, "execute")])
+        mid_fails = [(0.10 * fail_mult, ("warn", "promote")), (0.05 * fail_mult, "execute")]
+        mid_healthy = max(0.0, 1.0 - sum(p for p, _ in mid_fails))
+        roll = pick(rng, [(mid_healthy, ("promote",))] + mid_fails)
         th = pick(rng, [(0.7, 0), (0.3, 1)])
         if roll == "execute":
             att = [Behave("spawn" if k else "report", thinks=th, verdicts=("execute",)),
@@ -78,8 +85,11 @@ def random_tree(seed, fail_mult=1.0):
         else:
             att = [Behave("spawn" if k else "report", thinks=th, verdicts=roll)]
         mids.append(dec_plan(f"Part {i} of the cleanup plan", kids, *att))
-    roll = pick(rng, [(0.80, ("promote",)), (0.12 * fail_mult, ("warn", "promote")),
-                      (0.05 * fail_mult, ("warn", "warn", "promote")), (0.03 * fail_mult, "execute")])
+    root_fails = [(0.12 * fail_mult, ("warn", "promote")),
+                  (0.05 * fail_mult, ("warn", "warn", "promote")),
+                  (0.03 * fail_mult, "execute")]
+    root_healthy = max(0.0, 1.0 - sum(p for p, _ in root_fails))
+    roll = pick(rng, [(root_healthy, ("promote",))] + root_fails)
     if roll == "execute":
         att = [Behave("spawn", verdicts=("execute",)), Behave("spawn")]
     else:
@@ -133,7 +143,7 @@ def cfg(model, q="mean", **over):
 
 def F(model, q="mean", **over):
     P = PARAMS[(model, q)]
-    d = dict(P, sigma=round(P["alpha"] * 0.5, 1), m=2.0, floor=6, provisional="min",
+    d = dict(P, sigma=round(P["alpha"] / 2, 2), m=2.0, floor=6, provisional="min",
              sunk=True, respawn="reserve", dynamic=True, merge="truncate")
     d.update(over)
     return d
@@ -253,7 +263,8 @@ if __name__ == "__main__":
     with Pool(max(1, (os.cpu_count() or 2) - 2)) as pool:
         rows = pool.map(one, jobs, chunksize=20)
     tag = f"{model}_n{n}_f{fail_mult}_{group}"
-    json.dump(rows, open(f"mc_{tag}.json", "w"))
+    with open(f"mc_{tag}.json", "w", encoding="utf-8") as f:
+        json.dump(rows, f)
     S = summarize(rows)
     for metric, fmt, label in (
             ("success", "{:5.0%}", "root completed"),
