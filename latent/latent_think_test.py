@@ -32,6 +32,7 @@ ARMS = [
     "rms_16",
     "rms_32",
     "rms_64",
+    "soft_12",
     "soft_16",
     "soft_32",
     "wa_16",
@@ -72,13 +73,13 @@ def _parse_latent_arm(arm):
     return _LATENT_MODE_MAP[prefix], int(steps_str)
 
 
-def _run_arm(model, tok, item, idx, arm, stop, wa, dev):
+def _run_arm(model, tok, item, idx, arm, stop, wa, dev, max_new=1200):
     if arm == "none":
         prompt = (
             f"<|im_start|>user\n{item['text']}{FINISH}<|im_end|>\n"
             "<|im_start|>assistant\n<think>\n\n</think>\n\n"
         )
-        out_ids, mem = kv.decode(model, None, _encode(tok, prompt, dev), max_new=256, stop_ids=stop)
+        out_ids, mem = kv.decode(model, None, _encode(tok, prompt, dev), max_new=max_new, stop_ids=stop)
         return tok.decode(out_ids, skip_special_tokens=True), mem.slots, None
 
     if arm == "text_cot":
@@ -91,7 +92,7 @@ def _run_arm(model, tok, item, idx, arm, stop, wa, dev):
         if "</think>" not in reply:
             close_text = "\n</think>\n\n"
             more_ids, mem = kv.decode(
-                model, mem, _encode(tok, close_text, dev), max_new=256, stop_ids=stop
+                model, mem, _encode(tok, close_text, dev), max_new=max_new, stop_ids=stop
             )
             reply = reply + close_text + tok.decode(more_ids, skip_special_tokens=True)
         return reply, mem.slots, None
@@ -111,7 +112,7 @@ def _run_arm(model, tok, item, idx, arm, stop, wa, dev):
             "<|im_start|>assistant\n<think>\n\n</think>\n\n"
         )
         out_ids, mem = kv.decode(
-            model, mem, _encode(tok, b_prompt, dev), max_new=256, stop_ids=stop
+            model, mem, _encode(tok, b_prompt, dev), max_new=max_new, stop_ids=stop
         )
         return tok.decode(out_ids, skip_special_tokens=True), mem.slots, stats
 
@@ -134,11 +135,11 @@ def _run_arm(model, tok, item, idx, arm, stop, wa, dev):
         logit_lens_k=ll_k,
     )
     close_ids = _encode(tok, "\n</think>\n\n", dev)
-    out_ids, mem = kv.decode(model, mem, close_ids, max_new=256, stop_ids=stop)
+    out_ids, mem = kv.decode(model, mem, close_ids, max_new=max_new, stop_ids=stop)
     return tok.decode(out_ids, skip_special_tokens=True), mem.slots, stats
 
 
-def run_latent_think_test(model, tok, items, out_dir, arms=None):
+def run_latent_think_test(model, tok, items, out_dir, arms=None, *, max_new=1200, keep_adapter=False):
     arms = list(ARMS) if arms is None else list(arms)
     os.makedirs(out_dir, exist_ok=True)
     dev = next(model.parameters()).device
@@ -149,11 +150,14 @@ def run_latent_think_test(model, tok, items, out_dir, arms=None):
         for arm in arms
     }
 
-    adapter_ctx = (
-        model.disable_adapter()
-        if hasattr(model, "disable_adapter")
-        else contextlib.nullcontext()
-    )
+    if keep_adapter:
+        adapter_ctx = contextlib.nullcontext()
+    else:
+        adapter_ctx = (
+            model.disable_adapter()
+            if hasattr(model, "disable_adapter")
+            else contextlib.nullcontext()
+        )
 
     with adapter_ctx, torch.no_grad():
         if any(a.startswith("wa_") for a in arms):
@@ -167,10 +171,11 @@ def run_latent_think_test(model, tok, items, out_dir, arms=None):
                 if iid in done_by_arm[arm]:
                     continue
                 t0 = time.perf_counter()
-                reply, slots, stats = _run_arm(model, tok, item, idx, arm, stop, wa, dev)
+                reply, slots, stats = _run_arm(model, tok, item, idx, arm, stop, wa, dev, max_new=max_new)
                 dt = time.perf_counter() - t0
 
                 ans, parsed = parse_answer(reply)
+                print(f"[{idx + 1}/{len(items)}] {iid} {arm:<15s} slots={slots:4d} parsed={int(parsed)} {dt:5.1f}s ans={ans[:32]!r}", flush=True)
                 stats_clean = (
                     {k: v for k, v in stats.items() if k != "logit_lens"}
                     if stats is not None
@@ -302,6 +307,7 @@ def _run_smoke():
         "text_cot",
         "raw_16",
         "rms_8",
+        "soft_12",
         "soft_16",
         "wa_16",
         "handoff_rms_32",
@@ -312,7 +318,7 @@ def _run_smoke():
     ]
 
     with tempfile.TemporaryDirectory() as tmpdir:
-        meta = run_latent_think_test(model, tok, items, tmpdir, arms=smoke_arms)
+        meta = run_latent_think_test(model, tok, items, tmpdir, arms=smoke_arms, max_new=16)
         for arm in smoke_arms:
             ans_path = os.path.join(tmpdir, f"answers_{arm}.jsonl")
             assert os.path.isfile(ans_path), f"missing {ans_path}"
