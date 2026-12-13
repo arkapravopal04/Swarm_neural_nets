@@ -199,11 +199,11 @@ def encode(tokenizer, user_text: str, device, prefill: str = ""):
 
 
 def call_fn(model, tokenizer, greedy=False, prefill="", max_new_tokens=300):
-    """The v2 prompt -> text call for the judge (greedy, prefill "VERDICT:")
+    """The v2 prompt -> text call for the judge (greedy, prefill "REASONING:")
     and the synthesizer (sampled): chat template, adapter off, no prompt
     penalty, explicit stops. A prompt ending in `prefill` has it moved out of
-    the user turn into the assistant turn (S9), so the model's first words are
-    the ruling; the judge prepends it to the completion as before."""
+    the user turn into the assistant turn (S9), so the model continues directly
+    from the prefill; the judge prepends it to the completion as before."""
     import torch
 
     def call(prompt: str) -> str:

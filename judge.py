@@ -86,9 +86,12 @@ class Judge:
     lives, not duplicated here).
     """
 
-    # deep_critique's prompt ends with this, so the ruling is the first word
-    # of the completion instead of whatever preamble the model opens with.
+    # Legacy deep_critique's prompt ends with VERDICT_PREFILL.
+    # Under HIVE_SERVING=v2, deep_critique uses REASONING_PREFILL so the model
+    # checks arithmetic and choice consistency BEFORE committing to a verdict
+    # token (preventing zero-CoT greedy verdict-first rationalization).
     VERDICT_PREFILL = "VERDICT:"
+    REASONING_PREFILL = "REASONING:"
 
     # P3 (HIVE_SERVING=v2). The legacy criteria asked about engagement,
     # calibration and topic, never whether the answer is right, so the
@@ -101,7 +104,7 @@ class Judge:
         "says code already checked it. A wrong result, or a figure for the wrong "
         "quantity (for example counting only some of the people), is a reject.\n"
         "- does it answer the subtask that was asked, in the form asked, with no part "
-        "left out?\n"
+        "left out, and does any choice or conclusion match the numbers?\n"
         "- is it on-topic for the subtask, not a tangent or a restatement of the "
         "question?\n"
         # Judge run 1: a right 0.3 was rejected only for "the explanation is
@@ -115,8 +118,11 @@ class Judge:
     # VERDICT line. Markdown bullets/emphasis in front are allowed. The
     # colon is required, so reasoning that merely opens with the word
     # ("Example output lacks units") is kept.
+    _VERDICT_LINE_RE = re.compile(
+        r"^[\s*#>\-_`]*verdict[*_`]*\s*:", re.IGNORECASE
+    )
     _INVENTED_CONTINUATION_RE = re.compile(
-        r"^[\s*#>\-]*(?:example(?:\s*\d+)?\s*:|verdict\s*:)", re.IGNORECASE
+        r"^[\s*#>\-_`]*(?:example(?:\s*\d+)?[*_`]*\s*:|verdict[*_`]*\s*:)", re.IGNORECASE
     )
     _FILLER_MARKER_RE = re.compile(
         r"(?:^|[.!?\n]\s*)(?:Let me know|Want help|Thank you very much|"
@@ -129,24 +135,29 @@ class Judge:
         self.llm_call_fn = llm_call_fn
 
     @classmethod
-    def _cut_invented_continuation(cls, text: str) -> str:
-        """Keep the first line (the prefilled ruling) and the reasoning under
-        it, up to the first invented Example:/VERDICT: line. If line 0 had no
-        ruling yet (model wrote reasoning first), do not cut the first VERDICT
-        line."""
+    def _cut_invented_continuation(cls, text: str, reasoning_first: bool = False) -> str:
+        """Keep the ruling and its reasoning, up to the first invented
+        Example:/VERDICT: line after the ruling. Under reasoning_first (v2),
+        Example: inside REASONING before the VERDICT line is preserved, and
+        only a line-start VERDICT: on line 0 counts as an already-seen ruling
+        (so quoting 'VERDICT: accept' inside line 0 REASONING cannot drop the
+        real VERDICT line below)."""
         lines = text.splitlines()
         if not lines:
             return text
         saw_ruling = bool(re.match(
-            r"\s*verdict\s*:[\s*'\"_`\[\(*]*(?:accept(?:ed)?|reject(?:ed)?)\b",
+            r"^[\s*#>\-_`]*verdict[*_`]*\s*:[\s*'\"_`\[\(*]*(?:accept(?:ed)?|reject(?:ed)?)\b",
             lines[0],
             re.IGNORECASE,
         ))
         for i, line in enumerate(lines[1:], start=1):
             if cls._INVENTED_CONTINUATION_RE.match(line):
-                if not saw_ruling and re.match(r"^\s*[*_`]*verdict[*_`]*\s*:", line, re.IGNORECASE):
-                    saw_ruling = True
-                    continue
+                if not saw_ruling:
+                    if cls._VERDICT_LINE_RE.match(line):
+                        saw_ruling = True
+                        continue
+                    if reasoning_first:
+                        continue
                 return "\n".join(lines[:i]).rstrip()
         return text
 
@@ -358,11 +369,14 @@ class Judge:
         safe_tool_output = _esc_fence(tool_output) if tool_output is not None and tool_output != "" else ""
         safe_tool_code = _esc_fence(tool_code) if tool_code is not None and tool_code != "" else ""
 
+        v2 = serving.is_v2()
+        prefill = self.REASONING_PREFILL if v2 else self.VERDICT_PREFILL
+
         prompt = (
             "You are the judge for an AI agent colony. You will be shown a "
             "subtask and the OUTPUT an agent produced for it, then critique "
             "that output -- and only that output.\n\n"
-            + (self.V2_CRITERIA if serving.is_v2() else
+            + (self.V2_CRITERIA if v2 else
                "Judge specifically on:\n"
                "- did the agent actually engage with the subtask, or quietly "
                "collapse it into something simpler?\n"
@@ -382,7 +396,7 @@ class Judge:
             + f"SUBTASK: {subtask_spec}\n\n"
             + ("RESULTS THIS OUTPUT BUILDS ON (already accepted):\n"
                + "".join(f"- {r}\n" for r in built_on) + "\n"
-               if built_on and serving.is_v2() else "")
+               if built_on and v2 else "")
             + (f"FIGURES TO CHECK: the OUTPUT states {', '.join(loose)}, which "
                "appear neither in the project request, the subtask, nor accepted "
                "results, and are not simple arithmetic on their figures. Reject if "
@@ -408,7 +422,7 @@ class Judge:
                "the figures the request gives. Reject if one is entered wrongly (for "
                "example 3 where the request says 3/5) or the code computes a different "
                "quantity than the subtask asks for.\n\n"
-               if safe_tool_output != "" and safe_tool_code != "" and serving.is_v2() else "")
+               if safe_tool_output != "" and safe_tool_code != "" and v2 else "")
             + "=== BEGIN OUTPUT (verbatim, produced by the agent being judged) ===\n"
             f"{safe_output}\n"
             "=== END OUTPUT ===\n\n"
@@ -416,31 +430,58 @@ class Judge:
             "extend, or add to it -- everything you write from here on is "
             "your own critique, not a continuation of the agent's answer.\n"
             + (f"A code check found: {code_note}.\n" if code_note else "")
-            + "Respond with exactly one verdict line: 'VERDICT: accept' or "
-            "'VERDICT: reject', followed by a brief reasoning.\n"
-            + self.VERDICT_PREFILL
+            + ("First write a brief REASONING (2-4 sentences) checking: (1) every figure and "
+               "arithmetic step against the request, (2) whether any choice or conclusion "
+               "matches that comparison, and (3) whether every part of the subtask is answered. "
+               "If rejecting, state the error in the first sentence.\n"
+               "Then end on a new line with exactly one verdict: 'VERDICT: accept' or "
+               "'VERDICT: reject'.\n"
+               + self.REASONING_PREFILL
+               if v2 else
+               "Respond with exactly one verdict line: 'VERDICT: accept' or "
+               "'VERDICT: reject', followed by a brief reasoning.\n"
+               + self.VERDICT_PREFILL)
         )
 
         completion = self.llm_call_fn(prompt)
-        cleaned_completion = re.sub(
-            r"^(?:[*_`]*verdict[*_`]*\s*:\s*)+",
-            "",
-            str(completion or "").lstrip(),
-            flags=re.IGNORECASE,
-        )
-        response = self._cut_invented_continuation(
-            f"{self.VERDICT_PREFILL} {cleaned_completion}".rstrip()
-        )
+        raw_completion = str(completion or "").lstrip()
+        if v2:
+            cleaned_completion = re.sub(
+                r"^(?:[*_`]*reasoning[*_`]*\s*:\s*)+",
+                "",
+                raw_completion,
+                flags=re.IGNORECASE,
+            )
+            if self._VERDICT_LINE_RE.match(cleaned_completion):
+                assembled = cleaned_completion
+            else:
+                assembled = f"{self.REASONING_PREFILL} {cleaned_completion}".rstrip()
+        else:
+            cleaned_completion = re.sub(
+                r"^(?:[*_`]*verdict[*_`]*\s*:\s*)+",
+                "",
+                raw_completion,
+                flags=re.IGNORECASE,
+            )
+            assembled = f"{self.VERDICT_PREFILL} {cleaned_completion}".rstrip()
+        response = self._cut_invented_continuation(assembled, reasoning_first=v2)
 
         verdict = "reject"  # fail closed: still the default if nothing below matches
         matched = False
 
-        if serving.is_v2():
-            match = re.match(
-                r"\s*verdict\s*:[\s*'\"_`\[\(]*(accept(?:ed)?|reject(?:ed)?)\b",
+        if v2:
+            verdict_matches = list(re.finditer(
+                r"(?:^|\n)[\s*#>\-_`]*verdict[*_`]*\s*:[\s*'\"_`\[\(*]*(accept(?:ed)?|reject(?:ed)?)\b",
                 response,
                 re.IGNORECASE,
-            )
+            ))
+            if not verdict_matches:
+                verdict_matches = list(re.finditer(
+                    r"\bverdict[*_`]*\s*:[\s*'\"_`\[\(*]*(accept(?:ed)?|reject(?:ed)?)\b",
+                    response,
+                    re.IGNORECASE,
+                ))
+            match = verdict_matches[-1] if verdict_matches else None
             verdict = ("accept" if match.group(1).lower().startswith("accept") else "reject") if match else "reject"
             matched = True
 
@@ -478,7 +519,7 @@ class Judge:
         # limited prompt budget. Cut at the first sign-off/conversational
         # marker rather than fixing this via a hard length cap alone -- a
         first_break = response.find("\n")
-        search_from = first_break if first_break != -1 else len(self.VERDICT_PREFILL)
+        search_from = first_break if first_break != -1 else len(prefill)
         while True:
             m_fill = self._FILLER_MARKER_RE.search(response, search_from)
             if m_fill is None:

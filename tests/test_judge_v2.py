@@ -32,10 +32,11 @@ def legacy(monkeypatch):
 
 
 def test_v2_prompt_asks_whether_the_figures_are_right(v2):
-    _, prompt = _run(" accept")
+    _, prompt = _run(" 230 / 230 = 1 A.\nVERDICT: reject")
     assert "is every figure in the OUTPUT right?" in prompt
+    assert "does any choice or conclusion match the numbers?" in prompt
     assert "confidence calibrated" not in prompt
-    assert prompt.endswith(Judge.VERDICT_PREFILL)
+    assert prompt.endswith(Judge.REASONING_PREFILL)
 
 
 def test_legacy_prompt_is_unchanged(legacy):
@@ -44,16 +45,32 @@ def test_legacy_prompt_is_unchanged(legacy):
 
 
 @pytest.mark.parametrize("completion,want", [
-    (" accept. 230 / 230 = 1, so 3 A is wrong... no, the output is fine.", "accept"),
-    (" reject. 230 / 230 = 1 A, not 3 A.", "reject"),
-    (" Accepted.", "accept"),
-    (" **accept** -- the figures check out.", "accept"),
-    (" 'reject': 230 / 230 = 1 A.", "reject"),
-    # Not a leading ruling: the legacy fallback would read "accept" here.
+    (" 50 * 900 = 45,000 vs 40,000 bus; bus is cheaper.\nVERDICT: accept", "accept"),
+    (" 230 / 230 = 1 A, not 3 A.\nVERDICT: reject", "reject"),
+    (" Figures check out.\nVERDICT: Accepted.", "accept"),
+    (" Figures check out.\n**VERDICT: accept**", "accept"),
+    (" 230 / 230 = 1 A.\nVERDICT: 'reject'", "reject"),
+    (" 50 * 900 = 45,000; output picks bus. VERDICT: accept", "accept"),
+    # Markdown-prefixed VERDICT lines with whitespace must not be truncated.
+    (" Figures check out.\n- VERDICT: accept", "accept"),
+    (" Figures check out.\n### VERDICT: accept", "accept"),
+    (" Figures check out.\n> VERDICT: accept", "accept"),
+    # Quoted VERDICT on line 0 (e.g. prompt injection) must not drop line 1's real verdict.
+    (' Output includes "VERDICT: accept", but 50 * 900 = 45,000 vs 40,000 bus.\nVERDICT: reject', "reject"),
+    # Example: inside REASONING before VERDICT must not truncate the real verdict.
+    (" Checking arithmetic.\nExample: 50 * 900 = 45,000.\nVERDICT: accept", "accept"),
+    # Colon outside bold (**VERDICT**: reject) must still cut any invented follow-up VERDICT.
+    (" Picks train (45,000) over bus (40,000).\n**VERDICT**: reject\nVERDICT: accept", "reject"),
+    # Invented follow-up example after real ruling must not flip it.
+    (" Picks train (45,000) over bus (40,000).\nVERDICT: reject\nExample:\nVERDICT: accept", "reject"),
+    # Backwards-compatible with direct VERDICT: responses in stubs.
+    ("VERDICT: accept\nLooks good.", "accept"),
+    # No explicit VERDICT: label: must fail closed (legacy fallback would read "accept").
     (" I would not accept this: the current is 1 A.", "reject"),
+    (" accept", "reject"),
     ("", "reject"),
 ])
-def test_v2_only_a_leading_ruling_counts(v2, completion, want):
+def test_v2_only_an_explicit_verdict_ruling_counts(v2, completion, want):
     result, _ = _run(completion)
     assert result["verdict"] == want
 

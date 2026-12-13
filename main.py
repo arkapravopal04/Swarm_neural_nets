@@ -243,7 +243,7 @@ def load_model(adapter_path=None):
     An adapter_path of "none" loads no adapter (the base arm)."""
     adapter_path = (adapter_path.strip() if isinstance(adapter_path, str) else None) or _adapter_path_from_env()
     _require_adapter_weights(adapter_path)
-    prof =_load_serving_profile(adapter_path) if adapter_path.lower() != "none" else None
+    prof = _load_serving_profile(adapter_path) if adapter_path.lower() != "none" else None
     if not (os.environ.get("HIVE_SERVING") or "").strip() and prof and prof.get("HIVE_SERVING") == "v2":
         os.environ["HIVE_SERVING"] = "v2"
         print("[SERVING] HIVE_SERVING unset; adapter serving.json specifies 'v2' -> enabling HIVE_SERVING=v2.")
@@ -283,9 +283,9 @@ def load_model(adapter_path=None):
 
 def build_call_fns(model, tokeniser):
     """(judge_fn, synth_fn). Legacy: shared prompt format, synth gets a higher token budget.
-    v2: judge rules greedily with VERDICT: prefill; synthesizer stays sampled; both adapter-off."""
+    v2: judge reasons first (REASONING: prefill) then rules greedily; synthesizer stays sampled; both adapter-off."""
     if serving.is_v2():
-        return (serving.call_fn(model, tokeniser, greedy=True, prefill=Judge.VERDICT_PREFILL),
+        return (serving.call_fn(model, tokeniser, greedy=True, prefill=Judge.REASONING_PREFILL, max_new_tokens=450),
                 serving.call_fn(model, tokeniser, max_new_tokens=700))
     return (build_llm_call_fn(model, tokeniser, max_new_tokens=300),
             build_llm_call_fn(model, tokeniser, max_new_tokens=700))
