@@ -76,6 +76,19 @@ def _device(model):
     return next(model.parameters()).device
 
 
+def _embed_weight(model):
+    """Input embedding weight [V, D] for bare models and PeftModel wrappers."""
+    return model.get_input_embeddings().weight
+
+
+def _lm_head_weight(model):
+    """Output lm_head weight [V, D], falling back to input embeddings if tied/None."""
+    out = model.get_output_embeddings()
+    if out is not None and getattr(out, "weight", None) is not None:
+        return out.weight
+    return _embed_weight(model)
+
+
 def _rotary(model):
     for name, mod in model.named_modules():
         if name.endswith("rotary_emb") and hasattr(mod, "inv_freq"):
@@ -108,9 +121,8 @@ def _rope(x, angle_pos, inv_freq, scale=1.0):
 
 # --- run ----------------------------------------------------------------------
 
-@torch.no_grad()
-def run(model, ids, mem=None, *, inplace=False, logits="last", capture_q=False, chunk=1024):
-    """Prefills ids [1, L] on top of mem. Returns (Memory, logits, q); see README."""
+def _run_ids(model, ids, mem=None, *, inplace=False, logits="last", capture_q=False,
+             chunk=1024, return_hidden=False):
     dev = _device(model)
     ids = ids.to(dev)
     L = ids.shape[1]
@@ -130,6 +142,7 @@ def run(model, ids, mem=None, *, inplace=False, logits="last", capture_q=False, 
                 lambda _m, _inp, out, i=i: grabbed[i].append(out.detach().float())))
 
     outs = []
+    last_h = None
     try:
         for s in range(0, L, chunk):
             piece = ids[:, s:s + chunk]
@@ -139,12 +152,15 @@ def run(model, ids, mem=None, *, inplace=False, logits="last", capture_q=False, 
             # cache_position from slot count, so the causal mask follows slot order,
             # which stays right after keep() drops slots or restamp() renumbers them.
             out = model(input_ids=piece, past_key_values=cache, use_cache=True,
-                        position_ids=pos_all[s:s + chunk][None], logits_to_keep=keep_n)
+                        position_ids=pos_all[s:s + chunk][None], logits_to_keep=keep_n,
+                        output_hidden_states=(return_hidden and last_chunk))
             cache = out.past_key_values
             if logits == "all":
                 outs.append(out.logits.float())
             elif logits == "last" and last_chunk:
                 outs.append(out.logits[:, -1].float())
+            if return_hidden and last_chunk:
+                last_h = out.hidden_states[-1][:, -1:, :].detach().float()
     finally:
         for h in hooks:
             h.remove()
@@ -168,7 +184,144 @@ def run(model, ids, mem=None, *, inplace=False, logits="last", capture_q=False, 
         for parts in grabbed:
             x = torch.cat(parts, dim=1).transpose(1, 2)          # [1, H_q, L, D]
             q.append(_rope(x, pos_all.to(x.device), inv_freq, scale))
+    return new, lg, q, last_h
+
+
+@torch.no_grad()
+def run(model, ids, mem=None, *, inplace=False, logits="last", capture_q=False, chunk=1024):
+    """Prefills ids [1, L] on top of mem. Returns (Memory, logits, q); see README."""
+    new, lg, q, _ = _run_ids(model, ids, mem, inplace=inplace, logits=logits,
+                             capture_q=capture_q, chunk=chunk, return_hidden=False)
     return new, lg, q
+
+
+@torch.no_grad()
+def run_with_hidden(model, ids, mem=None, *, inplace=False, logits="last",
+                    capture_q=False, chunk=1024):
+    """Like run(), also returning last-layer final-token hidden state [1, 1, D] fp32."""
+    return _run_ids(model, ids, mem, inplace=inplace, logits=logits,
+                    capture_q=capture_q, chunk=chunk, return_hidden=True)
+
+
+@torch.no_grad()
+def run_embeds(model, embeds, mem=None, *, inplace=False, logits="last", return_hidden=False):
+    """Prefills embeds [1, L, D] on top of mem. Returns (Memory, logits, last_h)."""
+    emb_w = _embed_weight(model)
+    dev = emb_w.device
+    embeds = embeds.to(device=dev, dtype=emb_w.dtype)
+    L = embeds.shape[1]
+    if mem is not None and not inplace:
+        mem = mem.clone()
+    cache = mem.cache if mem is not None else None
+    start = mem.next_pos if mem is not None else 0
+    pos_all = torch.arange(start, start + L, device=dev)
+    keep_n = 0 if logits == "all" else 1
+    out = model(inputs_embeds=embeds, past_key_values=cache, use_cache=True,
+                position_ids=pos_all[None], logits_to_keep=keep_n,
+                output_hidden_states=return_hidden)
+
+    old_pos = mem.pos.to(dev) if mem is not None else torch.zeros(0, dtype=torch.long, device=dev)
+    new = Memory(out.past_key_values, torch.cat([old_pos, pos_all]), start + L)
+    if mem is not None and inplace:
+        mem.cache, mem.pos, mem.next_pos = new.cache, new.pos, new.next_pos
+        new = mem
+
+    lg = None
+    if logits == "all":
+        lg = out.logits.float()
+    elif logits == "last":
+        lg = out.logits[:, -1].float()
+    last_h = out.hidden_states[-1][:, -1:, :].detach().float() if return_hidden else None
+    return new, lg, last_h
+
+
+# --- latent projection & thinking ---------------------------------------------
+
+def compute_wa(model, ridge=1e-2) -> tuple[torch.Tensor, float]:
+    """Ridge-regularized alignment W_a = (Wout^T Wout + ridge*I)^-1 (Wout^T Win) on CPU fp32."""
+    wout_raw = _lm_head_weight(model)
+    win_raw = _embed_weight(model)
+    tied = wout_raw.data_ptr() == win_raw.data_ptr()
+    wout = wout_raw.detach().cpu().float()
+    gram = wout.T @ wout
+    if tied:
+        rhs = gram.clone()
+    else:
+        win = win_raw.detach().cpu().float()
+        rhs = wout.T @ win
+    eye = torch.eye(wout.shape[1], dtype=torch.float32)
+    wa = torch.linalg.solve(gram + ridge * eye, rhs)
+    rel_diff = float(torch.linalg.norm(wa - eye) / torch.linalg.norm(eye))
+    return wa, rel_diff
+
+
+def _embed_rms(E, chunk=16384):
+    """Mean per-token RMS of embedding matrix E [V, D] in fp32 without a full fp32 copy."""
+    total, n = 0.0, E.shape[0]
+    for s in range(0, n, chunk):
+        part = E[s:s + chunk].detach().float()
+        total += float(part.pow(2).mean(dim=-1).sqrt().sum())
+    return total / max(n, 1)
+
+
+def project_latent(h, E, mode="rms_match", *, rms_e=None, tau=1.0, wa=None) -> torch.Tensor:
+    """Projects hidden state h [..., D] into input embedding space matching E [V, D]."""
+    if mode == "raw":
+        return h.to(device=E.device, dtype=E.dtype)
+    if mode == "soft_proj":
+        logits = torch.matmul(h.to(device=E.device, dtype=E.dtype), E.T).float() / float(tau)
+        probs = logits.softmax(dim=-1)
+        return torch.matmul(probs.to(E.dtype), E)
+    hf = h.to(E.device).float()
+    if mode == "rms_match":
+        rms_h = hf.pow(2).mean(dim=-1, keepdim=True).sqrt().clamp_min(1e-6)
+        if rms_e is None:
+            rms_e = _embed_rms(E)
+        return (hf * (rms_e / rms_h)).to(E.dtype)
+    if mode == "wa":
+        if wa is None:
+            raise ValueError("wa matrix required for mode='wa'")
+        return torch.matmul(hf, wa.to(hf.device, torch.float32)).to(E.dtype)
+    raise ValueError(f"unknown latent mode: {mode!r}")
+
+
+@torch.no_grad()
+def think_latent(model, mem, init_hidden, steps, mode="rms_match", *,
+                 inplace=False, tau=1.0, wa=None, logit_lens_k=0):
+    """Runs `steps` continuous latent thinking steps on top of `mem`."""
+    if mem is None or init_hidden is None:
+        raise ValueError("think_latent requires non-None mem and init_hidden")
+    if not inplace:
+        mem = mem.clone()
+    E = _embed_weight(model)
+    rms_e = _embed_rms(E) if mode == "rms_match" else None
+    if mode == "wa" and wa is None:
+        wa, _ = compute_wa(model)
+
+    h = init_hidden
+    finite = bool(torch.isfinite(h).all())
+    h_norms, e_norms, logit_lens_list = [], [], []
+    for _ in range(steps):
+        e = project_latent(h, E, mode=mode, rms_e=rms_e, tau=tau, wa=wa)
+        mem, lg, h = run_embeds(model, e, mem, inplace=True,
+                                logits="last" if logit_lens_k > 0 else None,
+                                return_hidden=True)
+        finite = finite and bool(torch.isfinite(e).all() and torch.isfinite(h).all())
+        e_norms.append(float(e.float().norm()))
+        h_norms.append(float(h.float().norm()))
+        if logit_lens_k > 0 and lg is not None:
+            logit_lens_list.append(torch.topk(lg[0], logit_lens_k).indices.cpu().tolist())
+
+    stats = {
+        "mode": mode,
+        "steps": steps,
+        "finite": finite,
+        "h_norm_min": min(h_norms) if h_norms else 0.0,
+        "h_norm_max": max(h_norms) if h_norms else 0.0,
+        "e_norm_mean": (sum(e_norms) / len(e_norms)) if e_norms else 0.0,
+        "logit_lens": logit_lens_list,
+    }
+    return mem, stats
 
 
 # --- cutting and renumbering --------------------------------------------------

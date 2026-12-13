@@ -95,6 +95,21 @@ def main(out):
         if os.path.exists(p):
             print(f"\n{name}:\n" + open(p, encoding="utf-8").read())
 
+    lpath = os.path.join(out, "latent_think_meta.json")
+    if os.path.exists(lpath):
+        meta = json.load(open(lpath, encoding="utf-8"))
+        print(f"\nlatent think test summary:")
+        print(f"wa_rel_diff: {meta.get('wa_rel_diff', 'N/A')}")
+        print(f"peak_vram_gib: {meta.get('peak_vram_gib', 'N/A')}")
+        arms = meta.get("arms", {})
+        if arms:
+            print(f"{'arm':20s}{'n':>6s}{'mean_slots':>12s}{'mean_seconds':>14s}{'parsed_rate':>12s}")
+            for arm_name, arm_data in arms.items():
+                print(f"{arm_name:20s}{arm_data.get('n', 0):6d}"
+                      f"{arm_data.get('mean_slots', 0.0):12.1f}"
+                      f"{arm_data.get('mean_seconds', 0.0):14.2f}"
+                      f"{arm_data.get('parsed_rate', 0.0):12.2f}")
+
 
 if __name__ == "__main__":
     main(sys.argv[1] if len(sys.argv) > 1 else "latent_out")

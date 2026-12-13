@@ -64,6 +64,57 @@ bad = kv.Memory(mem_a.clone().cache, torch.arange(1000, 1060), 1060)
 _, lbad, _ = kv.run(model, b, bad, logits="all")
 print(f"unrotated +1000 shift (should be large): max KL {float(kv.kl(lbad[0], lb[0]).max()):.2e}")
 
+# Additional tests specified by Ticket L1.2
+# 1. run_with_hidden logits match run logits (max diff < 1e-5)
+_, l_run, _, last_h = kv.run_with_hidden(model, a, logits="all")
+_, l_std, _ = kv.run(model, a, logits="all")
+d_hidden = float((l_run - l_std).abs().max())
+print(f"run_with_hidden logits vs run: max diff {d_hidden:.2e}")
+if d_hidden > 1e-5:
+    fails.append("run_with_hidden")
+
+# 2. run_embeds with E[a] matches run with a (max diff < 1e-4)
+E = kv._embed_weight(model)
+a_emb = E[a]
+_, l_emb, _ = kv.run_embeds(model, a_emb, None, logits="all")
+d_emb = float((l_emb - l_std).abs().max())
+print(f"run_embeds vs run: max diff {d_emb:.2e}")
+if d_emb > 1e-4:
+    fails.append("run_embeds")
+
+# 3. think_latent across ALL 4 modes ("raw", "rms_match", "soft_proj", "wa") for 6 steps
+for mode in ["raw", "rms_match", "soft_proj", "wa"]:
+    mem_copy = mem_a.clone()
+    m_lat, stats = kv.think_latent(model, mem_copy, last_h, steps=6, mode=mode)
+    if not (m_lat.slots == mem_a.slots + 6 and m_lat.next_pos == mem_a.next_pos + 6):
+        fails.append(f"think_latent_{mode}_slots")
+    if mem_copy.slots != mem_a.slots:
+        fails.append(f"think_latent_{mode}_inplace")
+    if not stats.get("finite", False):
+        fails.append(f"think_latent_{mode}_finite")
+    if mode == "rms_match":
+        embed_rms = kv._embed_rms(E) * (cfg.hidden_size ** 0.5)
+        e_norm_mean = stats.get("e_norm_mean", 0.0)
+        if abs(e_norm_mean - embed_rms) / embed_rms >= 0.05:
+            fails.append("think_latent_rms_match")
+    # restamp, decode, join work cleanly on top of out_m
+    rs_lat = kv.restamp(model, m_lat, start=0)
+    toks_lat, _ = kv.decode(model, rs_lat, b, max_new=3, stop_ids=[])
+    mem_b, _, _ = kv.run(model, b, logits=None)
+    j_lat = kv.join(model, m_lat, mem_b)
+    if len(toks_lat) != 3 or j_lat.next_pos != m_lat.next_pos + mem_b.next_pos:
+        fails.append(f"think_latent_{mode}_ops")
+
+# 4. Second tiny Qwen3Config(..., tie_word_embeddings=True)
+tied_cfg = Qwen3Config(vocab_size=512, hidden_size=64, intermediate_size=128, num_hidden_layers=3,
+                       num_attention_heads=4, num_key_value_heads=2, head_dim=16,
+                       max_position_embeddings=4096, initializer_range=0.1, tie_word_embeddings=True)
+tied_model = Qwen3ForCausalLM._from_config(copy.deepcopy(tied_cfg), attn_implementation="sdpa").to("cpu", torch.float32).eval()
+wa, rel_diff = kv.compute_wa(tied_model, ridge=1e-2)
+if not (torch.isfinite(wa).all() and wa.shape == (64, 64) and wa.dtype == torch.float32 and torch.isfinite(torch.tensor(rel_diff))):
+    fails.append("compute_wa")
+print(f"compute_wa: shape {wa.shape}, rel_diff {rel_diff:.4f}")
+
 # exercise the rest of the API once
 n0 = mem_a.slots
 for idx in (kv.pick_last(mem_a, 16), kv.pick_top(writer, 16, lo=kv.SINKS), kv.pick_top(reader, 16)):
