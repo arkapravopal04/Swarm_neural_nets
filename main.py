@@ -220,12 +220,30 @@ def build_llm_call_fn(model, tokeniser, max_new_tokens: int = 300):
     return llm_call_fn
 
 
+ADAPTER_WEIGHT_FILES = ("adapter_model.safetensors", "adapter_model.bin")
+
+
+def _require_adapter_weights(adapter_path):
+    """Fail before the slow base-model load when an adapter folder has no weights.
+    adapter/ in git keeps only config + serving.json (the 132 MB weights exceed
+    GitHub's file limit); the weights come from the Kaggle dataset `adapter-v2`
+    or a local copy of v2.1-lora-full-lr0.0002-s0/best."""
+    if adapter_path.lower() == "none":
+        return
+    if not any(os.path.isfile(os.path.join(adapter_path, f)) for f in ADAPTER_WEIGHT_FILES):
+        raise FileNotFoundError(
+            f"no adapter weights in {adapter_path} (expected one of {ADAPTER_WEIGHT_FILES}). "
+            "Attach the adapter-v2 dataset and point at v2.1-lora-full-lr0.0002-s0/best, "
+            "or pass 'none' for the base model.")
+
+
 def load_model(adapter_path=None):
     """Base model + tokenizer (+ adapter), as this run serves them. Shared by
     build_orchestrator() and hive_kaggle.ipynb so both load the same way.
     An adapter_path of "none" loads no adapter (the base arm)."""
     adapter_path = (adapter_path.strip() if isinstance(adapter_path, str) else None) or _adapter_path_from_env()
-    prof = _load_serving_profile(adapter_path) if adapter_path.lower() != "none" else None
+    _require_adapter_weights(adapter_path)
+    prof =_load_serving_profile(adapter_path) if adapter_path.lower() != "none" else None
     if not (os.environ.get("HIVE_SERVING") or "").strip() and prof and prof.get("HIVE_SERVING") == "v2":
         os.environ["HIVE_SERVING"] = "v2"
         print("[SERVING] HIVE_SERVING unset; adapter serving.json specifies 'v2' -> enabling HIVE_SERVING=v2.")

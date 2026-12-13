@@ -46,7 +46,6 @@ env/
 
 # Model weights and training checkpoints
 *.safetensors
-!adapter/adapter_model.safetensors
 *.bin
 *.pt
 *.pth

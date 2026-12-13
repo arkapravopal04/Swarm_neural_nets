@@ -11,6 +11,8 @@ LoRA adapter for [Qwen/Qwen3-4B](https://huggingface.co/Qwen/Qwen3-4B) trained f
 | Target modules | `q_proj`, `k_proj`, `v_proj`, `o_proj`, `gate_proj`, `up_proj`, `down_proj` |
 | Serving contract | `HIVE_SERVING=v2` (configured in `serving.json`) |
 
+**The weights file (`adapter_model.safetensors`, 132 MB) is not in git** -- it exceeds GitHub's 100 MB file limit. Get it from the Kaggle dataset `adapter-v2` (folder `v2.1-lora-full-lr0.0002-s0/best`) or unpack `adapters/v2.1/adapters.zip` and copy it here. `main.load_model` stops with a clear error if it is missing.
+
 `main.py` loads this adapter from `adapter/` by default and enables `HIVE_SERVING=v2` automatically from `serving.json` when `HIVE_SERVING` is unset. Set `HIVE_ADAPTER_PATH` to load a different adapter, or `"none"` for the unadapted base arm.
 
 > Note: `adapter/` currently holds `v2.1-s0`; promotion of `v2.2` weights awaits the Kaggle GPU `v2.2` training and locked gate run (`fine_tune_v2/train_v2_dora_kaggle.ipynb`, `TAG = 'v2.2'`).
