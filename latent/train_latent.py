@@ -23,7 +23,7 @@ try:
 except Exception:
     pass
 
-from peft import LoraConfig, get_peft_model
+from peft import LoraConfig, PeftModel, get_peft_model
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import kv  # noqa: E402
@@ -182,6 +182,11 @@ def attach_latent_lora(model, r: int = 16, alpha: int = 32, dropout: float = 0.0
         bias="none",
     )
     return get_peft_model(model, cfg)
+
+
+def load_latent_lora(model, adapter_dir: str):
+    """Load an existing latent LoRA checkpoint in trainable mode to resume curriculum."""
+    return PeftModel.from_pretrained(model, adapter_dir, is_trainable=True)
 
 
 def _vram_gib() -> float:
