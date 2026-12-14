@@ -522,6 +522,9 @@ class Agent:
                  KV_Cache=None, last_hidden_state=None):
         self.node = node
         self.latent_mem = None
+        self.latent_pool = None
+        self.pending_latent_task_ids = []
+        self._consumed_latent_task_ids = set()
         self._latent_last_h = None
         self._latent_last_logits = None
         self.latent_think_steps = 0
@@ -1753,6 +1756,71 @@ Your next action:"""
         )
         return sorted_indices.gather(-1, choice).squeeze(-1)
 
+    def _consume_pending_latent_memories(self, Bridge, reader_text: str):
+        """Fetch, compress/join, and consume any queued child/dependency memories."""
+        if self.latent_pool is None or not self.pending_latent_task_ids:
+            return None
+        task_ids = [
+            tid for tid in self.pending_latent_task_ids
+            if tid not in self._consumed_latent_task_ids
+        ]
+        self.pending_latent_task_ids.clear()
+        if not task_ids:
+            return None
+        reader_ids = (
+            self.tokeniser.encode(reader_text, add_special_tokens=False)
+            if reader_text
+            else []
+        )
+        joined = self.latent_pool.get_joined(
+            self.model, task_ids, reader_ids, max_slots_per_child=256
+        )
+        if joined is None:
+            return None
+        if self.latent_mem is None:
+            self._consumed_latent_task_ids.update(task_ids)
+            return joined
+        kv = latent_bridge._kv()
+        try:
+            with torch.no_grad():
+                merged = kv.join(self.model, self.latent_mem, joined)
+        except BaseException:
+            Bridge.free(joined)
+            raise
+        Bridge.free(self.latent_mem)
+        Bridge.free(joined)
+        self.latent_mem = merged
+        self._consumed_latent_task_ids.update(task_ids)
+        self._latent_last_h = None
+        self._latent_last_logits = None
+        print(
+            f"  [latent-handoff] agent={self.agent_id} role={self.role} "
+            f"joined {len(task_ids)} child memory(s) -> slots={self.latent_mem.slots}"
+        )
+        return self.latent_mem
+
+    def _seed_latent_memory(self, Bridge, prompt: str):
+        """Seed `self.latent_mem` from any pending handoff KV + `prompt`, else prefill `prompt`."""
+        incoming = self._consume_pending_latent_memories(Bridge, prompt)
+        if incoming is not None:
+            try:
+                self.latent_mem, self._latent_last_h = Bridge.append_text(
+                    self.model, self.tokeniser, incoming, prompt, inplace=True
+                )
+            except BaseException:
+                Bridge.free(incoming)
+                raise
+            if self.latent_mem is not incoming:
+                Bridge.free(incoming)
+            print(
+                f"  [latent-handoff] agent={self.agent_id} role={self.role} "
+                f"seeded with incoming KV -> slots={self.latent_mem.slots}"
+            )
+        else:
+            self.latent_mem, self._latent_last_h = Bridge.prefill_seed(
+                self.model, self.tokeniser, prompt
+            )
+
     def _latent_append_text_inplace(self, Bridge, text, *, label="latent"):
         old_mem = self.latent_mem
         old_slots = old_mem.slots if old_mem is not None else 0
@@ -1773,16 +1841,19 @@ Your next action:"""
         Bridge = latent_bridge.AgentMemoryBridge
         if self.latent_mem is None:
             prompt = self._build_thinking_seed(requirements, available_tools)
-            self.latent_mem, self._latent_last_h = Bridge.prefill_seed(
-                self.model, self.tokeniser, prompt
-            )
+            self._seed_latent_memory(Bridge, prompt)
             self._latent_last_logits = None
             self._think_context_key = self._think_context_snapshot()
         else:
             snap = self._think_context_snapshot()
             updated_h = False
+            update_text = ""
+            changed = []
             if snap != self._think_context_key:
                 update_text, changed = self._think_context_update(snap)
+            if self.pending_latent_task_ids:
+                self._consume_pending_latent_memories(Bridge, update_text or self.task)
+            if snap != self._think_context_key:
                 if update_text:
                     added = self._latent_append_text_inplace(Bridge, update_text)
                     if added > 0 and self._latent_last_h is not None:
@@ -1842,16 +1913,19 @@ Your next action:"""
 
         if self.latent_mem is None:
             prompt = self._build_thinking_seed(requirements, available_tools)
-            self.latent_mem, self._latent_last_h = Bridge.prefill_seed(
-                self.model, self.tokeniser, prompt
-            )
+            self._seed_latent_memory(Bridge, prompt)
             self._latent_last_logits = None
             self._think_recent_ids.clear()
             self._think_context_key = self._think_context_snapshot()
         else:
             snap = self._think_context_snapshot()
+            update_text = ""
+            changed = []
             if snap != self._think_context_key:
                 update_text, changed = self._think_context_update(snap)
+            if self.pending_latent_task_ids:
+                self._consume_pending_latent_memories(Bridge, update_text or self.task)
+            if snap != self._think_context_key:
                 if update_text:
                     added = self._latent_append_text_inplace(Bridge, update_text)
                     print(
@@ -1860,6 +1934,8 @@ Your next action:"""
                         f"(changed: {', '.join(changed)})"
                     )
                 self._think_context_key = snap
+            if self._latent_last_logits is None and self._latent_last_h is None:
+                self._latent_append_text_inplace(Bridge, "\n")
 
         stop_set = self._think_stop_set()
         hit_degenerate = False
@@ -2279,6 +2355,13 @@ Your next action:"""
         prompt = self._build_prompt(available_roles, available_tools, requirements)
         latent_mode = latent_bridge.get_latent_mode()
         generated_text = None
+
+        if latent_mode in ("kv", "full") and self.pending_latent_task_ids:
+            incoming = self._consume_pending_latent_memories(
+                latent_bridge.AgentMemoryBridge, prompt
+            )
+            if incoming is not None and self.latent_mem is None:
+                self.latent_mem = incoming
 
         if latent_mode in ("kv", "full") and self.latent_mem is not None:
             if serving.is_v2():
@@ -3139,7 +3222,11 @@ Your next action:"""
 
     def report(self, payload):
         """Submits the final result to the parent agent."""
-        self.KV_Cache = None
+        if getattr(self, "latent_pool", None) is None:
+            self.KV_Cache = None
+        else:
+            # Keep latent_mem alive for orchestrator.handle_completion() to pool on promotion.
+            self._kv_cache = None
         self.last_hidden_state = None
 
         if isinstance(payload, (dict, list)):

@@ -1,0 +1,288 @@
+"""latent_pool.py -- Host-CPU-offloaded KV Memory pool for multi-agent fan-in.
+
+Module-level imports are pure stdlib so importing `latent_pool` when
+`HIVE_LATENT=off` incurs zero `torch` or `latent.kv` import overhead.
+"""
+
+from __future__ import annotations
+
+import gc
+from dataclasses import dataclass
+from typing import Any
+
+
+def _bridge():
+    import latent_bridge
+
+    return latent_bridge
+
+
+def _kv():
+    return _bridge()._kv()
+
+
+def _move_memory(mem, layer_devices, pos_device):
+    """Return a detached copy of `mem` with each layer moved to `layer_devices[i]`."""
+    kv = _kv()
+    layers = kv.cache_layers(mem.cache)
+    if len(layers) != len(layer_devices):
+        raise ValueError(
+            f"layer_devices length ({len(layer_devices)}) != cache layers ({len(layers)})"
+        )
+    pairs = [
+        (k.detach().to(dev, copy=True), v.detach().to(dev, copy=True))
+        for (k, v), dev in zip(layers, layer_devices)
+    ]
+    pos = mem.pos.detach().to(pos_device, copy=True)
+    return kv.Memory(kv.build_cache(pairs), pos, mem.next_pos)
+
+
+def _normalize_reader_ids(reader_ids):
+    """Normalize list[int] or 1D/2D Tensor to a 2D torch.LongTensor of shape [1, L]."""
+    import torch
+
+    if reader_ids is None:
+        return torch.empty((1, 0), dtype=torch.long)
+    if isinstance(reader_ids, torch.Tensor):
+        t = reader_ids.detach().to(dtype=torch.long)
+        if t.ndim == 0:
+            return t.reshape(1, 1)
+        if t.ndim == 1:
+            return t.unsqueeze(0)
+        if t.ndim == 2:
+            if t.shape[0] == 0:
+                return torch.empty((1, 0), dtype=torch.long)
+            if t.shape[0] != 1:
+                raise ValueError(
+                    f"Expected batch size 1 for reader_ids, got shape {tuple(t.shape)}"
+                )
+            return t
+        raise ValueError(f"Expected 1D or 2D reader_ids tensor, got {t.ndim}D")
+
+    ids_list = [int(x) for x in reader_ids]
+    if not ids_list:
+        return torch.empty((1, 0), dtype=torch.long)
+    return torch.tensor([ids_list], dtype=torch.long)
+
+
+@dataclass
+class _PoolEntry:
+    task_id: str
+    parent_id: str | None
+    mem: Any
+    slots: int
+    on_cpu: bool
+    layer_devices: list
+    pos_device: object
+
+
+class LatentMemoryPool:
+    """Stores child agent KV Memories (with optional CPU offloading) and joins them."""
+
+    def __init__(self, max_total_slots: int = 16384, offload_to_cpu: bool = True):
+        self.max_total_slots = int(max_total_slots)
+        self.offload_to_cpu = bool(offload_to_cpu)
+        self._entries: dict[str, _PoolEntry] = {}
+
+        self.gpu_slots: int = 0
+        self.cpu_slots: int = 0
+        self.peak_gpu_slots: int = 0
+        self.peak_cpu_slots: int = 0
+
+        self.puts: int = 0
+        self.joins_performed: int = 0
+        self.compressions_performed: int = 0
+        self.oom_fallbacks: int = 0
+        self.releases: int = 0
+
+    def has(self, task_id: str) -> bool:
+        """Return True if `task_id` has a stored Memory in the pool."""
+        return task_id in self._entries
+
+    def __len__(self) -> int:
+        return len(self._entries)
+
+    def put(self, task_id: str, mem, parent_id: str | None = None) -> None:
+        """Store `mem` under `task_id`, offloading to CPU when configured or over budget."""
+        if mem is None or mem.slots == 0:
+            return
+
+        if task_id in self._entries:
+            self.release(task_id)
+
+        bridge = _bridge()
+        kv = bridge._kv()
+
+        layers = kv.cache_layers(mem.cache)
+        layer_devices = [k.device for k, _ in layers]
+        pos_device = mem.pos.device
+        slots = int(mem.slots)
+
+        should_offload = self.offload_to_cpu or (
+            self.gpu_slots + slots > self.max_total_slots
+        )
+
+        if should_offload:
+            stored_mem = _move_memory(mem, ["cpu"] * len(layer_devices), "cpu")
+            bridge.AgentMemoryBridge.free(mem)
+            on_cpu = True
+            self.cpu_slots += slots
+            if self.cpu_slots > self.peak_cpu_slots:
+                self.peak_cpu_slots = self.cpu_slots
+        else:
+            stored_mem = mem
+            on_cpu = False
+            self.gpu_slots += slots
+            if self.gpu_slots > self.peak_gpu_slots:
+                self.peak_gpu_slots = self.gpu_slots
+
+        self._entries[task_id] = _PoolEntry(
+            task_id=task_id,
+            parent_id=parent_id,
+            mem=stored_mem,
+            slots=slots,
+            on_cpu=on_cpu,
+            layer_devices=layer_devices,
+            pos_device=pos_device,
+        )
+        self.puts += 1
+
+    def get_joined(
+        self,
+        model,
+        task_ids: list[str],
+        reader_ids,
+        *,
+        max_slots_per_child: int = 256,
+        pool_window: int = 2,
+    ):
+        """Restore, optionally compress, and join stored Memories for `task_ids`."""
+        seen: set[str] = set()
+        found_ids: list[str] = []
+        for tid in task_ids:
+            if tid not in seen and tid in self._entries:
+                seen.add(tid)
+                found_ids.append(tid)
+        if not found_ids:
+            return None
+
+        import torch
+
+        bridge = _bridge()
+        kv = bridge._kv()
+        reader_tensor = _normalize_reader_ids(reader_ids)
+
+        n_children = len(found_ids)
+        effective_cap = min(
+            max_slots_per_child,
+            max(kv.SINKS + 1, self.max_total_slots // max(n_children, 1)),
+        )
+
+        acc = None
+        child_mem = None
+        try:
+            for tid in found_ids:
+                entry = self._entries[tid]
+                # Always copy/restore to a fresh detached Memory so pool entries are never mutated.
+                child_mem = _move_memory(entry.mem, entry.layer_devices, entry.pos_device)
+
+                if child_mem.slots > effective_cap:
+                    keep_body = max(0, effective_cap - kv.SINKS)
+                    if reader_tensor.shape[1] == 0:
+                        idx = kv.pick_last(child_mem, keep_body, lo=kv.SINKS)
+                        compressed = kv.keep(child_mem, idx)
+                    else:
+                        oom = False
+                        try:
+                            with torch.no_grad(), bridge._adapter_off_ctx(model):
+                                scores = kv.reader_scores(model, child_mem, reader_tensor)
+                            idx = kv.pick_top(
+                                scores, keep_body, lo=kv.SINKS, pool=pool_window
+                            )
+                            compressed = kv.keep(child_mem, idx)
+                        except torch.cuda.OutOfMemoryError:
+                            oom = True
+                        if oom:
+                            gc.collect()
+                            if torch.cuda.is_available():
+                                torch.cuda.empty_cache()
+                            self.oom_fallbacks += 1
+                            idx = kv.pick_last(child_mem, keep_body, lo=kv.SINKS)
+                            compressed = kv.keep(child_mem, idx)
+
+                    bridge.AgentMemoryBridge.free(child_mem)
+                    child_mem = compressed
+                    self.compressions_performed += 1
+
+                if acc is None:
+                    acc = child_mem
+                    child_mem = None
+                else:
+                    with torch.no_grad():
+                        new_acc = kv.join(model, acc, child_mem)
+                    bridge.AgentMemoryBridge.free(acc)
+                    bridge.AgentMemoryBridge.free(child_mem)
+                    child_mem = None
+                    acc = new_acc
+                    self.joins_performed += 1
+
+                transient_gpu = self.gpu_slots + (acc.slots if acc is not None else 0)
+                if transient_gpu > self.peak_gpu_slots:
+                    self.peak_gpu_slots = transient_gpu
+        except BaseException:
+            bridge.AgentMemoryBridge.free(acc)
+            bridge.AgentMemoryBridge.free(child_mem)
+            raise
+
+        return acc
+
+    def release(self, task_id: str) -> bool:
+        """Remove `task_id` from the pool, freeing its Memory and updating slot counts."""
+        entry = self._entries.pop(task_id, None)
+        if entry is None:
+            return False
+
+        _bridge().AgentMemoryBridge.free(entry.mem)
+        if entry.on_cpu:
+            self.cpu_slots = max(0, self.cpu_slots - entry.slots)
+        else:
+            self.gpu_slots = max(0, self.gpu_slots - entry.slots)
+        self.releases += 1
+        return True
+
+    def release_children(self, parent_id: str) -> int:
+        """Release all entries whose `parent_id` matches `parent_id`."""
+        child_ids = [
+            tid for tid, entry in self._entries.items() if entry.parent_id == parent_id
+        ]
+        released = 0
+        for tid in child_ids:
+            if self.release(tid):
+                released += 1
+        return released
+
+    def clear(self) -> int:
+        """Release all entries and reset slot counters to zero."""
+        task_ids = list(self._entries.keys())
+        released = 0
+        for tid in task_ids:
+            if self.release(tid):
+                released += 1
+        self.gpu_slots = 0
+        self.cpu_slots = 0
+        return released
+
+    def stats(self) -> dict:
+        """Return pool occupancy and operation counters."""
+        return {
+            "entries": len(self._entries),
+            "gpu_slots": self.gpu_slots,
+            "cpu_slots": self.cpu_slots,
+            "peak_gpu_slots": self.peak_gpu_slots,
+            "peak_cpu_slots": self.peak_cpu_slots,
+            "puts": self.puts,
+            "joins_performed": self.joins_performed,
+            "compressions_performed": self.compressions_performed,
+            "oom_fallbacks": self.oom_fallbacks,
+            "releases": self.releases,
+        }

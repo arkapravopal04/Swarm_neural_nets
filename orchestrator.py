@@ -19,6 +19,7 @@ import statistics
 import traceback
 
 import serving
+import latent_bridge
 
 import numpy as np
 from dataclasses import dataclass, replace
@@ -428,6 +429,10 @@ class Orchestrator:
         # this at all -- the colony could spawn task nodes and agent
         # records forever with no reasoning loop ever actually running.
         self.live_agents: Dict[str, Agent] = {}
+        self.memory_pool = None
+        if latent_bridge.is_latent_enabled():
+            from latent_pool import LatentMemoryPool
+            self.memory_pool = LatentMemoryPool()
 
         # Hyperparameters
         self.energy_when_new_by_role = {
@@ -919,6 +924,19 @@ class Orchestrator:
                 reason_label="admission",
             )
 
+    def _pool_parent_key(self, task_node, parent_agent_id):
+        """Return parent's task_id when resolvable, else fall back to parent_agent_id."""
+        if parent_agent_id:
+            parent_agent = self.colony.get_agent(parent_agent_id)
+            parent_tid = getattr(parent_agent, "task_id", None) if parent_agent is not None else None
+            if parent_tid:
+                return parent_tid
+        if task_node is not None:
+            parent_tid = getattr(task_node, "parent_task_id", None) or getattr(task_node, "parent_id", None)
+            if parent_tid:
+                return parent_tid
+        return parent_agent_id
+
     def spawn_agent(self, role: str, task_id: str, parent_id: Optional[str] = None, ghost_context: Optional[Dict[str, Any]] = None) -> Optional[str]:
         """SPAWN: Creates an agent, assigns it to a task, and deducts energy.
 
@@ -1046,6 +1064,22 @@ class Orchestrator:
             # child-result injections are still inside its thought window.
             live_agent.child_status_fn = (
                 lambda tid=task_id: self._direct_child_statuses(tid))
+            if self.memory_pool is not None:
+                live_agent.latent_pool = self.memory_pool
+                pending_ids = []
+                seen_ids = set()
+                for dep_id in (getattr(task_node, "dependencies", None) or []):
+                    if dep_id not in seen_ids and self.memory_pool.has(dep_id):
+                        seen_ids.add(dep_id)
+                        pending_ids.append(dep_id)
+                if role == "decomposer":
+                    for child_task in self.task_graph.direct_children(task_id):
+                        cid = getattr(child_task, "task_id", None)
+                        if cid and cid not in seen_ids and self.memory_pool.has(cid):
+                            seen_ids.add(cid)
+                            pending_ids.append(cid)
+                if pending_ids:
+                    live_agent.pending_latent_task_ids = pending_ids
             self.live_agents[agent_id] = live_agent
 
         if role == "decomposer":
@@ -1899,6 +1933,13 @@ class Orchestrator:
                 print(f"  [dependency-context] {dep_task.agent_id}/{dependent_id} "
                       f"unblocked by {task_node.task_id} -- prerequisite results "
                       f"threaded into its context.")
+            if self.memory_pool is not None:
+                dep_ids = list(dict.fromkeys(
+                    d for d in (dep_task.dependencies or []) if self.memory_pool.has(d)
+                ))
+                if dep_ids:
+                    live_agent.latent_pool = self.memory_pool
+                    live_agent.pending_latent_task_ids = dep_ids
 
     def _close_unstartable_child(self, task_id: str, parent_id: Optional[str]):
         """
@@ -3840,6 +3881,16 @@ class Orchestrator:
         live_parent.awaiting = None
         if parent_node is not None:
             parent_node.last_active = time.time()
+        resolved_parent_tid = parent_task_id or getattr(live_parent, "task_id", None)
+        if self.memory_pool is not None and resolved_parent_tid:
+            child_ids = list(dict.fromkeys(
+                c.task_id
+                for c in self.task_graph.direct_children(resolved_parent_tid)
+                if getattr(c, "task_id", None) and self.memory_pool.has(c.task_id)
+            ))
+            if child_ids:
+                live_parent.latent_pool = self.memory_pool
+                live_parent.pending_latent_task_ids = child_ids
 
     def _open_child_task_ids(self, parent_id: str) -> list:
         """Task ids still IN FLIGHT under this agent -- status 0 (pending) or
@@ -4708,7 +4759,6 @@ class Orchestrator:
         task_node = self.task_graph.tasks.get(task_id)
         if task_node:
             task_node.result = result
-        self._thread_results_to_unblocked_dependents(task_node)
 
         # PATCH 57. A promoted agent is finished: drop it from live_agents
         # and free its KV cache. Run 19 ended with all 5 promoted agents
@@ -4717,6 +4767,25 @@ class Orchestrator:
         # agent that died. The colony registry keeps it for the ledger.
         self.last_warned_report.pop(agent_id, None)
         finished = self.live_agents.pop(agent_id, None)
+        if self.memory_pool is not None:
+            if (
+                finished is not None
+                and getattr(finished, "latent_mem", None) is not None
+                and task_id != self.root_task_id
+            ):
+                mem_to_pool = finished.latent_mem
+                finished.latent_mem = None
+                finished._latent_last_h = None
+                finished._latent_last_logits = None
+                pool_parent = self._pool_parent_key(
+                    task_node, getattr(finished, "parent_id", None)
+                )
+                self.memory_pool.put(task_id, mem_to_pool, parent_id=pool_parent)
+            self.memory_pool.release_children(task_id)
+            if agent_id:
+                self.memory_pool.release_children(agent_id)
+            if task_id == self.root_task_id:
+                self.memory_pool.clear()
         if finished is not None:
             finished.KV_Cache = None
             finished.last_hidden_state = None
@@ -4727,6 +4796,10 @@ class Orchestrator:
                     torch.cuda.empty_cache()
             except Exception:
                 pass
+
+        # Thread results and latent handoff IDs after pooling `task_id`'s memory
+        # so `self.memory_pool.has(task_id)` is already True for unblocked siblings.
+        self._thread_results_to_unblocked_dependents(task_node)
 
         # Root completion check
         if task_id == self.root_task_id:
@@ -5641,6 +5714,9 @@ class Orchestrator:
         if self._is_direct_child_of_parent(task_node, parent_id):
             self._drain_pending_overflow(parent_id)
         self._notify_borrowers(task_id, abandoned_result)
+        if self.memory_pool is not None:
+            self.memory_pool.release_children(task_id)
+            self.memory_pool.release(task_id)
 
         if parent_id:
             self.messenger.push_event(
@@ -6597,6 +6673,8 @@ class Orchestrator:
             live_agent.KV_Cache = None
             live_agent.last_hidden_state = None
         self.live_agents.clear()
+        if self.memory_pool is not None:
+            self.memory_pool.clear()
 
         if self.memory_store is not None:
             try:
