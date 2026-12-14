@@ -40,6 +40,7 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 from sentence_transformers import SentenceTransformer
 from peft import PeftModel
 
+import latent_bridge
 import serving
 
 from colony_state import ColonyState
@@ -292,6 +293,16 @@ def build_call_fns(model, tokeniser):
 
 
 def build_orchestrator() -> Orchestrator:
+    latent_mode = latent_bridge.get_latent_mode()
+    if latent_mode == "off":
+        print(f"[latent] HIVE_LATENT={latent_mode}")
+    else:
+        latent_steps = latent_bridge.get_latent_steps()
+        latent_think_mode = latent_bridge.get_latent_think_mode()
+        latent_tau = latent_bridge.get_latent_tau()
+        print(f"[latent] HIVE_LATENT={latent_mode} "
+              f"(steps={latent_steps}, mode={latent_think_mode}, tau={latent_tau})")
+
     model, tokeniser = load_model()
 
     print(f"Loading shared embedder: {EMBED_MODEL_NAME} ...")

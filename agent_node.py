@@ -31,6 +31,7 @@ from text_utils import (
 # PATCH 51 (review): the residue rule shared with is_exemplar_echo.
 from text_utils import EXEMPLAR_ONLY_MAX_EXTRA_WORDS, normalize_words
 import serving
+import latent_bridge
 import torch
 from transformers import StoppingCriteria, StoppingCriteriaList
 import ast
@@ -366,8 +367,7 @@ class _ActionPayloadStop(StoppingCriteria):
         match = _last_action_match(text)
         return match.group(1).strip().upper() if match else None
 
-    def __call__(self, input_ids, scores, **kwargs):
-        new_ids = input_ids[0][self.prompt_len:]
+    def should_stop_ids(self, new_ids):
         if len(new_ids) < self.min_new_tokens:
             return False
 
@@ -442,6 +442,9 @@ class _ActionPayloadStop(StoppingCriteria):
             if not re.search(r"(?:\d\.\d+|[.!?][\"'\)\]*_`]*)$", check_line.rstrip()):
                 return False
         return text.endswith("\n\n")
+
+    def __call__(self, input_ids, scores, **kwargs):
+        return self.should_stop_ids(input_ids[0][self.prompt_len:])
 
 
 class Agent:
@@ -518,7 +521,11 @@ class Agent:
     def __init__(self, tokeniser, model, message: Messenger, node: AgentNode,
                  KV_Cache=None, last_hidden_state=None):
         self.node = node
-        self.KV_Cache = KV_Cache
+        self.latent_mem = None
+        self._latent_last_h = None
+        self._latent_last_logits = None
+        self.latent_think_steps = 0
+        self._kv_cache = KV_Cache
         self.last_hidden_state = last_hidden_state
         self.message = message
         self.tokeniser = tokeniser
@@ -599,6 +606,24 @@ class Agent:
         # first seed.
         self._think_context_key = None
         self._fail_reason_seq = 0
+
+    @property
+    def KV_Cache(self):
+        return self._kv_cache
+
+    @KV_Cache.setter
+    def KV_Cache(self, value):
+        self._kv_cache = value
+        if value is None and getattr(self, "latent_mem", None) is not None:
+            self._release_latent_mem()
+
+    def _release_latent_mem(self):
+        mem = getattr(self, "latent_mem", None)
+        if mem is not None:
+            latent_bridge.AgentMemoryBridge.free(mem)
+        self.latent_mem = None
+        self._latent_last_h = None
+        self._latent_last_logits = None
 
     @property
     def agent_id(self):
@@ -1690,11 +1715,242 @@ Your next action:"""
         return ("\n\n[NEW INFORMATION since your last thoughts]\n" + "".join(body)
                 + "[END NEW INFORMATION]\nContinue thinking with this in mind:\n"), changed
 
+    def _think_stop_set(self):
+        stop_set = set()
+        if hasattr(self.tokeniser, "convert_tokens_to_ids"):
+            for tid in serving.stop_ids(self.tokeniser):
+                if isinstance(tid, int):
+                    stop_set.add(tid)
+            eos_tid = getattr(self.tokeniser, "eos_token_id", None)
+            if isinstance(eos_tid, int):
+                stop_set.add(eos_tid)
+        return stop_set
+
+    def _sample_think_token(self, next_token_logits):
+        next_token_logits = next_token_logits.float().clone()
+        if self._think_recent_ids:
+            recent = torch.tensor(
+                list(set(self._think_recent_ids)),
+                device=next_token_logits.device,
+                dtype=torch.long,
+            )
+            seen = next_token_logits[:, recent]
+            next_token_logits[:, recent] = torch.where(
+                seen > 0,
+                seen / self.THINK_REPETITION_PENALTY,
+                seen * self.THINK_REPETITION_PENALTY,
+            )
+
+        next_token_logits = next_token_logits / self.THINK_TEMPERATURE
+        sorted_logits, sorted_indices = torch.sort(
+            next_token_logits, descending=True, dim=-1
+        )
+        sorted_probs = torch.softmax(sorted_logits, dim=-1)
+        cutoff = sorted_probs.cumsum(dim=-1) - sorted_probs > self.THINK_TOP_P
+        sorted_logits = sorted_logits.masked_fill(cutoff, float("-inf"))
+        choice = torch.multinomial(
+            torch.softmax(sorted_logits, dim=-1), num_samples=1
+        )
+        return sorted_indices.gather(-1, choice).squeeze(-1)
+
+    def _latent_append_text_inplace(self, Bridge, text, *, label="latent"):
+        old_mem = self.latent_mem
+        old_slots = old_mem.slots if old_mem is not None else 0
+        new_mem, new_h = Bridge.append_text(
+            self.model, self.tokeniser, old_mem, text, inplace=True
+        )
+        if new_mem is not old_mem:
+            Bridge.free(old_mem)
+        self.latent_mem = new_mem
+        if new_h is not None:
+            self._latent_last_h = new_h
+            self._latent_last_logits = None
+            return new_mem.slots - old_slots
+        return 0
+
+    def _think_latent_full(self, available_tools, requirements):
+        self.think_cycle += 1
+        Bridge = latent_bridge.AgentMemoryBridge
+        if self.latent_mem is None:
+            prompt = self._build_thinking_seed(requirements, available_tools)
+            self.latent_mem, self._latent_last_h = Bridge.prefill_seed(
+                self.model, self.tokeniser, prompt
+            )
+            self._latent_last_logits = None
+            self._think_context_key = self._think_context_snapshot()
+        else:
+            snap = self._think_context_snapshot()
+            updated_h = False
+            if snap != self._think_context_key:
+                update_text, changed = self._think_context_update(snap)
+                if update_text:
+                    added = self._latent_append_text_inplace(Bridge, update_text)
+                    if added > 0 and self._latent_last_h is not None:
+                        updated_h = True
+                    print(
+                        f"  [think() latent context update] agent={self.agent_id} "
+                        f"role={self.role} +{added} tokens "
+                        f"(changed: {', '.join(changed)})"
+                    )
+                self._think_context_key = snap
+            if not updated_h:
+                self._latent_append_text_inplace(Bridge, "\n")
+
+        steps = latent_bridge.get_latent_steps()
+        mode = latent_bridge.get_latent_think_mode()
+        tau = latent_bridge.get_latent_tau()
+        self.latent_mem, stats = Bridge.think_step_latent(
+            self.model,
+            self.latent_mem,
+            self._latent_last_h,
+            steps=steps,
+            mode=mode,
+            tau=tau,
+            inplace=True,
+        )
+        self._latent_last_h = None
+        self.latent_think_steps += steps
+        finite = bool(stats.get("finite", True))
+        print(
+            f"  [think() latent] agent={self.agent_id} role={self.role} "
+            f"steps={steps} mode={mode} slots={self.latent_mem.slots} "
+            f"finite={finite}"
+        )
+        if not finite:
+            print(
+                f"  [think() latent] WARNING: non-finite KV/hidden state detected "
+                f"for agent={self.agent_id}; releasing latent_mem to fall back safely."
+            )
+            self._release_latent_mem()
+        return "FORCE_DECIDE"
+
+    def _latent_logits_from_last_h(self, kv):
+        get_out = getattr(self.model, "get_output_embeddings", None)
+        out_emb = get_out() if callable(get_out) else None
+        w = kv._lm_head_weight(self.model)
+        bias = getattr(out_emb, "bias", None) if out_emb is not None else None
+        h = self._latent_last_h[:, -1, :].to(device=w.device, dtype=w.dtype)
+        if bias is not None:
+            bias = bias.to(device=w.device, dtype=w.dtype)
+        return torch.nn.functional.linear(h, w, bias).float()
+
+    def _think_latent_kv(self, available_tools, requirements):
+        self.think_cycle += 1
+        max_tokens = self._get_role_cap()
+        Bridge = latent_bridge.AgentMemoryBridge
+        kv = latent_bridge._kv()
+
+        if self.latent_mem is None:
+            prompt = self._build_thinking_seed(requirements, available_tools)
+            self.latent_mem, self._latent_last_h = Bridge.prefill_seed(
+                self.model, self.tokeniser, prompt
+            )
+            self._latent_last_logits = None
+            self._think_recent_ids.clear()
+            self._think_context_key = self._think_context_snapshot()
+        else:
+            snap = self._think_context_snapshot()
+            if snap != self._think_context_key:
+                update_text, changed = self._think_context_update(snap)
+                if update_text:
+                    added = self._latent_append_text_inplace(Bridge, update_text)
+                    print(
+                        f"  [think() latent context update] agent={self.agent_id} "
+                        f"role={self.role} +{added} tokens "
+                        f"(changed: {', '.join(changed)})"
+                    )
+                self._think_context_key = snap
+
+        stop_set = self._think_stop_set()
+        hit_degenerate = False
+        generated_ids = []
+        generated_chunk = ""
+        lg = None
+
+        with torch.no_grad(), latent_bridge._adapter_off_ctx(self.model):
+            for step in range(max_tokens):
+                if self._total_generated >= self.MAX_TOTAL_THINK_TOKENS:
+                    break
+
+                if step % 25 == 0:
+                    print(
+                        f"  [think() heartbeat] agent={self.agent_id} role={self.role} "
+                        f"step={step}/{max_tokens} total_generated={self._total_generated} "
+                        f"rep={self.THINK_REPETITION_PENALTY}/{len(set(self._think_recent_ids))}"
+                    )
+
+                if step == 0:
+                    if self._latent_last_h is not None:
+                        next_token_logits = self._latent_logits_from_last_h(kv)
+                    elif self._latent_last_logits is not None:
+                        next_token_logits = self._latent_last_logits.float().clone()
+                    else:
+                        raise ValueError(
+                            "latent_mem is present, but missing hidden state/logits to continue."
+                        )
+                else:
+                    next_token_logits = lg.float().clone()
+
+                next_token_tensor = self._sample_think_token(next_token_logits)
+                next_id = next_token_tensor.item()
+                self._total_generated += 1
+
+                if next_id in stop_set:
+                    break
+
+                self._think_recent_ids.append(next_id)
+                generated_ids.append(next_id)
+
+                self.latent_mem, lg, _ = kv.run(
+                    self.model,
+                    torch.tensor([[next_id]], dtype=torch.long),
+                    self.latent_mem,
+                    inplace=True,
+                )
+                self._latent_last_h = None
+                self._latent_last_logits = lg.detach()
+
+                if (
+                    step > 0
+                    and self._total_generated >= self.THINK_DEGEN_MIN_TOKENS
+                    and step % self.THINK_DEGEN_CHECK_EVERY == 0
+                ):
+                    generated_chunk = self.tokeniser.decode(
+                        generated_ids, skip_special_tokens=True
+                    )
+                    if self._looks_degenerate(generated_chunk):
+                        hit_degenerate = True
+                        print(
+                            f"  [think() early-stop] agent={self.agent_id} role={self.role} "
+                            f"generation looked degenerate at step={step}/{max_tokens} "
+                            f"-- ending cycle instead of spending the remaining budget."
+                        )
+                        break
+
+        if generated_ids:
+            generated_chunk = self.tokeniser.decode(
+                generated_ids, skip_special_tokens=True
+            )
+
+        if hit_degenerate:
+            self._release_latent_mem()
+
+        self.thought_process += sanitize_thought_text(
+            strip_special_tokens(generated_chunk)
+        )
+        return "FORCE_DECIDE"
+
     def think(self, available_roles=None, available_tools=None, requirements=None):
         """
         See class-level docstring/comments in the previous revision for the
         full history of fixes to this method -- unchanged in this pass.
         """
+        latent_mode = latent_bridge.get_latent_mode()
+        if latent_mode == "full":
+            return self._think_latent_full(available_tools, requirements)
+        if latent_mode == "kv":
+            return self._think_latent_kv(available_tools, requirements)
+
         max_tokens = self._get_role_cap() 
         self.think_cycle += 1
 
@@ -2021,74 +2277,119 @@ Your next action:"""
             requirements = self.requirements or []
 
         prompt = self._build_prompt(available_roles, available_tools, requirements)
-        model_device = serving._model_device(self.model)
-        if serving.is_v2():  # W1: the chat turn the v2 adapter was trained on
-            inputs = serving.encode(self.tokeniser, prompt, model_device)
-        else:
-            inputs = self.tokeniser(prompt, return_tensors="pt").to(model_device)
-        prompt_len = inputs["input_ids"].shape[1]
-
-        # N3: stop the moment a complete ACTION:/PAYLOAD: block exists,
-        # instead of always running the full max_new_tokens budget and
-        # discarding the wasted tail after the fact. Stateless (only reads
-        # input_ids each call), so the same instance is reused across the
-        # retry loop below.
-        stopping_criteria = StoppingCriteriaList([
-            # PATCH 47: role, so a decomposer's roll-up is not cut at a blank line.
-            _ActionPayloadStop(self.tokeniser, prompt_len, self._extract_first_balanced_object,
-                               role=self.role)
-        ])
-
+        latent_mode = latent_bridge.get_latent_mode()
         generated_text = None
-        for attempt in range(3):
-            # Sampled from attempt 0, not just on retry. Greedy-first meant
-            # the FIRST decide() of every agent was the one draw with no
-            # escape from a locked-in trajectory -- and a first attempt that
-            # degenerates has already cost a full 400-token generation by the
-            # time _looks_degenerate catches it. The retry loop below stays
-            # as a second net: each attempt is an independent draw, so a
-            # degenerate one is now genuinely re-rolled rather than switching
-            # decoding strategy mid-loop.
-            gen_kwargs = dict(
-                max_new_tokens=400,
-                min_new_tokens=4,
-                pad_token_id=self.tokeniser.eos_token_id,
-                do_sample=True,
-                temperature=0.7,
-                top_p=0.9,
-                repetition_penalty=1.15,
-                stopping_criteria=stopping_criteria,
-                # REVERTED (no_repeat_ngram_size=4 was here): the model
-                # routes around a blocked n-gram rather than obeying it --
-                # a blocked 4-gram comes back as a misspelling of itself
-                # ("thermodynamicaly" -> "thermodynamally" ->
-                # "thermodynamilly"), which is a fresh 4-gram every time, and
-                # one agent degenerated all the way into Cyrillic symbol-soup
-                # ("декор / деформа / деоторон"). Same failure mode as the
-                # original revert, and the sampling retry below did not
-                # rescue it. Repetition control is repetition_penalty alone
-                # again; clause-level repeats get cleaned downstream in
-                # _dedupe_repeated_sentences instead of by narrowing the
-                # vocabulary the model is allowed to spell correctly.
-            )
-            if serving.is_v2():
-                # W1 (S2, S3): no prompt-wide penalty -- it pushed the model
-                # off the request's own figures -- and an explicit stop on
-                # both end-of-turn ids.
-                del gen_kwargs["repetition_penalty"]
-                gen_kwargs["eos_token_id"] = serving.stop_ids(self.tokeniser)
-            with torch.no_grad():
-                outputs = self.model.generate(**inputs, **gen_kwargs)
-            generated_tokens = outputs[0][prompt_len:]
-            generated_text = self.tokeniser.decode(generated_tokens, skip_special_tokens=True).strip()
 
-            if not self._looks_degenerate(generated_text):
-                break
-            print(
-                f"  [decide() retry] attempt {attempt + 1} generation looked "
-                f"degenerate (repeated sentence or bracket noise) -- "
-                f"drawing a fresh sample."
+        if latent_mode in ("kv", "full") and self.latent_mem is not None:
+            if serving.is_v2():
+                decide_suffix = (
+                    f"\n<|im_end|>\n<|im_start|>user\n{prompt}"
+                    f"<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+                )
+            else:
+                decide_suffix = f"\n\n{prompt}\n"
+            snap_slots = latent_bridge.AgentMemoryBridge.snapshot(self.latent_mem)
+            action_stopper = _ActionPayloadStop(
+                self.tokeniser, 0, self._extract_first_balanced_object, role=self.role
             )
+            for attempt in range(3):
+                work_mem = None
+                try:
+                    generated_text, work_mem = latent_bridge.AgentMemoryBridge.decide_from_memory(
+                        self.model,
+                        self.tokeniser,
+                        self.latent_mem,
+                        decide_suffix,
+                        adapter_on=True,
+                        max_new_tokens=400,
+                        min_new_tokens=4,
+                        do_sample=True,
+                        temperature=0.7,
+                        top_p=0.9,
+                        stop_check_fn=action_stopper.should_stop_ids,
+                    )
+                finally:
+                    if work_mem is not None:
+                        latent_bridge.AgentMemoryBridge.free(work_mem)
+                    if self.latent_mem is not None and self.latent_mem.slots != snap_slots:
+                        self.latent_mem = latent_bridge.AgentMemoryBridge.rewind(
+                            self.latent_mem, snap_slots
+                        )
+                if not self._looks_degenerate(generated_text):
+                    break
+                print(
+                    f"  [decide() retry] attempt {attempt + 1} generation looked "
+                    f"degenerate (repeated sentence or bracket noise) -- "
+                    f"drawing a fresh sample."
+                )
+        else:
+            model_device = serving._model_device(self.model)
+            if serving.is_v2():  # W1: the chat turn the v2 adapter was trained on
+                inputs = serving.encode(self.tokeniser, prompt, model_device)
+            else:
+                inputs = self.tokeniser(prompt, return_tensors="pt").to(model_device)
+            prompt_len = inputs["input_ids"].shape[1]
+
+            # N3: stop the moment a complete ACTION:/PAYLOAD: block exists,
+            # instead of always running the full max_new_tokens budget and
+            # discarding the wasted tail after the fact. Stateless (only reads
+            # input_ids each call), so the same instance is reused across the
+            # retry loop below.
+            stopping_criteria = StoppingCriteriaList([
+                # PATCH 47: role, so a decomposer's roll-up is not cut at a blank line.
+                _ActionPayloadStop(self.tokeniser, prompt_len, self._extract_first_balanced_object,
+                                   role=self.role)
+            ])
+
+            for attempt in range(3):
+                # Sampled from attempt 0, not just on retry. Greedy-first meant
+                # the FIRST decide() of every agent was the one draw with no
+                # escape from a locked-in trajectory -- and a first attempt that
+                # degenerates has already cost a full 400-token generation by the
+                # time _looks_degenerate catches it. The retry loop below stays
+                # as a second net: each attempt is an independent draw, so a
+                # degenerate one is now genuinely re-rolled rather than switching
+                # decoding strategy mid-loop.
+                gen_kwargs = dict(
+                    max_new_tokens=400,
+                    min_new_tokens=4,
+                    pad_token_id=self.tokeniser.eos_token_id,
+                    do_sample=True,
+                    temperature=0.7,
+                    top_p=0.9,
+                    repetition_penalty=1.15,
+                    stopping_criteria=stopping_criteria,
+                    # REVERTED (no_repeat_ngram_size=4 was here): the model
+                    # routes around a blocked n-gram rather than obeying it --
+                    # a blocked 4-gram comes back as a misspelling of itself
+                    # ("thermodynamicaly" -> "thermodynamally" ->
+                    # "thermodynamilly"), which is a fresh 4-gram every time, and
+                    # one agent degenerated all the way into Cyrillic symbol-soup
+                    # ("декор / деформа / деоторон"). Same failure mode as the
+                    # original revert, and the sampling retry below did not
+                    # rescue it. Repetition control is repetition_penalty alone
+                    # again; clause-level repeats get cleaned downstream in
+                    # _dedupe_repeated_sentences instead of by narrowing the
+                    # vocabulary the model is allowed to spell correctly.
+                )
+                if serving.is_v2():
+                    # W1 (S2, S3): no prompt-wide penalty -- it pushed the model
+                    # off the request's own figures -- and an explicit stop on
+                    # both end-of-turn ids.
+                    del gen_kwargs["repetition_penalty"]
+                    gen_kwargs["eos_token_id"] = serving.stop_ids(self.tokeniser)
+                with torch.no_grad():
+                    outputs = self.model.generate(**inputs, **gen_kwargs)
+                generated_tokens = outputs[0][prompt_len:]
+                generated_text = self.tokeniser.decode(generated_tokens, skip_special_tokens=True).strip()
+
+                if not self._looks_degenerate(generated_text):
+                    break
+                print(
+                    f"  [decide() retry] attempt {attempt + 1} generation looked "
+                    f"degenerate (repeated sentence or bracket noise) -- "
+                    f"drawing a fresh sample."
+                )
 
         self.thought_process += f"\n{record_decision_text(strip_special_tokens(generated_text))}\n"
 
