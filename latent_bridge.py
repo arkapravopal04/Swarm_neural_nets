@@ -212,6 +212,7 @@ class AgentMemoryBridge:
         do_sample: bool = True,
         temperature: float = 0.7,
         top_p: float = 0.9,
+        repetition_penalty: float = 1.0,
         stop_ids: set[int] | None = None,
         stop_check_fn=None,
     ) -> tuple[str, object]:
@@ -242,6 +243,15 @@ class AgentMemoryBridge:
 
                 for _ in range(max_new_tokens):
                     step_logits = lg[0].float().cpu()
+                    if repetition_penalty != 1.0 and repetition_penalty > 0 and generated_ids:
+                        step_logits = step_logits.clone()
+                        recent = torch.tensor(list(set(generated_ids)), dtype=torch.long)
+                        seen = step_logits[recent]
+                        step_logits[recent] = torch.where(
+                            seen > 0,
+                            seen / float(repetition_penalty),
+                            seen * float(repetition_penalty),
+                        )
                     if (
                         len(generated_ids) < min_new_tokens
                         and stop_list

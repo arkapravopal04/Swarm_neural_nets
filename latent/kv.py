@@ -295,8 +295,10 @@ def think_latent(model, mem, init_hidden, steps, mode="rms_match", *,
         mem = mem.clone()
     E = _embed_weight(model)
     rms_e = _embed_rms(E) if mode == "rms_match" else None
-    if mode == "wa" and wa is None:
-        wa, _ = compute_wa(model)
+    if mode == "wa":
+        if wa is None:
+            wa, _ = compute_wa(model)
+        wa = wa.to(E.device, torch.float32)
 
     h = init_hidden
     finite = bool(torch.isfinite(h).all())

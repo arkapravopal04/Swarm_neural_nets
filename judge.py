@@ -315,6 +315,32 @@ class Judge:
                 f"{where}. " + stated + "Still reject if a figure stands for "
                 "the wrong quantity or the reasoning is wrong.\n\n")
 
+    @staticmethod
+    def _is_kv_object(x) -> bool:
+        """Duck-type check for kv.Memory / DynamicCache without importing torch or latent.kv."""
+        if x is None or isinstance(x, (str, bytes, int, float, bool)):
+            return False
+        if hasattr(x, "cache") and hasattr(x, "next_pos"):
+            return True
+        if hasattr(x, "key_cache") and hasattr(x, "value_cache"):
+            return True
+        if type(x).__name__ in ("Memory", "DynamicCache", "StaticCache", "SlidingWindowCache", "SinkCache"):
+            return True
+        return False
+
+    @classmethod
+    def _assert_text_only_input(cls, *values) -> None:
+        """Enforce Judge isolation: never allow KV Memory / cache objects into Judge."""
+        for val in values:
+            if val is None or isinstance(val, (str, bytes, int, float, bool)):
+                continue
+            if cls._is_kv_object(val):
+                raise TypeError("Judge isolation violation: KV Memory cannot be passed to Judge")
+            if isinstance(val, (list, tuple, set)):
+                cls._assert_text_only_input(*val)
+            elif isinstance(val, dict):
+                cls._assert_text_only_input(*val.keys(), *val.values())
+
     def deep_critique(self, output, subtask_spec, project_goal=None,
                       ungrounded_figures=None, figures_follow=False,
                       derivations_checked=None, request_labels=None,
@@ -335,6 +361,11 @@ class Judge:
 
         Returns {"verdict": "accept" | "reject", "reasoning": str}
         """
+        self._assert_text_only_input(
+            output, subtask_spec, project_goal,
+            ungrounded_figures, derivations_checked, request_labels,
+            tool_output, code_note, labelled_estimates, built_on, tool_code,
+        )
         if self.llm_call_fn is None:
             raise ValueError("deep_critique requires llm_call_fn to be set at Judge construction")
         # PATCH 62: "a = b - c" entries are derivations, the rest figures.
@@ -591,6 +622,11 @@ class Judge:
         whether the expensive path actually ran.
         """
         # ---------------- Tier 1 ----------------
+        self._assert_text_only_input(
+            output, project_goal,
+            ungrounded_figures, derivations_checked, request_labels,
+            tool_output, labelled_estimates, built_on, tool_code,
+        )
         fast_result = self.fast_check(output, output_type)
         if not fast_result["pass"]:
             return {"verdict": "execute", "reason": fast_result["error"], "tier": 1}

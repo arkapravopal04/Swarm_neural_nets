@@ -454,6 +454,9 @@ def _norm_answer(ans: str) -> str:
     if s.startswith("$"):
         s = s[1:].strip()
     s = s.replace(",", "").rstrip(".")
+    m = re.match(r"^([+-]?\d+(?:\.\d+)?)\s+[a-zA-Z]+$", s)
+    if m:
+        s = m.group(1)
     return s
 
 

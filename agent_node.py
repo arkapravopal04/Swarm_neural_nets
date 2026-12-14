@@ -1772,6 +1772,12 @@ Your next action:"""
             if reader_text
             else []
         )
+        if self.latent_mem is not None and self.latent_mem.slots > 4096:
+            kv = latent_bridge._kv()
+            idx = kv.pick_last(self.latent_mem, 2048 - kv.SINKS, lo=kv.SINKS)
+            trimmed = kv.keep(self.latent_mem, idx)
+            Bridge.free(self.latent_mem)
+            self.latent_mem = trimmed
         joined = self.latent_pool.get_joined(
             self.model, task_ids, reader_ids, max_slots_per_child=256
         )
@@ -1912,6 +1918,8 @@ Your next action:"""
         kv = latent_bridge._kv()
 
         if self.latent_mem is None:
+            if getattr(self, "_total_generated", 0) >= self.MAX_TOTAL_THINK_TOKENS:
+                return "FORCE_DECIDE"
             prompt = self._build_thinking_seed(requirements, available_tools)
             self._seed_latent_memory(Bridge, prompt)
             self._latent_last_logits = None

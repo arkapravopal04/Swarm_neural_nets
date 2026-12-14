@@ -433,6 +433,9 @@ class Orchestrator:
         if latent_bridge.is_latent_enabled():
             from latent_pool import LatentMemoryPool
             self.memory_pool = LatentMemoryPool()
+        self.latent_steps_total: int = 0
+        self.text_think_tokens_total: int = 0
+        self._final_pool_stats: Optional[Dict[str, Any]] = None
 
         # Hyperparameters
         self.energy_when_new_by_role = {
@@ -601,6 +604,20 @@ class Orchestrator:
             return "stressed"
         return "fine"
     
+    def _release_sender_latent_mem(self, agent_id: Optional[str]) -> None:
+        """Free a sender's latent_mem (if still live) when dropping a completion_request."""
+        if not agent_id:
+            return
+        live_sender = self.live_agents.get(agent_id)
+        if live_sender is None:
+            return
+        if getattr(live_sender, "latent_mem", None) is not None:
+            release_fn = getattr(live_sender, "_release_latent_mem", None)
+            if callable(release_fn):
+                release_fn()
+            else:
+                live_sender.KV_Cache = None
+
     def _route_events(self, events: List[Event]):
         """Routes incoming events with their payloads and updates agent activity trackers."""
         now = time.time()
@@ -617,6 +634,8 @@ class Orchestrator:
                 if stale_task and stale_task in self.abandoned_tasks:
                     print(f"  [stale-event] dropping {e.type} from {e.from_agent} "
                           f"for abandoned task {stale_task}.")
+                    if e.type == "completion_request":
+                        self._release_sender_latent_mem(e.from_agent)
                     continue
                 sender = None
                 tid = stale_task
@@ -624,6 +643,8 @@ class Orchestrator:
                     sender = self.colony.get_agent(e.from_agent)
                     if sender is None:
                         print(f"  [stale-event] dropping {e.type} from retired agent {e.from_agent}.")
+                        if e.type == "completion_request":
+                            self._release_sender_latent_mem(e.from_agent)
                         continue
                     tid = tid or getattr(sender, "task_id", None)
                 t_node = self.task_graph.tasks.get(tid) if tid else None
@@ -631,11 +652,15 @@ class Orchestrator:
                     if t_node.status in (2, 3):
                         print(f"  [stale-event] dropping {e.type} from {e.from_agent} "
                               f"for closed task {tid} (status={t_node.status}).")
+                        if e.type == "completion_request":
+                            self._release_sender_latent_mem(e.from_agent)
                         continue
                     if (e.from_agent and e.from_agent != "orchestrator"
                             and t_node.agent_id is not None and t_node.agent_id != e.from_agent):
                         print(f"  [stale-event] dropping {e.type} from stale owner {e.from_agent} "
                               f"for task {tid} (owner={t_node.agent_id}).")
+                        if e.type == "completion_request":
+                            self._release_sender_latent_mem(e.from_agent)
                         continue
 
             if e.type == "spawn_request":
@@ -762,6 +787,7 @@ class Orchestrator:
                 else:
                     # Retire unregistered live_agent immediately so it cannot spin every tick.
                     dropped_live = self.live_agents.pop(agent_id, None)
+                    self._record_agent_think_stats(dropped_live)
                     if dropped_live is not None:
                         dropped_live.KV_Cache = None
                         dropped_live.last_hidden_state = None
@@ -3883,10 +3909,19 @@ class Orchestrator:
             parent_node.last_active = time.time()
         resolved_parent_tid = parent_task_id or getattr(live_parent, "task_id", None)
         if self.memory_pool is not None and resolved_parent_tid:
-            child_ids = list(dict.fromkeys(
-                c.task_id
+            candidate_ids = [
+                getattr(c, "task_id", None)
                 for c in self.task_graph.direct_children(resolved_parent_tid)
-                if getattr(c, "task_id", None) and self.memory_pool.has(c.task_id)
+            ]
+            candidate_ids.extend(self.borrowed_tasks.get(resolved_parent_tid, []) or [])
+            if parent_node is not None:
+                for child_agent_id in getattr(parent_node, "children", ()) or ():
+                    child_agent = self.colony.get_agent(child_agent_id)
+                    if child_agent is not None:
+                        candidate_ids.append(getattr(child_agent, "task_id", None))
+            child_ids = list(dict.fromkeys(
+                cid for cid in candidate_ids
+                if cid and self.memory_pool.has(cid)
             ))
             if child_ids:
                 live_parent.latent_pool = self.memory_pool
@@ -4098,6 +4133,7 @@ class Orchestrator:
 
         if not task_id:
             print(f"Warning: completion_request from {agent_id} missing task_id, ignoring.")
+            self._release_sender_latent_mem(agent_id)
             return
 
         # FIX (repetition-collapse bug): a REPORT payload can degenerate into
@@ -4767,6 +4803,7 @@ class Orchestrator:
         # agent that died. The colony registry keeps it for the ledger.
         self.last_warned_report.pop(agent_id, None)
         finished = self.live_agents.pop(agent_id, None)
+        self._record_agent_think_stats(finished)
         if self.memory_pool is not None:
             if (
                 finished is not None
@@ -4777,10 +4814,16 @@ class Orchestrator:
                 finished.latent_mem = None
                 finished._latent_last_h = None
                 finished._latent_last_logits = None
-                pool_parent = self._pool_parent_key(
-                    task_node, getattr(finished, "parent_id", None)
-                )
-                self.memory_pool.put(task_id, mem_to_pool, parent_id=pool_parent)
+                if getattr(mem_to_pool, "slots", 0) <= 0:
+                    latent_bridge.AgentMemoryBridge.free(mem_to_pool)
+                else:
+                    pool_parent = self._pool_parent_key(
+                        task_node, getattr(finished, "parent_id", None)
+                    )
+                    try:
+                        self.memory_pool.put(task_id, mem_to_pool, parent_id=pool_parent)
+                    except Exception:
+                        latent_bridge.AgentMemoryBridge.free(mem_to_pool)
             self.memory_pool.release_children(task_id)
             if agent_id:
                 self.memory_pool.release_children(agent_id)
@@ -5014,6 +5057,7 @@ class Orchestrator:
         Returns the ghost context, which only the respawn path uses.
         """
         live_agent = self.live_agents.pop(agent_id, None)
+        self._record_agent_think_stats(live_agent)
         self.last_warned_report.pop(agent_id, None)
 
         # Overflow queued under this agent dies with it. It is keyed by
@@ -5189,6 +5233,10 @@ class Orchestrator:
                 cached_result = cached.get("result")
                 self.colony.store_result(task_id, cached_result)
                 task_node.result = cached_result
+                if self.memory_pool is not None:
+                    self.memory_pool.release_children(task_id)
+                    if agent_id:
+                        self.memory_pool.release_children(agent_id)
                 self._thread_results_to_unblocked_dependents(task_node)
 
                 if self._is_direct_child_of_parent(task_node, parent_id):
@@ -5430,6 +5478,49 @@ class Orchestrator:
             })
         return records
 
+    def _record_agent_think_stats(self, live_agent) -> None:
+        """Accumulate latent steps and text think tokens once per live agent."""
+        if live_agent is None or getattr(live_agent, "_think_stats_recorded", False):
+            return
+        self.latent_steps_total += int(getattr(live_agent, "latent_think_steps", 0) or 0)
+        tokens = getattr(live_agent, "total_think_tokens", None)
+        if tokens is None:
+            tokens = getattr(live_agent, "_total_generated", 0)
+        self.text_think_tokens_total += int(tokens or 0)
+        live_agent._think_stats_recorded = True
+
+    def _build_latent_telemetry(self) -> Dict[str, Any]:
+        """Build latent execution telemetry for the energy ledger and JSON trace."""
+        mode = latent_bridge.get_latent_mode()
+        pstats = self._final_pool_stats or (
+            self.memory_pool.stats() if self.memory_pool is not None else {}
+        )
+        latent_steps = self.latent_steps_total
+        text_tokens = self.text_think_tokens_total
+        for live_agent in self.live_agents.values():
+            if live_agent is not None and not getattr(live_agent, "_think_stats_recorded", False):
+                latent_steps += int(getattr(live_agent, "latent_think_steps", 0) or 0)
+                tok = getattr(live_agent, "total_think_tokens", None)
+                if tok is None:
+                    tok = getattr(live_agent, "_total_generated", 0)
+                text_tokens += int(tok or 0)
+        verdicts = getattr(self.colony, "verdict_counts", {}) or {}
+        accepts = int(verdicts.get("tier3_accept", 0) or 0)
+        rejects = int(verdicts.get("tier3_reject", 0) or 0)
+        checked = accepts + rejects
+        tier3_accept_rate = (accepts / checked) if checked > 0 else None
+        return {
+            "mode": mode,
+            "latent_steps_total": latent_steps,
+            "text_think_tokens_total": text_tokens,
+            "kv_joins": int(pstats.get("joins_performed", 0)),
+            "kv_compressions": int(pstats.get("compressions_performed", 0)),
+            "peak_kv_slots_gpu": int(pstats.get("peak_gpu_slots", 0)),
+            "peak_kv_slots_cpu": int(pstats.get("peak_cpu_slots", 0)),
+            "oom_fallbacks": int(pstats.get("oom_fallbacks", 0)),
+            "tier3_accept_rate": tier3_accept_rate,
+        }
+
     def _write_energy_trace(self, outcome: str) -> None:
         """Append this run's energy picture as one JSON line to
         energy_trace_path. Off (None) unless set -- tests call terminate()."""
@@ -5452,6 +5543,7 @@ class Orchestrator:
             "verdicts": dict(self.colony.verdict_counts),
             "ledger": dict(self.colony.energy_ledger),
             "tasks": self.run_trace.get("task_energy", []),
+            "latent": self._build_latent_telemetry(),
         }
         if getattr(self, "item_id", None) is not None:
             line["item_id"] = self.item_id
@@ -6461,6 +6553,24 @@ class Orchestrator:
             for cos, new_id, sib_id, desc in samples[:8]:
                 print(f"      {cos:.3f}  {new_id} ~ {sib_id}  {desc!r}")
 
+            latent_telemetry = self._build_latent_telemetry()
+            if latent_telemetry["mode"] != "off":
+                rate_str = (
+                    f"{100.0 * latent_telemetry['tier3_accept_rate']:.1f}%"
+                    if latent_telemetry["tier3_accept_rate"] is not None
+                    else "n/a"
+                )
+                print(chr(10) + "  LATENT EXECUTION")
+                print(f"    mode                      : {latent_telemetry['mode']}")
+                print(f"    latent_steps_total        : {latent_telemetry['latent_steps_total']}")
+                print(f"    text_think_tokens_total   : {latent_telemetry['text_think_tokens_total']}")
+                print(f"    kv_joins                  : {latent_telemetry['kv_joins']}")
+                print(f"    kv_compressions           : {latent_telemetry['kv_compressions']}")
+                print(f"    peak_kv_slots_gpu         : {latent_telemetry['peak_kv_slots_gpu']}")
+                print(f"    peak_kv_slots_cpu         : {latent_telemetry['peak_kv_slots_cpu']}")
+                print(f"    oom_fallbacks             : {latent_telemetry['oom_fallbacks']}")
+                print(f"    tier3_accept_rate         : {rate_str}")
+
             live_count = getattr(self, "_live_agents_at_terminate", len(self.live_agents))
             print(f"\n  live_agents at terminate : {live_count}")
             print(f"  peak live_agents        : {getattr(self, 'peak_live_agents', 'n/a')}")
@@ -6670,10 +6780,12 @@ class Orchestrator:
         self._live_agents_at_terminate = len(self.live_agents)
 
         for live_agent in self.live_agents.values():
+            self._record_agent_think_stats(live_agent)
             live_agent.KV_Cache = None
             live_agent.last_hidden_state = None
         self.live_agents.clear()
         if self.memory_pool is not None:
+            self._final_pool_stats = self.memory_pool.stats()
             self.memory_pool.clear()
 
         if self.memory_store is not None:

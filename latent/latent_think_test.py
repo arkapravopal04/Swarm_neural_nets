@@ -94,7 +94,7 @@ def _run_arm(model, tok, item, idx, arm, stop, wa, dev, max_new=1200):
         if "</think>" not in reply:
             close_text = "\n</think>\n\n"
             more_ids, mem = kv.decode(
-                model, mem, _encode(tok, close_text, dev), max_new=max_new, stop_ids=stop
+                model, mem, _encode(tok, close_text, dev), max_new=256, stop_ids=stop
             )
             reply = reply + close_text + tok.decode(more_ids, skip_special_tokens=True)
         return reply, mem.slots, None

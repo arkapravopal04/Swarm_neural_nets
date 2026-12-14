@@ -95,7 +95,7 @@ for mode in ["raw", "rms_match", "soft_proj", "wa"]:
     if mode == "rms_match":
         embed_rms = kv._embed_rms(E) * (cfg.hidden_size ** 0.5)
         e_norm_mean = stats.get("e_norm_mean", 0.0)
-        if abs(e_norm_mean - embed_rms) / embed_rms >= 0.05:
+        if abs(e_norm_mean - embed_rms) / embed_rms >= 0.01:
             fails.append("think_latent_rms_match")
     # restamp, decode, join work cleanly on top of out_m
     rs_lat = kv.restamp(model, m_lat, start=0)

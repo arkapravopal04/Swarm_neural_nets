@@ -18,6 +18,7 @@ def _top1(x, y):
     return float((x.argmax(-1) == y.argmax(-1)).float().mean())
 
 
+@torch.no_grad()
 def check_latent_step(model, a_ids, b_ids):
     mem_a, _, _, last_h = run_with_hidden(model, a_ids, logits=None)
     _, lg_ids, _ = run(model, b_ids, mem_a, logits="all")
