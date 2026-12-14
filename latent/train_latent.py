@@ -49,7 +49,8 @@ def coconut_loss(
     *,
     tau: float = 1.0,
     max_tokens: int = 512,
-) -> torch.Tensor:
+    skip_overlong: bool = False,
+) -> torch.Tensor | None:
     """Compute Coconut curriculum cross-entropy loss on target tokens after n_latent steps."""
     dev = kv._device(model)
     E = kv._embed_weight(model)
@@ -59,6 +60,8 @@ def coconut_loss(
     n_latent = int(ex_stage["n_latent"])
 
     if len(p_ids) + n_latent + len(t_ids) > max_tokens:
+        if skip_overlong:
+            return None
         avail_t = max_tokens - len(p_ids) - n_latent
         if avail_t < 1:
             keep_p = max(1, max_tokens - n_latent - 1)
@@ -76,6 +79,7 @@ def coconut_loss(
         input_ids=prefix_ids,
         use_cache=True,
         output_hidden_states=True,
+        logits_to_keep=1,
         position_ids=torch.arange(0, lp, device=dev)[None],
     )
     past = out.past_key_values
@@ -84,18 +88,20 @@ def coconut_loss(
     cur_pos = lp
 
     # Step B: differentiable continuous latent loop (no torch.no_grad!)
-    for _ in range(n_latent):
+    for step_i in range(n_latent):
         e = _soft_proj_diff(h, E, tau=tau)
         out = model(
             inputs_embeds=e,
             past_key_values=past,
             use_cache=True,
             output_hidden_states=True,
+            logits_to_keep=1,
             position_ids=torch.tensor([[cur_pos]], device=dev),
         )
         past = out.past_key_values
         h = out.hidden_states[-1][:, -1:, :]
-        first_logit = out.logits[:, -1:, :]
+        if step_i == n_latent - 1:
+            first_logit = out.logits[:, -1:, :]
         cur_pos += 1
 
     # Step C: target pass on top of cached prefix + latent KV (use_cache=False saves VRAM)
@@ -193,6 +199,7 @@ def train_curriculum(
     max_tokens: int = 512,
     epochs_per_stage=(0.5, 1.0, 1.0, 1.0),
     log_every: int = 25,
+    replay_prob: float = 0.20,
 ) -> dict:
     """Train LoRA with Coconut curriculum across stages, logging metrics and checkpoints."""
     if not train_examples:
@@ -234,11 +241,13 @@ def train_curriculum(
     best_stage = None
     stage_summaries = []
     global_opt_step = 0
+    skipped_overlong = 0
 
     for idx, (s, n_micro, n_opt) in enumerate(zip(stages, stage_micro_counts, stage_opt_counts)):
         model.train()
         optimizer.zero_grad(set_to_none=True)
         stage_items = _stage_micro_list(train_examples, n_micro, seed=42 + int(s))
+        stage_rng = random.Random(1000 + int(s))
         train_loss_sum = 0.0
         train_loss_count = 0
 
@@ -249,8 +258,17 @@ def train_curriculum(
 
             valid_micro = 0
             for ex in chunk:
-                ex_stage = latent_data.format_stage_example(ex, stage=s, c_latent=c_latent)
-                loss = coconut_loss(model, tok, ex_stage, tau=tau, max_tokens=max_tokens)
+                if s > 0 and replay_prob > 0.0 and stage_rng.random() < replay_prob:
+                    ex_s = stage_rng.randint(0, s - 1)
+                else:
+                    ex_s = s
+                ex_stage = latent_data.format_stage_example(ex, stage=ex_s, c_latent=c_latent)
+                loss = coconut_loss(
+                    model, tok, ex_stage, tau=tau, max_tokens=max_tokens, skip_overlong=True
+                )
+                if loss is None:
+                    skipped_overlong += 1
+                    continue
                 if not torch.isfinite(loss):
                     print(f"[stage {s} | step {opt_idx + 1}] WARNING: non-finite loss, skipping micro-step", flush=True)
                     del loss
@@ -351,6 +369,8 @@ def train_curriculum(
         "grad_accum": grad_accum,
         "tau": tau,
         "max_tokens": max_tokens,
+        "replay_prob": replay_prob,
+        "skipped_overlong": skipped_overlong,
         "best_stage": best_stage,
         "best_val_loss": round(best_metric, 6),
         "elapsed_s": round(time.perf_counter() - t_start, 2),
@@ -381,9 +401,19 @@ def _answers_match(pred: str, gold: str) -> bool:
     if p == g:
         return True
     try:
-        return abs(float(p) - float(g)) <= 1e-6
+        g_val = float(g)
     except ValueError:
         return False
+    if not math.isfinite(g_val):
+        return False
+    m = re.search(r"-?\d[\d,]*(?:\.\d+)?", pred)
+    if not m:
+        return False
+    try:
+        p_val = float(m.group(0).replace(",", ""))
+    except ValueError:
+        return False
+    return math.isfinite(p_val) and abs(p_val - g_val) <= 1e-6
 
 
 def eval_gsm8k_latent(
@@ -472,6 +502,7 @@ def eval_gsm8k_latent(
                         "id": ex["id"],
                         "gold": ex["answer"],
                         "pred": pred,
+                        "raw_reply": reply,
                         "parsed": parsed,
                         "correct": match,
                         "slots": mem.slots,
@@ -554,6 +585,12 @@ def _run_smoke() -> None:
     synth = latent_data.make_synthetic_examples(4)
     model = attach_latent_lora(base_model, r=4, alpha=8, dropout=0.05)
 
+    # 0. Answer matching checks
+    assert _answers_match("72 dollars", "72") is True
+    assert _answers_match("20%", "20") is True
+    assert _answers_match("25 books", "20") is False
+    assert _answers_match("$60", "60") is True
+
     # 1. stage=0 coconut_loss must match standard causal LM shifted CE (max diff < 1e-4)
     model.eval()
     ex0 = latent_data.format_stage_example(synth[0], stage=0, c_latent=4)
@@ -595,6 +632,9 @@ def _run_smoke() -> None:
     assert grad_norm > 0.0, f"expected grad_norm > 0, got {grad_norm}"
     model.zero_grad(set_to_none=True)
 
+    # 2b. skip_overlong=True returns None when sequence exceeds max_tokens
+    assert coconut_loss(model, tok, ex2, tau=1.0, max_tokens=5, skip_overlong=True) is None
+
     # 3. Full curriculum loop in a temp dir
     with tempfile.TemporaryDirectory() as tmpdir:
         summary = train_curriculum(
@@ -608,13 +648,21 @@ def _run_smoke() -> None:
             grad_accum=2,
             epochs_per_stage=(1.0, 1.0),
             log_every=1,
+            replay_prob=0.20,
         )
         best_dir = os.path.join(tmpdir, "best")
         best_cfg = os.path.join(best_dir, "adapter_config.json")
+        summary_path = os.path.join(tmpdir, "train_summary.json")
         assert os.path.isfile(best_cfg), f"missing {best_cfg}"
         assert os.path.isfile(os.path.join(tmpdir, "train_log.jsonl"))
-        assert os.path.isfile(os.path.join(tmpdir, "train_summary.json"))
+        assert os.path.isfile(summary_path)
         assert summary["best_stage"] in (0, 1)
+        assert summary["replay_prob"] == 0.20
+        assert "skipped_overlong" in summary
+        with open(summary_path, encoding="utf-8") as f:
+            written_summary = json.load(f)
+        assert written_summary["replay_prob"] == 0.20
+        assert "skipped_overlong" in written_summary
 
         model.load_adapter(best_dir, adapter_name="best")
         model.set_adapter("best")
@@ -622,6 +670,7 @@ def _run_smoke() -> None:
         # Quick eval helper check
         eval_res = eval_gsm8k_latent(model, tok, synth[:2], n_latent=2, max_new=8)
         assert eval_res["n"] == 2
+        assert all("raw_reply" in row for row in eval_res["results"])
 
     print("PASS train_latent smoke", flush=True)
 

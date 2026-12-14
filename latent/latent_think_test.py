@@ -34,6 +34,8 @@ ARMS = [
     "rms_64",
     "soft_12",
     "soft_16",
+    "soft_18",
+    "soft_24",
     "soft_32",
     "wa_16",
     "wa_32",
