@@ -42,6 +42,12 @@ def _soft_proj_diff(h: torch.Tensor, E: torch.Tensor, tau: float = 1.0) -> torch
     return torch.matmul(probs.to(E.dtype), E)
 
 
+def _get_backbone(model):
+    """Return inner Qwen3Model backbone (below CausalLM + PEFT wrapper) if present."""
+    m = model.get_base_model() if hasattr(model, "get_base_model") else model
+    return getattr(m, "model", None)
+
+
 def coconut_loss(
     model,
     tok,
@@ -54,6 +60,7 @@ def coconut_loss(
     """Compute Coconut curriculum cross-entropy loss on target tokens after n_latent steps."""
     dev = kv._device(model)
     E = kv._embed_weight(model)
+    backbone = _get_backbone(model)
 
     p_ids = tok.encode(ex_stage["prefix"], add_special_tokens=False)
     t_ids = tok.encode(ex_stage["target"], add_special_tokens=False)
@@ -74,45 +81,86 @@ def coconut_loss(
     lp = prefix_ids.shape[1]
     lt = target_ids.shape[1]
 
-    # Step A: prefix prefill (explicit position_ids, never pass cache_position)
-    out = model(
-        input_ids=prefix_ids,
-        use_cache=True,
-        output_hidden_states=True,
-        logits_to_keep=1,
-        position_ids=torch.arange(0, lp, device=dev)[None],
-    )
-    past = out.past_key_values
-    h = out.hidden_states[-1][:, -1:, :]
-    first_logit = out.logits[:, -1:, :]
-    cur_pos = lp
+    if backbone is not None:
+        # Fast, low-VRAM path: run inner backbone directly so we never store
+        # all 36 intermediate hidden_states tuples or run lm_head on latent steps 0..n-2.
 
-    # Step B: differentiable continuous latent loop (no torch.no_grad!)
-    for step_i in range(n_latent):
-        e = _soft_proj_diff(h, E, tau=tau)
-        out = model(
-            inputs_embeds=e,
+        # Step A: prefix prefill (explicit position_ids, never pass cache_position)
+        out = backbone(
+            input_ids=prefix_ids,
+            use_cache=True,
+            position_ids=torch.arange(0, lp, device=dev)[None],
+        )
+        past = out.past_key_values
+        h = out.last_hidden_state[:, -1:, :]
+        cur_pos = lp
+
+        # Step B: differentiable continuous latent loop (no torch.no_grad!)
+        for _ in range(n_latent):
+            e = _soft_proj_diff(h, E, tau=tau)
+            out = backbone(
+                inputs_embeds=e,
+                past_key_values=past,
+                use_cache=True,
+                position_ids=torch.tensor([[cur_pos]], device=dev),
+            )
+            past = out.past_key_values
+            h = out.last_hidden_state[:, -1:, :]
+            cur_pos += 1
+
+        W_lm = kv._lm_head_weight(model)
+        first_logit = F.linear(h.to(device=W_lm.device, dtype=W_lm.dtype), W_lm)
+
+        # Step C: target pass on top of cached prefix + latent KV (use_cache=False saves VRAM).
+        # Note: never enable HF gradient_checkpointing here because Qwen3DecoderLayer
+        # silently sets past_key_values=None when gradient_checkpointing is active.
+        target_out = model(
+            input_ids=target_ids,
             past_key_values=past,
+            use_cache=False,
+            position_ids=torch.arange(cur_pos, cur_pos + lt, device=dev)[None],
+        )
+    else:
+        # Fallback for non-standard wrappers
+        out = model(
+            input_ids=prefix_ids,
             use_cache=True,
             output_hidden_states=True,
             logits_to_keep=1,
-            position_ids=torch.tensor([[cur_pos]], device=dev),
+            position_ids=torch.arange(0, lp, device=dev)[None],
         )
         past = out.past_key_values
         h = out.hidden_states[-1][:, -1:, :]
-        if step_i == n_latent - 1:
-            first_logit = out.logits[:, -1:, :]
-        cur_pos += 1
+        first_logit = out.logits[:, -1:, :]
+        cur_pos = lp
 
-    # Step C: target pass on top of cached prefix + latent KV (use_cache=False saves VRAM)
-    target_out = model(
-        input_ids=target_ids,
-        past_key_values=past,
-        use_cache=False,
-        position_ids=torch.arange(cur_pos, cur_pos + lt, device=dev)[None],
-    )
+        for step_i in range(n_latent):
+            e = _soft_proj_diff(h, E, tau=tau)
+            out = model(
+                inputs_embeds=e,
+                past_key_values=past,
+                use_cache=True,
+                output_hidden_states=True,
+                logits_to_keep=1,
+                position_ids=torch.tensor([[cur_pos]], device=dev),
+            )
+            past = out.past_key_values
+            h = out.hidden_states[-1][:, -1:, :]
+            if step_i == n_latent - 1:
+                first_logit = out.logits[:, -1:, :]
+            cur_pos += 1
+
+        target_out = model(
+            input_ids=target_ids,
+            past_key_values=past,
+            use_cache=False,
+            position_ids=torch.arange(cur_pos, cur_pos + lt, device=dev)[None],
+        )
+
     all_logits = torch.cat([first_logit, target_out.logits[:, :-1, :]], dim=1)
-    return F.cross_entropy(all_logits[0].float(), target_ids[0])
+    loss = F.cross_entropy(all_logits[0].float(), target_ids[0])
+    del past, out, target_out, all_logits
+    return loss
 
 
 def attach_latent_lora(model, r: int = 16, alpha: int = 32, dropout: float = 0.05):
@@ -242,6 +290,7 @@ def train_curriculum(
     stage_summaries = []
     global_opt_step = 0
     skipped_overlong = 0
+    skipped_oom = 0
 
     for idx, (s, n_micro, n_opt) in enumerate(zip(stages, stage_micro_counts, stage_opt_counts)):
         model.train()
@@ -263,20 +312,27 @@ def train_curriculum(
                 else:
                     ex_s = s
                 ex_stage = latent_data.format_stage_example(ex, stage=ex_s, c_latent=c_latent)
-                loss = coconut_loss(
-                    model, tok, ex_stage, tau=tau, max_tokens=max_tokens, skip_overlong=True
-                )
-                if loss is None:
-                    skipped_overlong += 1
-                    continue
-                if not torch.isfinite(loss):
-                    print(f"[stage {s} | step {opt_idx + 1}] WARNING: non-finite loss, skipping micro-step", flush=True)
+                try:
+                    loss = coconut_loss(
+                        model, tok, ex_stage, tau=tau, max_tokens=max_tokens, skip_overlong=True
+                    )
+                    if loss is None:
+                        skipped_overlong += 1
+                        continue
+                    if not torch.isfinite(loss):
+                        print(f"[stage {s} | step {opt_idx + 1}] WARNING: non-finite loss, skipping micro-step", flush=True)
+                        del loss
+                        continue
+                    chunk_loss_sum += float(loss.detach())
+                    valid_micro += 1
+                    (loss / float(k_len)).backward()
                     del loss
+                except torch.cuda.OutOfMemoryError:
+                    skipped_oom += 1
+                    print(f"[stage {s} | step {opt_idx + 1}] WARNING: CUDA OOM on micro-step (total skipped_oom={skipped_oom}), clearing cache and skipping", flush=True)
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
                     continue
-                chunk_loss_sum += float(loss.detach())
-                valid_micro += 1
-                (loss / float(k_len)).backward()
-                del loss
 
             grad_norm = float(torch.nn.utils.clip_grad_norm_(trainable_params, max_norm=1.0))
             if valid_micro > 0 and math.isfinite(grad_norm):
@@ -371,6 +427,7 @@ def train_curriculum(
         "max_tokens": max_tokens,
         "replay_prob": replay_prob,
         "skipped_overlong": skipped_overlong,
+        "skipped_oom": skipped_oom,
         "best_stage": best_stage,
         "best_val_loss": round(best_metric, 6),
         "elapsed_s": round(time.perf_counter() - t_start, 2),
