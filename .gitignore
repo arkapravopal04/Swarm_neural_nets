@@ -62,3 +62,7 @@ FINISH_PLAN.md
 SCAN_REPORT.md
 AUDIT_REPORT.md
 LATENT_PLAN.txt
+LATENT_STORY.txt
+colab_out/
+watch_tower_latent_gate.json
+latent/*audit*.txt

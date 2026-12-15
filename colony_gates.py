@@ -18,6 +18,7 @@ items -- by default probe 4's thinking-on single call with the answer key
 re-keyed (P2's number, one sample per item).
 """
 import argparse
+import inspect
 import json
 import random
 import re
@@ -33,13 +34,29 @@ def read_jsonl(path):
         return [json.loads(line) for line in f if line.strip()]
 
 
-def scores(answers_path, ids=None):
+def _apply_grader(grader, responses):
+    if grader is None:
+        return grade(responses)
+    sig = inspect.signature(grader)
+    # Only required positionals decide the shape: g(responses, strict=False)
+    # is a batch grader, g(item_id, answer) a per-item one.
+    pos = [
+        p for p in sig.parameters.values()
+        if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        and p.default is inspect.Parameter.empty
+    ]
+    if len(pos) == 2:
+        return {r["id"]: float(grader(r["id"], r.get("answer"))) for r in responses}
+    return grader(responses)
+
+
+def scores(answers_path, ids=None, grader=None):
     """{item id: score in [0, 1]} by the official grader (not strict: colony
     answers are prose, and the baseline is graded the same way)."""
     responses = read_jsonl(answers_path)
     if ids is not None:
         responses = [r for r in responses if r["id"] in ids]
-    return grade(responses)
+    return _apply_grader(grader, responses)
 
 
 def grade(responses):
@@ -65,20 +82,66 @@ def _latest_summary_rows(path):
     return list(by_id.values())
 
 
-def per_item_mean(dirs):
+def _is_ungraded_ab_row(row):
+    iid = str(row.get("id") or "")
+    if iid.startswith("canary-"):
+        return True
+    if iid.startswith("T5-") and row.get("rubric_scores") is None:
+        return True
+    return False
+
+
+def _partition_ab_ids(dirs):
+    """Collect gradable IDs and skipped canary/ungraded-rubric IDs across run dirs."""
+    gradable, skipped = set(), set()
+    for d in dirs:
+        ans_path = Path(d) / "answers.jsonl"
+        if ans_path.exists():
+            for row in read_jsonl(ans_path):
+                iid = row.get("id")
+                if not iid:
+                    continue
+                if _is_ungraded_ab_row(row):
+                    skipped.add(iid)
+                else:
+                    gradable.add(iid)
+        sum_path = Path(d) / "summary.jsonl"
+        if sum_path.exists():
+            for row in _latest_summary_rows(sum_path):
+                iid = row.get("id")
+                if not iid:
+                    continue
+                if iid not in gradable and _is_ungraded_ab_row(row):
+                    skipped.add(iid)
+                elif iid not in skipped and row.get("status") == "error":
+                    gradable.add(iid)
+    gradable -= skipped
+    return gradable, sorted(skipped)
+
+
+def per_item_mean(dirs, grader=None, ids=None):
     acc, id_sets = {}, []
     for d in dirs:
         summary_rows = _latest_summary_rows(Path(d) / "summary.jsonl")
         errors = [r["id"] for r in summary_rows if r.get("status") == "error"]
+        if ids is not None:
+            errors = [eid for eid in errors if eid in ids]
         if errors:
             print(f"warning: {d} has {len(errors)} items that raised (scored 0; see logs/): {errors[:5]}")
-        s = scores(Path(d) / "answers.jsonl")
+        ans_path = Path(d) / "answers.jsonl"
+        if ans_path.exists() or not errors:
+            if grader is None:
+                s = scores(ans_path) if ids is None else scores(ans_path, ids=ids)
+            else:
+                s = scores(ans_path, grader=grader) if ids is None else scores(ans_path, ids=ids, grader=grader)
+        else:
+            s = {}
         for eid in errors:
             s.setdefault(eid, 0.0)
         id_sets.append(set(s))
         for k, v in s.items():
             acc.setdefault(k, []).append(v)
-    if any(ids != id_sets[0] for ids in id_sets):
+    if id_sets and any(s_ids != id_sets[0] for s_ids in id_sets):
         print("warning: the seed directories hold different items; means use whatever each item has")
     return {k: sum(v) / len(v) for k, v in acc.items()}
 
@@ -271,9 +334,366 @@ def cmd_judge(a):
             print(f"  {mark}{r['case']}: expect {r['expect']}, got {r['verdict']} -- {(r.get('reasoning') or '')[:160]!r}")
 
 
+def _summarize_latent_arm(dirs, *, item_ids=None):
+    rows, error_rows = [], 0
+    id_filter = set(item_ids) if item_ids is not None else None
+    for d in dirs:
+        for r in _latest_summary_rows(Path(d) / "summary.jsonl"):
+            if id_filter is not None and r.get("id") not in id_filter:
+                continue
+            if r.get("status") == "error":
+                # Gated by error_rows; an item that raised (often before its
+                # colony existed) has no cost to compare, so it stays out of
+                # the cost means instead of dragging them down or "missing".
+                error_rows += 1
+                continue
+            rows.append(r)
+    if not rows:
+        return {
+            "n_rows": 0,
+            "forward_passes_total": 0.0,
+            "peak_vram_mb": None,
+            "peak_agent_kv_slots": 0.0,
+            "vram": 0.0,
+            "oom_fallbacks": 0,
+            "latent_steps_total": 0.0,
+            "text_think_tokens_total": 0.0,
+            "tier3_accept_rate": None,
+            "missing_fwd_rows": 0,
+            "missing_kv_rows": 0,
+            "missing_oom_rows": 0,
+            "telemetry_error_rows": 0,
+            "error_rows": error_rows,
+            "nonfinite_logit_events": 0,
+        }
+    fwd_vals = [float(r["forward_passes_total"]) for r in rows if r.get("forward_passes_total") is not None]
+    missing_fwd_rows = len(rows) - len(fwd_vals)
+    fwds = statistics.mean(fwd_vals) if fwd_vals else 0.0
+
+    vram_mb_vals = [float(r["peak_vram_mb"]) for r in rows if r.get("peak_vram_mb") is not None]
+    peak_vram_mb = statistics.mean(vram_mb_vals) if vram_mb_vals else None
+
+    kv_slot_vals = [float(r["peak_agent_kv_slots"]) for r in rows if r.get("peak_agent_kv_slots") is not None]
+    missing_kv_rows = len(rows) - len(kv_slot_vals)
+    peak_agent_kv_slots = statistics.mean(kv_slot_vals) if kv_slot_vals else 0.0
+    vram = peak_agent_kv_slots
+
+    oom_vals = [int(r["oom_fallbacks"]) for r in rows if r.get("oom_fallbacks") is not None]
+    missing_oom_rows = len(rows) - len(oom_vals)
+    oom_fallbacks = sum(oom_vals)
+
+    telemetry_error_rows = sum(1 for r in rows if r.get("telemetry_error"))
+    nonfinite = sum(int(r.get("nonfinite_logit_events") or 0) for r in rows)
+
+    latent_steps = statistics.mean(float(r.get("latent_steps_total") or 0) for r in rows)
+    text_think_tokens = statistics.mean(float(r.get("text_think_tokens_total") or 0) for r in rows)
+    accepts = sum(int(r.get("tier3_accept") or 0) for r in rows)
+    rejects = sum(int(r.get("tier3_reject") or 0) for r in rows)
+    if accepts + rejects > 0:
+        tier3_accept_rate = accepts / (accepts + rejects)
+    else:
+        rate_vals = [float(r["tier3_accept_rate"]) for r in rows if r.get("tier3_accept_rate") is not None]
+        tier3_accept_rate = statistics.mean(rate_vals) if rate_vals else None
+    return {
+        "n_rows": len(rows),
+        "forward_passes_total": fwds,
+        "peak_vram_mb": peak_vram_mb,
+        "peak_agent_kv_slots": peak_agent_kv_slots,
+        "vram": vram,
+        "oom_fallbacks": oom_fallbacks,
+        "latent_steps_total": latent_steps,
+        "text_think_tokens_total": text_think_tokens,
+        "tier3_accept_rate": tier3_accept_rate,
+        "missing_fwd_rows": missing_fwd_rows,
+        "missing_kv_rows": missing_kv_rows,
+        "missing_oom_rows": missing_oom_rows,
+        "telemetry_error_rows": telemetry_error_rows,
+        "error_rows": error_rows,
+        "nonfinite_logit_events": nonfinite,
+    }
+
+
+def _dir_item_ids(d, ids=None):
+    """Item ids a run dir covers: answered rows plus rows that raised."""
+    got = set()
+    ans_path = Path(d) / "answers.jsonl"
+    if ans_path.exists():
+        got |= {r.get("id") for r in read_jsonl(ans_path) if r.get("id")}
+    sum_path = Path(d) / "summary.jsonl"
+    if sum_path.exists():
+        got |= {r.get("id") for r in _latest_summary_rows(sum_path)
+                if r.get("id") and r.get("status") == "error"}
+    if ids is not None:
+        got &= set(ids)
+    return got
+
+
+def _row_modes(dirs, item_ids):
+    """{latent_mode: count} over the summary rows of item_ids (None = not recorded)."""
+    modes = {}
+    wanted = set(item_ids)
+    for d in dirs:
+        sum_path = Path(d) / "summary.jsonl"
+        if not sum_path.exists():
+            continue
+        for r in _latest_summary_rows(sum_path):
+            if r.get("id") not in wanted or r.get("status") == "error":
+                continue   # a row that raised before the colony existed has no mode; error_rows gates it
+            for key in ("latent_mode", "executor_latent_mode"):
+                if key == "executor_latent_mode" and key not in r:
+                    continue
+                m = r.get(key)
+                modes[m] = modes.get(m, 0) + 1
+    return modes
+
+
+def evaluate_latent_ab(
+    arm_dirs,
+    base_dirs,
+    *,
+    max_drop_pp=2.0,
+    max_fwd_ratio=0.60,
+    max_vram_ratio=0.60,
+    max_oom=0,
+    max_error_rows=0,
+    arm_mode=None,
+    expected_ids=None,
+    grader=None,
+) -> dict:
+    """Evaluate Condition 1 latent A/B gate comparing latent arm vs off baseline.
+
+    Fail-closed at run level too: every seed dir of both arms must cover the
+    same items (and every gradable id in expected_ids, when given); rows must
+    have run in the stated mode (base 'off', arm `arm_mode` or one non-off
+    mode); and at most max_error_rows items per arm may have raised.
+    """
+    if grader is None:
+        gradable_ids, skipped_ungraded_ids = _partition_ab_ids(list(arm_dirs) + list(base_dirs))
+        if gradable_ids:
+            arm_scores = per_item_mean(arm_dirs, ids=gradable_ids)
+            base_scores = per_item_mean(base_dirs, ids=gradable_ids)
+        else:
+            arm_scores, base_scores = {}, {}
+    else:
+        skipped_ungraded_ids = []
+        arm_scores = per_item_mean(arm_dirs, grader=grader)
+        base_scores = per_item_mean(base_dirs, grader=grader)
+    arm_id_set = set(arm_scores)
+    base_id_set = set(base_scores)
+    missing_from_arm = sorted(base_id_set - arm_id_set)
+    missing_from_base = sorted(arm_id_set - base_id_set)
+    ids = sorted(arm_id_set & base_id_set)
+    items_matched_ok = bool(ids) and not missing_from_arm and not missing_from_base
+
+    # Seed dirs with different coverage would average items over different
+    # seed counts (and pool cost rows over different item mixes).
+    scope = gradable_ids if grader is None else None
+    dir_sets = {str(d): _dir_item_ids(d, scope) for d in list(arm_dirs) + list(base_dirs)}
+    uneven_dirs = sorted(d for d, got in dir_sets.items() if got != set(ids))
+    seed_coverage_ok = bool(ids) and not uneven_dirs
+
+    expected_missing = []
+    if expected_ids is not None:
+        skipped = set(skipped_ungraded_ids)
+        expected_missing = sorted(
+            i for i in set(expected_ids)
+            if i not in ids and i not in skipped and not str(i).startswith("canary-")
+        )
+    coverage_ok = items_matched_ok and seed_coverage_ok and not expected_missing
+
+    arm_modes = _row_modes(arm_dirs, ids)
+    base_modes = _row_modes(base_dirs, ids)
+    base_mode_ok = bool(base_modes) and set(base_modes) == {"off"}
+    if arm_mode is not None:
+        arm_mode_ok = bool(arm_modes) and set(arm_modes) == {str(arm_mode)}
+    else:
+        arm_mode_ok = len(arm_modes) == 1 and next(iter(arm_modes)) not in (None, "off")
+    mode_ok = base_mode_ok and arm_mode_ok
+
+    arm_score = statistics.mean(arm_scores[i] for i in ids) if ids else 0.0
+    base_score = statistics.mean(base_scores[i] for i in ids) if ids else 0.0
+    score_diff_pp = (arm_score - base_score) * 100.0
+    score_ok = bool(ids) and (score_diff_pp >= -float(max_drop_pp) - 1e-9)
+
+    arm_stats = _summarize_latent_arm(arm_dirs, item_ids=ids)
+    base_stats = _summarize_latent_arm(base_dirs, item_ids=ids)
+
+    telemetry_ok = (
+        arm_stats["telemetry_error_rows"] == 0
+        and base_stats["telemetry_error_rows"] == 0
+    )
+
+    base_fwds = base_stats["forward_passes_total"]
+    arm_fwds = arm_stats["forward_passes_total"]
+    fwd_telemetry_ok = (
+        telemetry_ok
+        and arm_stats["n_rows"] > 0
+        and base_stats["n_rows"] > 0
+        and arm_stats["missing_fwd_rows"] == 0
+        and base_stats["missing_fwd_rows"] == 0
+        and base_fwds > 0
+        and arm_fwds > 0
+    )
+    fwd_ratio = (arm_fwds / base_fwds) if fwd_telemetry_ok else None
+    fwd_ok = bool(
+        fwd_telemetry_ok
+        and fwd_ratio is not None
+        and (fwd_ratio <= float(max_fwd_ratio) + 1e-9)
+    )
+
+    base_kv_slots = base_stats["peak_agent_kv_slots"]
+    arm_kv_slots = arm_stats["peak_agent_kv_slots"]
+    kv_telemetry_ok = (
+        telemetry_ok
+        and arm_stats["n_rows"] > 0
+        and base_stats["n_rows"] > 0
+        and arm_stats["missing_kv_rows"] == 0
+        and base_stats["missing_kv_rows"] == 0
+        and base_kv_slots > 0
+        and arm_kv_slots > 0
+    )
+    kv_vram_ratio = (arm_kv_slots / base_kv_slots) if kv_telemetry_ok else None
+    vram_ok = bool(
+        kv_telemetry_ok
+        and kv_vram_ratio is not None
+        and (kv_vram_ratio <= float(max_vram_ratio) + 1e-9)
+    )
+
+    base_vram_mb = base_stats["peak_vram_mb"]
+    arm_vram_mb = arm_stats["peak_vram_mb"]
+    if (
+        base_vram_mb is not None
+        and arm_vram_mb is not None
+        and base_vram_mb > 0
+        and arm_vram_mb > 0
+    ):
+        peak_vram_mb_ratio = arm_vram_mb / base_vram_mb
+    else:
+        peak_vram_mb_ratio = None
+
+    arm_oom = arm_stats["oom_fallbacks"]
+    oom_ok = bool(
+        telemetry_ok
+        and arm_stats["n_rows"] > 0
+        and arm_stats["missing_oom_rows"] == 0
+        and (arm_oom <= int(max_oom))
+    )
+    errors_ok = (
+        arm_stats["error_rows"] <= int(max_error_rows)
+        and base_stats["error_rows"] <= int(max_error_rows)
+    )
+    # A decide step that hit NaN/Inf logits raised and was respawned; the arm
+    # may still answer, but its latent path is numerically broken.
+    nonfinite_ok = arm_stats["nonfinite_logit_events"] == 0 and base_stats["nonfinite_logit_events"] == 0
+    passed = bool(coverage_ok and mode_ok and errors_ok and nonfinite_ok
+                  and score_ok and fwd_ok and vram_ok and oom_ok)
+
+    return {
+        "passed": passed,
+        "n_items": len(ids),
+        "missing_from_arm": missing_from_arm,
+        "missing_from_base": missing_from_base,
+        "uneven_seed_dirs": uneven_dirs,
+        "expected_missing": expected_missing,
+        "arm_modes": {str(k): v for k, v in arm_modes.items()},
+        "base_modes": {str(k): v for k, v in base_modes.items()},
+        "skipped_ungraded_ids": skipped_ungraded_ids,
+        "arm": {"score": arm_score, **arm_stats},
+        "base": {"score": base_score, **base_stats},
+        "score_diff_pp": score_diff_pp,
+        "fwd_ratio": fwd_ratio,
+        "vram_ratio": kv_vram_ratio,
+        "kv_vram_ratio": kv_vram_ratio,
+        "peak_vram_mb_ratio": peak_vram_mb_ratio,
+        "oom_fallbacks": arm_oom,
+        "checks": {
+            "items_matched": items_matched_ok,
+            "coverage": coverage_ok,
+            "latent_mode": mode_ok,
+            "error_rows": errors_ok,
+            "nonfinite_logits": nonfinite_ok,
+            "telemetry_ok": telemetry_ok,
+            "score": score_ok,
+            "fwd_ratio": fwd_ok,
+            "vram_ratio": vram_ok,
+            "oom_fallbacks": oom_ok,
+        },
+        "thresholds": {
+            "max_drop_pp": float(max_drop_pp),
+            "max_fwd_ratio": float(max_fwd_ratio),
+            "max_vram_ratio": float(max_vram_ratio),
+            "max_oom": int(max_oom),
+            "max_error_rows": int(max_error_rows),
+        },
+    }
+
+
+def _print_latent_ab_table(res):
+    arm, base = res["arm"], res["base"]
+    chk, thr = res["checks"], res["thresholds"]
+    tag = lambda ok: "PASS" if ok else "FAIL"
+    fmt_opt = lambda v, spec=".2f": "n/a" if v is None else format(v, spec)
+    drop_thr = f">= -{thr['max_drop_pp']:.2f}pp"
+    fwd_thr = f"<= {thr['max_fwd_ratio']:.2f}"
+    vram_thr = f"<= {thr['max_vram_ratio']:.2f}"
+    oom_thr = f"<= {thr['max_oom']}"
+    print(f"Latent A/B gate on {res['n_items']} items:")
+    if not chk.get("coverage", True):
+        print(f"  COVERAGE FAIL: missing_from_arm={res['missing_from_arm'][:5]} "
+              f"missing_from_base={res['missing_from_base'][:5]} "
+              f"uneven_seed_dirs={res.get('uneven_seed_dirs')} "
+              f"expected_missing={res.get('expected_missing', [])[:5]}")
+    if not chk.get("latent_mode", True):
+        print(f"  MODE FAIL: arm rows {res.get('arm_modes')}, base rows {res.get('base_modes')}")
+    if not chk.get("error_rows", True):
+        print(f"  ERROR ROWS FAIL: arm {arm['error_rows']}, base {base['error_rows']} "
+              f"(max {thr.get('max_error_rows', 0)})")
+    if res.get("skipped_ungraded_ids"):
+        print(f"  skipped ungraded/canary:   {res['skipped_ungraded_ids']}")
+    print(f"  {'metric':<26} {'arm':>12} {'base':>12} {'ratio/diff':>14} {'threshold':>16} {'status':>8}")
+    print(f"  {'score (%)':<26} {arm['score'] * 100:>11.2f}% {base['score'] * 100:>11.2f}% "
+          f"{res['score_diff_pp']:>+12.2f}pp {drop_thr:>16} {tag(chk['score']):>8}")
+    print(f"  {'forward_passes_total':<26} {arm['forward_passes_total']:>12.1f} {base['forward_passes_total']:>12.1f} "
+          f"{fmt_opt(res['fwd_ratio'], '.3f'):>14} {fwd_thr:>16} {tag(chk['fwd_ratio']):>8}")
+    kv_ratio = res.get("kv_vram_ratio", res.get("vram_ratio"))
+    kv_status = tag(chk["vram_ratio"])
+    print(f"  {'peak_agent_kv_slots':<26} {arm['peak_agent_kv_slots']:>12.1f} {base['peak_agent_kv_slots']:>12.1f} "
+          f"{fmt_opt(kv_ratio, '.3f'):>14} {vram_thr:>16} {kv_status:>8}")
+    print(f"  {'peak_vram_mb (info)':<26} {fmt_opt(arm.get('peak_vram_mb'), '.1f'):>12} "
+          f"{fmt_opt(base.get('peak_vram_mb'), '.1f'):>12} "
+          f"{fmt_opt(res.get('peak_vram_mb_ratio'), '.3f'):>14} {'(info)':>16} {'info':>8}")
+    print(f"  {'oom_fallbacks (total)':<26} {arm['oom_fallbacks']:>12d} {base['oom_fallbacks']:>12d} "
+          f"{res['oom_fallbacks']:>14d} {oom_thr:>16} {tag(chk['oom_fallbacks']):>8}")
+    print(f"  {'latent_steps_total':<26} {arm['latent_steps_total']:>12.1f} {base['latent_steps_total']:>12.1f}")
+    print(f"  {'text_think_tokens_total':<26} {arm['text_think_tokens_total']:>12.1f} {base['text_think_tokens_total']:>12.1f}")
+    print(f"  {'tier3_accept_rate':<26} {fmt_opt(arm['tier3_accept_rate'], '.3f'):>12} "
+          f"{fmt_opt(base['tier3_accept_rate'], '.3f'):>12}")
+    print(f"Condition 1 GATE: {tag(res['passed'])}")
+
+
+def cmd_latent_ab(a):
+    res = evaluate_latent_ab(
+        a.arm,
+        a.base,
+        max_drop_pp=a.max_drop_pp,
+        max_fwd_ratio=a.max_fwd_ratio,
+        max_vram_ratio=a.max_vram_ratio,
+        max_oom=a.max_oom,
+        max_error_rows=a.max_error_rows,
+        arm_mode=a.arm_mode,
+        expected_ids=(
+            [line.strip() for line in Path(a.expected_ids_file).read_text(encoding="utf-8").splitlines()
+             if line.strip()]
+            if a.expected_ids_file else None
+        ),
+    )
+    _print_latent_ab_table(res)
+    return 0 if res["passed"] else 1
+
+
 def main(argv=None):
     sys.stdout.reconfigure(errors="replace")   # model answers carry "≈" etc.; Windows consoles are cp1252
-    ap =argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
     for name in ("time", "g5", "p1", "judge"):
         sub.add_parser(name).add_argument("dirs", nargs="+")
@@ -283,8 +703,21 @@ def main(argv=None):
     g4 = sub.add_parser("g4")
     g4.add_argument("--arm", action="extend", nargs="+", required=True)
     g4.add_argument("--base", action="extend", nargs="+", required=True)
+    lab = sub.add_parser("latent_ab")
+    lab.add_argument("--arm", action="extend", nargs="+", required=True)
+    lab.add_argument("--base", action="extend", nargs="+", required=True)
+    lab.add_argument("--max-drop-pp", type=float, default=2.0)
+    lab.add_argument("--max-fwd-ratio", type=float, default=0.60)
+    lab.add_argument("--max-vram-ratio", type=float, default=0.60)
+    lab.add_argument("--max-oom", type=int, default=0)
+    lab.add_argument("--max-error-rows", type=int, default=0)
+    lab.add_argument("--arm-mode", choices=("kv", "full"), default=None,
+                     help="mode every arm row must have run in (default: any one non-off mode)")
+    lab.add_argument("--expected-ids-file", default=None,
+                     help="file with one item id per line; every gradable one must be scored")
     a = ap.parse_args(argv)
-    {"time": cmd_time, "g6": cmd_g6, "g4": cmd_g4, "g5": cmd_g5, "p1": cmd_p1, "judge": cmd_judge}[a.cmd](a)
+    return {"time": cmd_time, "g6": cmd_g6, "g4": cmd_g4, "g5": cmd_g5,
+            "p1": cmd_p1, "judge": cmd_judge, "latent_ab": cmd_latent_ab}[a.cmd](a)
 
 
 if __name__ == "__main__":

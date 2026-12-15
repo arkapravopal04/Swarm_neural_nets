@@ -298,6 +298,7 @@ def test_hive_latent_off_uses_legacy_path(monkeypatch, tiny_model, tok):
     assert agent.latent_mem is None
     assert agent.latent_think_steps == 0
     assert agent.KV_Cache is not None
+    assert agent.peak_kv_slots >= agent.KV_Cache.get_seq_length() > 0
 
     action, payload = agent.decide(available_tools=[], requirements=[])
     assert action == "REPORT"
@@ -306,9 +307,11 @@ def test_hive_latent_off_uses_legacy_path(monkeypatch, tiny_model, tok):
     assert len(decide_called) == 0
     assert agent.latent_mem is None
 
+    peak_before_report = agent.peak_kv_slots
     agent.report(payload)
     assert agent.KV_Cache is None
     assert agent.latent_mem is None
+    assert agent.peak_kv_slots == peak_before_report and peak_before_report > 0
 
 
 # ---------------------------------------------------------------------------
@@ -350,13 +353,15 @@ def test_hive_latent_kv_think_decide_and_free(monkeypatch, tiny_model, tok):
 
     seen_calls = []
     freed_mems = []
+    free_kwargs = []
     orig_decide_from_mem = latent_bridge.AgentMemoryBridge.decide_from_memory
     orig_free = latent_bridge.AgentMemoryBridge.free
 
-    def spy_free(mem):
+    def spy_free(mem, **kw):
         if mem is not None:
             freed_mems.append(mem)
-        return orig_free(mem)
+            free_kwargs.append(kw)
+        return orig_free(mem, **kw)
 
     def spy_decide_from_mem(model, t, mem, decide_suffix, **kwargs):
         seen_calls.append(decide_suffix)
@@ -384,6 +389,7 @@ def test_hive_latent_kv_think_decide_and_free(monkeypatch, tiny_model, tok):
     assert agent.latent_mem is None
     assert agent._latent_last_h is None
     assert len(freed_mems) == 3
+    assert free_kwargs[-1].get("empty_cache") is True
 
 
 def test_hive_latent_kv_degenerate_clears_mem_and_die_frees_mem(monkeypatch, tiny_model, tok):
@@ -470,14 +476,13 @@ def test_hive_latent_full_think_tool_injection_second_cycle_decide_and_free(
     assert agent.latent_mem is not None
     assert agent.latent_mem.slots == seed_len + steps
 
-    # Cycle 2 with NO updates: appends "\n" + `steps` latent vectors cleanly
+    # Cycle 2 with NO updates: reuses _latent_last_h and appends `steps` latent vectors
     slots_before_c2 = agent.latent_mem.slots
-    nl_len = len(tok.encode("\n", add_special_tokens=False))
     res2 = agent.think(available_tools=[], requirements=[])
     assert res2 == "FORCE_DECIDE"
     assert agent._total_generated == 0
     assert agent.latent_think_steps == 2 * steps
-    assert agent.latent_mem.slots == slots_before_c2 + nl_len + steps
+    assert agent.latent_mem.slots == slots_before_c2 + steps
 
     # Cycle 3 WITH tool-result injection: appends tool update tokens + `steps` latent vectors
     slots_before_c3 = agent.latent_mem.slots
@@ -599,3 +604,186 @@ def test_watch_tower_adapter_rule_peft_model(monkeypatch, tok, latent_mode, serv
 
     agent.KV_Cache = None
     assert agent.latent_mem is None
+
+
+# ---------------------------------------------------------------------------
+# 5. Role budgets, soft_proj top_k/stop_cos, join_many, and ghost_extractor
+# ---------------------------------------------------------------------------
+
+
+def test_latent_role_step_budgets_and_executor_mode(monkeypatch):
+    for var in (
+        "HIVE_LATENT_STEPS",
+        "HIVE_LATENT_STEPS_DECOMPOSER",
+        "HIVE_LATENT_STEPS_EXECUTOR",
+        "HIVE_LATENT_STEPS_VERIFIER",
+        "HIVE_LATENT_STEPS_POST_TOOL",
+        "HIVE_LATENT_EXECUTOR_MODE",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    assert latent_bridge.get_latent_steps_for_role("decomposer") == 12
+    assert latent_bridge.get_latent_steps_for_role("executor") == 16
+    assert latent_bridge.get_latent_steps_for_role("verifier") == 12
+    assert latent_bridge.get_latent_steps_for_role("executor", has_tool_result=True) == 6
+    assert latent_bridge.get_latent_steps_for_role("decomposer", has_tool_result=True) == 6
+
+    monkeypatch.setenv("HIVE_LATENT_STEPS", "20")
+    assert latent_bridge.get_latent_steps_for_role("decomposer") == 20
+    assert latent_bridge.get_latent_steps_for_role("executor") == 20
+
+    monkeypatch.setenv("HIVE_LATENT_STEPS_DECOMPOSER", "8")
+    assert latent_bridge.get_latent_steps_for_role("decomposer") == 8
+    assert latent_bridge.get_latent_steps_for_role("decomposer", has_tool_result=True) == 6
+
+    monkeypatch.setenv("HIVE_LATENT_STEPS_POST_TOOL", "4")
+    assert latent_bridge.get_latent_steps_for_role("executor", has_tool_result=True) == 4
+
+    monkeypatch.setenv("HIVE_LATENT", "full")
+    assert latent_bridge.get_latent_mode_for_role("executor") == "full"
+    assert latent_bridge.get_latent_mode_for_role("decomposer") == "full"
+
+    monkeypatch.setenv("HIVE_LATENT_EXECUTOR_MODE", "kv")
+    assert latent_bridge.get_latent_mode_for_role("executor") == "kv"
+    assert latent_bridge.get_latent_mode_for_role("decomposer") == "full"
+    assert latent_bridge.get_latent_mode_for_role("verifier") == "full"
+
+
+def test_soft_proj_top_k_stop_cos_and_join_many(tiny_model):
+    from latent import kv
+
+    mem, _, _, init_h = kv.run_with_hidden(
+        tiny_model, torch.tensor([[1, 2, 3, 4]], dtype=torch.long)
+    )
+    mem_tk, stats_tk = kv.think_latent(
+        tiny_model,
+        mem,
+        init_h,
+        steps=8,
+        mode="soft_proj",
+        top_k=16,
+        stop_cos=0.9999,
+        min_steps=4,
+    )
+    assert stats_tk["finite"] is True
+    assert 4 <= stats_tk["steps_executed"] <= 8
+    assert mem_tk.slots == mem.slots + stats_tk["steps_executed"]
+
+    mem_es, stats_es = kv.think_latent(
+        tiny_model,
+        mem,
+        init_h,
+        steps=8,
+        mode="soft_proj",
+        top_k=16,
+        stop_cos=-1.0,
+        min_steps=4,
+    )
+    assert stats_es["finite"] is True
+    assert stats_es["steps_executed"] == 4
+    assert mem_es.slots == mem.slots + 4
+
+    m1, _, _ = kv.run(tiny_model, torch.tensor([[1, 2, 3]], dtype=torch.long))
+    m2, _, _ = kv.run(tiny_model, torch.tensor([[4, 5]], dtype=torch.long))
+    m3, _, _ = kv.run(tiny_model, torch.tensor([[6, 7, 8, 9]], dtype=torch.long))
+    joined_many = kv.join_many(tiny_model, [m1, m2, m3])
+    joined_iter = kv.join(tiny_model, kv.join(tiny_model, m1, m2), m3)
+    assert joined_many.slots == joined_iter.slots
+    assert joined_many.next_pos == joined_iter.next_pos
+
+    probe = torch.tensor([[10, 11]], dtype=torch.long)
+    _, lg_many, _ = kv.run(tiny_model, probe, joined_many)
+    _, lg_iter, _ = kv.run(tiny_model, probe, joined_iter)
+    max_kl = float(kv.kl(lg_many, lg_iter).max().item())
+    assert max_kl < 1e-3
+
+
+def test_ghost_extractor_dead_full_agent(monkeypatch, tiny_model, tok):
+    import ghost_extractor
+
+    monkeypatch.setenv("HIVE_LATENT", "full")
+    monkeypatch.delenv("HIVE_SERVING", raising=False)
+
+    agent = _make_agent(tiny_model, tok)
+    agent.thought_process = ""
+    agent.thought_shadow = "some latent shadow representation"
+    agent.die("stopped in latent mode")
+    agent.last_hidden_state = torch.zeros(1, 64)
+
+    record = ghost_extractor.extract(agent)
+    assert "[latent-shadow]" not in record["thought_process"]
+    assert record["thought_shadow"] == "some latent shadow representation"
+    assert record["last_hidden_state"] is None
+
+
+def test_has_tool_result_not_sticky_across_subsequent_non_tool_cycles(monkeypatch, tiny_model, tok):
+    monkeypatch.setenv("HIVE_LATENT", "full")
+    monkeypatch.setenv("HIVE_LATENT_STEPS", "10")
+    monkeypatch.setenv("HIVE_LATENT_STEPS_POST_TOOL", "6")
+    monkeypatch.delenv("HIVE_LATENT_STEPS_VERIFIER", raising=False)
+    monkeypatch.delenv("HIVE_SERVING", raising=False)
+
+    seen_flags = []
+    orig_get_steps = latent_bridge.get_latent_steps_for_role
+
+    def spy_get_steps(role, *, has_tool_result=False):
+        seen_flags.append(has_tool_result)
+        return orig_get_steps(role, has_tool_result=has_tool_result)
+
+    monkeypatch.setattr(latent_bridge, "get_latent_steps_for_role", spy_get_steps)
+
+    agent = _make_agent(tiny_model, tok, role="verifier")
+    # Cycle 1: initial think -> no tool result
+    agent.think(available_tools=["run_code"], requirements=[])
+    assert agent.latent_think_steps == 10
+
+    # Cycle 2: fresh tool result arrives -> uses post-tool budget (6)
+    agent.last_tool_result = "[TOOL RESULT - run_code]: value=7"
+    agent.think(available_tools=["run_code"], requirements=[])
+    assert agent.latent_think_steps == 16
+
+    # Cycle 3: no new tool result (last_tool_result unchanged) -> must NOT stay sticky
+    agent.think(available_tools=["run_code"], requirements=[])
+    assert agent.latent_think_steps == 26
+    assert seen_flags == [False, True, False]
+    agent.KV_Cache = None
+
+
+def test_decide_from_memory_raises_on_nonfinite_logits(monkeypatch, tiny_model, tok):
+    kv = latent_bridge._kv()
+    mem, _ = latent_bridge.AgentMemoryBridge.prefill_seed(tiny_model, tok, "hello world")
+
+    orig_run = kv.run
+
+    def _nan_run(model, ids, mem_arg=None, **kw):
+        out_mem, lg, h = orig_run(model, ids, mem_arg, **kw)
+        bad_lg = lg.clone()
+        bad_lg[0, 0] = float("nan")
+        return out_mem, bad_lg, h
+
+    monkeypatch.setattr(kv, "run", _nan_run)
+    before = latent_bridge.NONFINITE_LOGIT_EVENTS
+    with pytest.raises(RuntimeError, match="Non-finite logits"):
+        latent_bridge.AgentMemoryBridge.decide_from_memory(
+            tiny_model, tok, mem, "decide:", max_new_tokens=4
+        )
+    assert latent_bridge.NONFINITE_LOGIT_EVENTS == before + 1
+
+
+def test_decide_from_memory_top_p_sampling_path(tiny_model, tok):
+    mem, _ = latent_bridge.AgentMemoryBridge.prefill_seed(tiny_model, tok, "hello world")
+    torch.manual_seed(0)
+    text, work_mem = latent_bridge.AgentMemoryBridge.decide_from_memory(
+        tiny_model,
+        tok,
+        mem,
+        "decide:",
+        max_new_tokens=5,
+        do_sample=True,
+        temperature=0.8,
+        top_p=0.9,
+    )
+    assert isinstance(text, str)
+    assert work_mem is not None
+    latent_bridge.AgentMemoryBridge.free(work_mem)
+

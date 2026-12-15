@@ -9,6 +9,7 @@ import re
 from dataclasses import dataclass
 
 import torch
+import torch.nn.functional as F
 
 try:
     from transformers import DynamicCache
@@ -160,7 +161,7 @@ def _run_ids(model, ids, mem=None, *, inplace=False, logits="last", capture_q=Fa
             elif logits == "last" and last_chunk:
                 outs.append(out.logits[:, -1].float())
             if return_hidden and last_chunk:
-                last_h = out.hidden_states[-1][:, -1:, :].detach().float()
+                last_h = out.hidden_states[-1][:, -1:, :].detach().float().clone()
     finally:
         for h in hooks:
             h.remove()
@@ -231,7 +232,7 @@ def run_embeds(model, embeds, mem=None, *, inplace=False, logits="last", return_
         lg = out.logits.float()
     elif logits == "last":
         lg = out.logits[:, -1].float()
-    last_h = out.hidden_states[-1][:, -1:, :].detach().float() if return_hidden else None
+    last_h = out.hidden_states[-1][:, -1:, :].detach().float().clone() if return_hidden else None
     return new, lg, last_h
 
 
@@ -264,12 +265,34 @@ def _embed_rms(E, chunk=16384):
     return total / max(n, 1)
 
 
-def project_latent(h, E, mode="rms_match", *, rms_e=None, tau=1.0, wa=None) -> torch.Tensor:
+def _apply_top_p(sorted_probs: torch.Tensor, top_p: float) -> torch.Tensor:
+    """Apply nucleus probability cutoff to descending-sorted probabilities."""
+    cum_probs = sorted_probs.cumsum(dim=-1)
+    mask = (cum_probs - sorted_probs) >= float(top_p)
+    mask[..., 0] = False
+    masked = sorted_probs.masked_fill(mask, 0.0)
+    return masked / masked.sum(dim=-1, keepdim=True).clamp_min(1e-12)
+
+
+def project_latent(h, E, mode="rms_match", *, rms_e=None, tau=1.0, wa=None,
+                   top_k=None, top_p=1.0) -> torch.Tensor:
     """Projects hidden state h [..., D] into input embedding space matching E [V, D]."""
     if mode == "raw":
         return h.to(device=E.device, dtype=E.dtype)
     if mode == "soft_proj":
         logits = torch.matmul(h.to(device=E.device, dtype=E.dtype), E.T).float() / float(tau)
+        if top_k is not None and 0 < top_k < logits.shape[-1]:
+            vals, idx = torch.topk(logits, top_k, dim=-1)
+            probs = vals.softmax(dim=-1)
+            if 0.0 < top_p < 1.0:
+                probs = _apply_top_p(probs, top_p)
+            E_sel = E[idx]
+            return (probs.unsqueeze(-2) @ E_sel.float()).squeeze(-2).to(E.dtype)
+        if 0.0 < top_p < 1.0:
+            sorted_logits, sorted_idx = torch.sort(logits, descending=True, dim=-1)
+            sorted_probs = _apply_top_p(sorted_logits.softmax(dim=-1), top_p)
+            probs = torch.zeros_like(logits).scatter_(-1, sorted_idx, sorted_probs)
+            return torch.matmul(probs.to(E.dtype), E)
         probs = logits.softmax(dim=-1)
         return torch.matmul(probs.to(E.dtype), E)
     hf = h.to(E.device).float()
@@ -287,7 +310,9 @@ def project_latent(h, E, mode="rms_match", *, rms_e=None, tau=1.0, wa=None) -> t
 
 @torch.no_grad()
 def think_latent(model, mem, init_hidden, steps, mode="rms_match", *,
-                 inplace=False, tau=1.0, wa=None, logit_lens_k=0):
+                 inplace=False, tau=1.0, wa=None, logit_lens_k=0,
+                 top_k=None, top_p=1.0, stop_cos=None, min_steps=4,
+                 return_last_h=False, compute_entropy: bool = False):
     """Runs `steps` continuous latent thinking steps on top of `mem`."""
     if mem is None or init_hidden is None:
         raise ValueError("think_latent requires non-None mem and init_hidden")
@@ -302,27 +327,60 @@ def think_latent(model, mem, init_hidden, steps, mode="rms_match", *,
 
     h = init_hidden
     finite = bool(torch.isfinite(h).all())
-    h_norms, e_norms, logit_lens_list = [], [], []
-    for _ in range(steps):
-        e = project_latent(h, E, mode=mode, rms_e=rms_e, tau=tau, wa=wa)
+    h_norms, e_norms, logit_lens_tensors, logit_lens_entropy = [], [], [], []
+    steps_executed = 0
+    for step in range(steps):
+        if not finite:
+            break
+        h_prev = h
+        e = project_latent(h, E, mode=mode, rms_e=rms_e, tau=tau, wa=wa,
+                           top_k=top_k, top_p=top_p)
+        if not torch.isfinite(e).all():
+            finite = False
+            break
         mem, lg, h = run_embeds(model, e, mem, inplace=True,
                                 logits="last" if logit_lens_k > 0 else None,
                                 return_hidden=True)
-        finite = finite and bool(torch.isfinite(e).all() and torch.isfinite(h).all())
+        steps_executed += 1
         e_norms.append(float(e.float().norm()))
+        if not torch.isfinite(h).all():
+            finite = False
+            break
         h_norms.append(float(h.float().norm()))
         if logit_lens_k > 0 and lg is not None:
-            logit_lens_list.append(torch.topk(lg[0], logit_lens_k).indices.cpu().tolist())
+            logit_lens_tensors.append(torch.topk(lg[0], logit_lens_k).indices)
+            if compute_entropy:
+                lp = F.log_softmax(lg[0].float(), dim=-1)
+                p = lp.exp()
+                ent = float(-(torch.where(p > 0, p * lp, torch.zeros_like(lp))).sum(-1).item())
+                logit_lens_entropy.append(ent)
+        if stop_cos is not None and (step + 1) >= min_steps:
+            cos = F.cosine_similarity(h_prev.float().flatten(1), h.float().flatten(1)).item()
+            if cos >= stop_cos:
+                break
+
+    logit_lens_list = (
+        torch.stack(logit_lens_tensors, dim=0).cpu().tolist()
+        if logit_lens_tensors
+        else []
+    )
 
     stats = {
         "mode": mode,
         "steps": steps,
+        "steps_executed": steps_executed,
         "finite": finite,
         "h_norm_min": min(h_norms) if h_norms else 0.0,
         "h_norm_max": max(h_norms) if h_norms else 0.0,
+        "h_norm_last": h_norms[-1] if h_norms else 0.0,
         "e_norm_mean": (sum(e_norms) / len(e_norms)) if e_norms else 0.0,
+        "e_norm_max": max(e_norms) if e_norms else 0.0,
         "logit_lens": logit_lens_list,
     }
+    if logit_lens_k > 0:
+        stats["logit_lens_entropy"] = logit_lens_entropy
+    if return_last_h:
+        return mem, stats, h
     return mem, stats
 
 
@@ -336,7 +394,7 @@ def keep(mem, idx):
     pairs = []
     for k, v in cache_layers(mem.cache):
         i = idx.to(k.device)
-        pairs.append((k.index_select(2, i).clone(), v.index_select(2, i).clone()))
+        pairs.append((k.index_select(2, i), v.index_select(2, i)))
     return Memory(build_cache(pairs), mem.pos[idx.to(mem.pos.device)].clone(), mem.next_pos)
 
 
@@ -363,6 +421,60 @@ def join(model, a, b):
     pairs = [(torch.cat([ka, kb], 2), torch.cat([va, vb], 2))
              for (ka, va), (kb, vb) in zip(cache_layers(a.cache), cache_layers(b.cache))]
     return Memory(build_cache(pairs), torch.cat([a.pos, b.pos.to(a.pos.device)]), b.next_pos)
+
+
+@torch.no_grad()
+def join_many(model, mems):
+    """Join a non-empty sequence of Memory objects without mutating any input."""
+    mems = list(mems)
+    if not mems:
+        raise ValueError("join_many requires a non-empty sequence of Memory objects")
+    if len(mems) == 1:
+        return mems[0].clone()
+
+    all_layers = [cache_layers(m.cache) for m in mems]
+    n_layers = 0
+    first_non_empty_idx = None
+    for idx, layers in enumerate(all_layers):
+        if len(layers) > 0:
+            n_layers = len(layers)
+            first_non_empty_idx = idx
+            break
+    if n_layers == 0:
+        return mems[0].clone()
+
+    pos_dev = mems[0].pos.device
+    running_pos = mems[0].next_pos
+    deltas = [None]
+    pos_parts = [mems[0].pos.to(pos_dev)]
+    for m in mems[1:]:
+        n = m.slots
+        new_p = torch.arange(running_pos, running_pos + n, device=m.pos.device)
+        deltas.append(new_p - m.pos)
+        pos_parts.append(new_p.to(pos_dev))
+        running_pos += n
+    new_pos = torch.cat(pos_parts, dim=0)
+
+    inv_freq, _ = _rotary(model)
+    pairs = []
+    for layer_idx in range(n_layers):
+        k_dev = all_layers[first_non_empty_idx][layer_idx][0].device
+        v_dev = all_layers[first_non_empty_idx][layer_idx][1].device
+        k_list = []
+        v_list = []
+        for piece_idx, layers in enumerate(all_layers):
+            if not layers:
+                continue
+            k, v = layers[layer_idx]
+            if piece_idx > 0 and k.shape[2] > 0:
+                k = _rope(k.float(), deltas[piece_idx].to(k.device), inv_freq).to(k.dtype)
+            k_list.append(k.to(k_dev))
+            v_list.append(v.to(v_dev))
+        k_cat = k_list[0].clone() if len(k_list) == 1 else torch.cat(k_list, dim=2)
+        v_cat = v_list[0].clone() if len(v_list) == 1 else torch.cat(v_list, dim=2)
+        pairs.append((k_cat, v_cat))
+
+    return Memory(build_cache(pairs), new_pos, running_pos)
 
 
 # --- scoring ------------------------------------------------------------------

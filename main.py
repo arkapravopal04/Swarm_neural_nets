@@ -238,6 +238,28 @@ def _require_adapter_weights(adapter_path):
             "or pass 'none' for the base model.")
 
 
+def _resolve_load_dtype(torch):
+    """(torch dtype, normalised HIVE_DTYPE). Unset -> fp16, the dtype every
+    baseline (adapter v2.1 G1-G3, Kaggle T4) was measured in; 'auto' picks
+    bf16 only on a bf16-native GPU."""
+    _dt = (os.environ.get("HIVE_DTYPE") or "").strip().lower()
+    if _dt in ("", "fp16", "float16"):
+        return torch.float16, _dt
+    if _dt in ("bf16", "bfloat16"):
+        return torch.bfloat16, _dt
+    if _dt == "auto":
+        if torch.cuda.is_available():
+            try:
+                bf16_native = torch.cuda.is_bf16_supported(including_emulation=False)
+            except TypeError:
+                bf16_native = torch.cuda.get_device_capability()[0] >= 8
+            return (torch.bfloat16 if bf16_native else torch.float16), _dt
+        return torch.float16, _dt
+    raise ValueError(
+        f"Invalid HIVE_DTYPE={_dt!r}; expected '', 'fp16', 'float16', 'bf16', 'bfloat16', or 'auto'"
+    )
+
+
 def load_model(adapter_path=None):
     """Base model + tokenizer (+ adapter), as this run serves them. Shared by
     build_orchestrator() and hive_kaggle.ipynb so both load the same way.
@@ -258,8 +280,14 @@ def load_model(adapter_path=None):
     if tokeniser.pad_token_id is None:
         tokeniser.pad_token = tokeniser.eos_token
 
+    load_dtype, _dt = _resolve_load_dtype(torch)
+    print(f"[DTYPE] Loading base model in {load_dtype} (HIVE_DTYPE={_dt or 'default(fp16)'})")
+
     base_model = AutoModelForCausalLM.from_pretrained(
-        MODEL_NAME, torch_dtype=torch.float16, device_map="auto", **rev
+        MODEL_NAME,
+        torch_dtype=load_dtype,
+        device_map="auto",
+        **rev
     )
 
     if adapter_path.lower() == "none":  # the base arm: no adapter at all
@@ -268,6 +296,12 @@ def load_model(adapter_path=None):
         model.hive_no_adapter = True  # serving.adapter_off: nothing to disable, on purpose
     else:
         print(f"Loading LoRA adapter: {adapter_path} ...")
+        try:
+            import peft.tuners.lora.torchao as _pt
+            _pt.is_torchao_available = lambda: False
+            print("[peft] torchao LoRA dispatch disabled (fp16/bf16 base, no torchao weights).")
+        except (ImportError, AttributeError) as e:
+            print(f"[peft] torchao dispatch patch not applied ({type(e).__name__}); peft default used.")
         model = PeftModel.from_pretrained(base_model, adapter_path)
         _check_serving_profile(adapter_path, tokeniser, base_revision=base_rev, prof=prof)
     model.eval()
@@ -298,10 +332,14 @@ def build_orchestrator() -> Orchestrator:
         print(f"[latent] HIVE_LATENT={latent_mode}")
     else:
         latent_steps = latent_bridge.get_latent_steps()
+        dec_steps = latent_bridge.get_latent_steps_for_role("decomposer")
+        exe_steps = latent_bridge.get_latent_steps_for_role("executor")
+        ver_steps = latent_bridge.get_latent_steps_for_role("verifier")
         latent_think_mode = latent_bridge.get_latent_think_mode()
         latent_tau = latent_bridge.get_latent_tau()
         print(f"[latent] HIVE_LATENT={latent_mode} "
-              f"(steps={latent_steps}, mode={latent_think_mode}, tau={latent_tau})")
+              f"(steps={latent_steps} [dec={dec_steps}/exe={exe_steps}/ver={ver_steps}], "
+              f"mode={latent_think_mode}, tau={latent_tau})")
 
     model, tokeniser = load_model()
 

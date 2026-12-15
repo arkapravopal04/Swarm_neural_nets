@@ -460,7 +460,7 @@ class Judge:
             "The OUTPUT block above is already finished. Do not continue, "
             "extend, or add to it -- everything you write from here on is "
             "your own critique, not a continuation of the agent's answer.\n"
-            + (f"A code check found: {code_note}.\n" if code_note else "")
+            + (f"A code check found: {str(code_note).rstrip('.')}.\n" if code_note else "")
             + ("First write a brief REASONING (2-4 sentences) checking: (1) every figure and "
                "arithmetic step against the request, (2) whether any choice or conclusion "
                "matches that comparison, and (3) whether every part of the subtask is answered. "
@@ -590,6 +590,7 @@ class Judge:
         labelled_estimates=None,
         built_on=None,
         tool_code=None,
+        code_note=None,
     ) -> dict:
         """
         The single entry point the orchestrator calls. Aggregates all three
@@ -625,7 +626,7 @@ class Judge:
         self._assert_text_only_input(
             output, project_goal,
             ungrounded_figures, derivations_checked, request_labels,
-            tool_output, labelled_estimates, built_on, tool_code,
+            tool_output, labelled_estimates, built_on, tool_code, code_note,
         )
         fast_result = self.fast_check(output, output_type)
         if not fast_result["pass"]:
@@ -744,7 +745,8 @@ class Judge:
                     "derivations_checked": derivations_checked,
                     "request_labels": request_labels, "tool_output": tool_output,
                     "labelled_estimates": list(labelled_estimates or []),
-                    "built_on": list(built_on or []), "tool_code": tool_code}
+                    "built_on": list(built_on or []), "tool_code": tool_code,
+                    "code_note": code_note}
         optional = {k: v for k, v in optional.items()
                     if v is not None and v != [] and v != "" and v is not False}
         self._last_uncapped_reasoning = None
@@ -761,9 +763,12 @@ class Judge:
                 note = None  # a failed check is no finding
             if note:
                 first_reason = critique["reasoning"]
+                recheck_kwargs = dict(optional)
+                existing_note = recheck_kwargs.pop("code_note", None)
+                combined_note = f"{existing_note}; {note}" if existing_note else note
                 critique = self.deep_critique(output, getattr(agent, "task", None),
                                               project_goal=project_goal,
-                                              code_note=note, **optional)
+                                              code_note=combined_note, **recheck_kwargs)
                 recheck = {"note": note, "verdict": critique["verdict"],
                            "first_reason_chars": len(str(first_reason or ""))}
         out = {"verdict": "execute" if critique["verdict"] == "reject" else "promote",

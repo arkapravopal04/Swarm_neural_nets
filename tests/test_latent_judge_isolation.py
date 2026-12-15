@@ -520,3 +520,194 @@ def test_a5_cache_hit_releases_children_and_parent_notification_includes_borrowe
     _drain_events(orch)
     assert "t-borrowed" in parent.pending_latent_task_ids
     orch.terminate()
+
+
+def test_missing_request_entity_note_school_trip():
+    task_desc = (
+        "A school trip has 45 students and 5 teachers. "
+        "Train tickets cost 900 per person. Calculate the total train cost."
+    )
+    request_labels = ["45 students", "5 teachers", "900 per person"]
+
+    note_missing = Orchestrator._missing_request_entity_note(
+        "Total cost: 45 * 900 = 40,500.",
+        task_desc,
+        request_labels,
+    )
+    assert "5 teachers" in note_missing
+
+    note_with_sum = Orchestrator._missing_request_entity_note(
+        "Total cost: 50 * 900 = 45,000.",
+        task_desc,
+        request_labels,
+    )
+    assert note_with_sum == ""
+
+    note_with_both = Orchestrator._missing_request_entity_note(
+        "For 45 students and 5 teachers, total cost is 50 * 900 = 45,000.",
+        task_desc,
+        request_labels,
+    )
+    assert note_with_both == ""
+
+    hospital_subtask = {
+        "description": "Choose the cheaper transport between 3 cold-box vans and 2 refrigerated trucks.",
+        "parent_task_id": "t-root",
+    }
+    hospital_labels = ["4 villages", "3 cold-box vans", "2 refrigerated trucks", "28,000 rupees per van"]
+    note_hospital = Orchestrator._missing_request_entity_note(
+        "3 cold-box vans cost 3 * 28,000 = 84,000 rupees.",
+        hospital_subtask,
+        hospital_labels,
+    )
+    assert note_hospital == ""
+
+
+def test_judge_rejects_kv_in_code_note(tiny_model):
+    mem, _, _ = kv.run(tiny_model, torch.tensor([[1, 2, 3]], dtype=torch.long))
+    dummy_agent = SimpleNamespace(
+        role="executor", warning_count=0, fail_reason="", task="Compute 2+2"
+    )
+    judge = Judge(llm_call_fn=lambda prompt: "VERDICT: accept")
+
+    with pytest.raises(TypeError, match="Judge isolation violation"):
+        judge.decide(dummy_agent, "4", "text", code_note=mem, needs_deep_check=True)
+
+    with pytest.raises(TypeError, match="Judge isolation violation"):
+        judge.decide(dummy_agent, "4", "text", code_note=mem.cache, needs_deep_check=True)
+
+    with pytest.raises(TypeError, match="Judge isolation violation"):
+        judge.deep_critique("4", "Compute 2+2", code_note=mem)
+
+    with pytest.raises(TypeError, match="Judge isolation violation"):
+        judge.deep_critique("4", "Compute 2+2", code_note=mem.cache)
+
+
+def test_latent_step_energy_billing_and_telemetry(monkeypatch, tiny_model, tok):
+    monkeypatch.setenv("HIVE_LATENT", "full")
+    monkeypatch.delenv("HIVE_SERVING", raising=False)
+
+    orch = _make_orchestrator(tiny_model, tok)
+    aid = orch.spawn_agent("decomposer", "t-root")
+    agent = orch.live_agents[aid]
+    monkeypatch.setattr(agent, "decide", lambda *a, **kw: ("THINK", None))
+
+    # Tick 1: 20 latent steps -> 20 // 16 = 1 marginal energy, remainder=4, total cost = 1 + 1 = 2
+    monkeypatch.setenv("HIVE_LATENT_STEPS_DECOMPOSER", "20")
+    orch._run_live_agents()
+    assert orch._latent_step_energy_rem[aid] == 4
+    assert orch.colony.energy_ledger["think_tick"] == 2
+
+    # Tick 2: +35 latent steps -> cumulative 39 steps -> 39 // 16 = 2 marginal energy, remainder=7, cost = 1 + 2 = 3 (total 5)
+    monkeypatch.setenv("HIVE_LATENT_STEPS_DECOMPOSER", "35")
+    orch._run_live_agents()
+    assert orch._latent_step_energy_rem[aid] == 7
+    assert orch.colony.energy_ledger["think_tick"] == 5
+
+    telemetry = orch._build_latent_telemetry()
+    assert telemetry["forward_passes_total"] > 0
+    assert telemetry["latent_steps_total"] == 55
+    orch.terminate()
+
+
+
+# --- baseline protection (re-audit 2026-12-15) -------------------------------
+
+def test_entity_note_is_off_by_default(monkeypatch):
+    monkeypatch.delenv("HIVE_ENTITY_NOTE", raising=False)
+    assert Orchestrator._entity_note_enabled() is False
+    monkeypatch.setenv("HIVE_ENTITY_NOTE", "0")
+    assert Orchestrator._entity_note_enabled() is False
+    monkeypatch.setenv("HIVE_ENTITY_NOTE", "1")
+    assert Orchestrator._entity_note_enabled() is True
+
+
+def test_entity_note_call_site_is_behind_the_flag():
+    import inspect
+    src = inspect.getsource(Orchestrator)
+    call = src.index("entity_note = self._missing_request_entity_note(")
+    guard = src.rfind("self._entity_note_enabled()", 0, call)
+    assert guard != -1 and call - guard < 1500, "the note must only be built behind the flag"
+    assert src.count("_missing_request_entity_note(") == 2   # the def and the one guarded call
+
+
+def _lift_resolve_load_dtype():
+    """main._resolve_load_dtype lifted from source: importing main.py pulls
+    sentence_transformers / faiss and caches modules other tests rely on."""
+    import ast
+    import types
+    from pathlib import Path
+    src = (Path(__file__).resolve().parent.parent / "main.py").read_text(encoding="utf-8")
+    keep = [n for n in ast.parse(src).body
+            if isinstance(n, ast.FunctionDef) and n.name == "_resolve_load_dtype"]
+    assert len(keep) == 1, "main.py lost _resolve_load_dtype"
+    ns = {"os": os}
+    exec(compile(ast.Module(body=keep, type_ignores=[]), "main.py", "exec"), ns)
+    return types.SimpleNamespace(**ns)
+
+
+def test_dtype_defaults_to_fp16_and_auto_follows_the_gpu(monkeypatch):
+    main = _lift_resolve_load_dtype()
+    monkeypatch.delenv("HIVE_DTYPE", raising=False)
+    assert main._resolve_load_dtype(torch)[0] is torch.float16
+    monkeypatch.setenv("HIVE_DTYPE", "bf16")
+    assert main._resolve_load_dtype(torch)[0] is torch.bfloat16
+    monkeypatch.setenv("HIVE_DTYPE", "auto")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    assert main._resolve_load_dtype(torch)[0] is torch.float16
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_bf16_supported", lambda including_emulation=False: False)
+    assert main._resolve_load_dtype(torch)[0] is torch.float16          # T4: no native bf16
+    monkeypatch.setattr(torch.cuda, "is_bf16_supported", lambda including_emulation=False: True)
+    assert main._resolve_load_dtype(torch)[0] is torch.bfloat16         # A100
+    monkeypatch.delenv("HIVE_DTYPE")
+    assert main._resolve_load_dtype(torch)[0] is torch.float16          # unset stays fp16 on an A100
+
+    def old_torch(**kw):   # torch without the including_emulation kwarg
+        if kw:
+            raise TypeError("unexpected kwarg")
+        return True
+    monkeypatch.setenv("HIVE_DTYPE", "auto")
+    monkeypatch.setattr(torch.cuda, "is_bf16_supported", old_torch)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a: (7, 5))
+    assert main._resolve_load_dtype(torch)[0] is torch.float16
+    monkeypatch.setenv("HIVE_DTYPE", "fp32")
+    with pytest.raises(ValueError):
+        main._resolve_load_dtype(torch)
+
+
+def test_telemetry_reports_executor_mode_and_this_colonys_nonfinite_events(tiny_model, tok, monkeypatch):
+    monkeypatch.setenv("HIVE_LATENT", "full")
+    monkeypatch.setenv("HIVE_LATENT_EXECUTOR_MODE", "off")
+    monkeypatch.setattr(latent_bridge, "NONFINITE_LOGIT_EVENTS", 5)
+    orch = _make_orchestrator(tiny_model, tok)
+    latent_bridge.NONFINITE_LOGIT_EVENTS += 2
+    tel = orch._build_latent_telemetry()
+    assert tel["mode"] == "full"
+    assert tel["executor_latent_mode"] == "off"
+    assert tel["nonfinite_logit_events"] == 2
+    orch.terminate()
+
+
+def test_ghost_tool_result_fallback_only_for_latent_thinkers():
+    import ghost_extractor
+
+    def agent(**kw):
+        base = dict(agent_id="a1", role="executor", task="t", fail_reason="x", warning_count=0,
+                    thought_process="", last_tool_result="TOOL OUTPUT 42", latent_think_steps=0,
+                    latent_mem=None, thought_shadow="")
+        base.update(kw)
+        return SimpleNamespace(**base)
+
+    text_ghost = ghost_extractor.extract(agent())
+    assert "TOOL OUTPUT" not in str(text_ghost.get("thought_process") or "")
+    assert "thought_shadow" not in text_ghost
+    latent_ghost = ghost_extractor.extract(agent(latent_think_steps=12, thought_shadow="the cost"))
+    assert "TOOL OUTPUT 42" in latent_ghost["thought_process"]
+    assert latent_ghost["thought_shadow"] == "the cost"
+
+
+def test_copy_check_tolerates_one_near_tie_flip_but_not_two_in_twenty():
+    from latent import checks
+    assert checks.COPY_TOP1_MIN == 0.95 and checks.TOP1_MIN == 0.99
+    assert 19 / 20 >= checks.COPY_TOP1_MIN and 18 / 20 < checks.COPY_TOP1_MIN

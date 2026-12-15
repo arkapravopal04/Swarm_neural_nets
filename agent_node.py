@@ -35,6 +35,7 @@ import latent_bridge
 import torch
 from transformers import StoppingCriteria, StoppingCriteriaList
 import ast
+import os
 import re
 import json
 from collections import deque
@@ -528,6 +529,11 @@ class Agent:
         self._latent_last_h = None
         self._latent_last_logits = None
         self.latent_think_steps = 0
+        self.forward_passes = 0
+        self.think_forwards = 0
+        self.decide_forwards = 0
+        self.peak_kv_slots = 0
+        self.thought_shadow = ""
         self._kv_cache = KV_Cache
         self.last_hidden_state = last_hidden_state
         self.message = message
@@ -535,6 +541,7 @@ class Agent:
         self.model = model
         self.thought_process = ""
         self.last_tool_result = None
+        self._last_consumed_tool_result = None
         # The args of the call behind last_tool_result, set by the
         # orchestrator with the result (v2: the critique checks its inputs).
         self.last_tool_args = None
@@ -617,16 +624,51 @@ class Agent:
     @KV_Cache.setter
     def KV_Cache(self, value):
         self._kv_cache = value
-        if value is None and getattr(self, "latent_mem", None) is not None:
+        if value is None:
             self._release_latent_mem()
 
     def _release_latent_mem(self):
         mem = getattr(self, "latent_mem", None)
         if mem is not None:
-            latent_bridge.AgentMemoryBridge.free(mem)
+            latent_bridge.AgentMemoryBridge.free(mem, empty_cache=True)
         self.latent_mem = None
         self._latent_last_h = None
         self._latent_last_logits = None
+
+    def _record_think_forwards(self, count: int = 1):
+        if count > 0:
+            self.forward_passes += count
+            self.think_forwards += count
+
+    def _record_decide_forwards(self, count: int = 1):
+        if count > 0:
+            self.forward_passes += count
+            self.decide_forwards += count
+
+    def _update_peak_kv_slots(self, extra_slots: int = 0):
+        extra = max(0, int(extra_slots or 0))
+        mem = getattr(self, "latent_mem", None)
+        if mem is not None:
+            slots = int(getattr(mem, "slots", 0) or 0)
+            if slots + extra > self.peak_kv_slots:
+                self.peak_kv_slots = slots + extra
+        kv_cache = getattr(self, "KV_Cache", None)
+        if kv_cache is not None:
+            get_seq = getattr(kv_cache, "get_seq_length", None)
+            if callable(get_seq):
+                try:
+                    slots = int(get_seq() or 0)
+                except Exception:
+                    slots = 0
+                if slots + extra > self.peak_kv_slots:
+                    self.peak_kv_slots = slots + extra
+
+    def _count_tokens(self, text: str) -> int:
+        if not text:
+            return 0
+        if hasattr(self.tokeniser, "encode"):
+            return len(self.tokeniser.encode(text, add_special_tokens=False))
+        return len(self.tokeniser(text, add_special_tokens=False)["input_ids"])
 
     @property
     def agent_id(self):
@@ -1756,6 +1798,87 @@ Your next action:"""
         )
         return sorted_indices.gather(-1, choice).squeeze(-1)
 
+    @staticmethod
+    def _extract_reader_query(reader_text: str) -> str:
+        """Strip static prompt boilerplate so reader_scores attends to task facts."""
+        if not reader_text:
+            return ""
+        text = str(reader_text)
+        stop_prefixes = (
+            "Available actions:",
+            "OUTPUT FORMAT INSTRUCTIONS:",
+        )
+        boilerplate_prefixes = (
+            "You are an AI agent",
+            "Your Agent ID:",
+            "Your Role:",
+            "CRITICAL RULE:",
+            "Word every subtask",
+            "Only describe a subtask as building a program",
+            "IMPORTANT:",
+            "You are the ROOT decomposer",
+            "STAGE your children",
+            "1. PARALLEL stage:",
+            "2. SEQUENTIAL stage:",
+            "3. TERMINAL stage:",
+            'Use "label" on every chunk',
+            "You are a MID-LEVEL decomposer",
+            "You are a NON-ROOT decomposer",
+            "Take figures and names from the request",
+            "Project context (background only",
+            "Tools actually available to you:",
+            "Real actions that exist for your role:",
+            "List every quantity, person/group, and constraint",
+            "Think through how to approach this task.",
+            "Continue thinking with this in mind:",
+            "THE REQUEST (the person's own words):",
+            "[YOUR SUBTASKS --",
+            "[END OF YOUR SUBTASKS]",
+            "[END NEW INFORMATION]",
+            "[END VERDICT]",
+            "[THINKING BUDGET EXHAUSTED",
+            "[YOUR SUBTASKS ARE DONE",
+            "[NO ENERGY FOR NEW SUBTASKS",
+            "[NOTHING TO REPORT",
+        )
+        kept = []
+        skip_until_end_thoughts = False
+        skip_until_blank = False
+        skip_until_bracket_close = False
+        for raw_line in text.splitlines():
+            stripped = raw_line.strip()
+            if skip_until_end_thoughts:
+                if stripped.startswith("[END OF PREVIOUS THOUGHTS]"):
+                    skip_until_end_thoughts = False
+                continue
+            if skip_until_blank:
+                if not stripped:
+                    skip_until_blank = False
+                continue
+            if skip_until_bracket_close:
+                if stripped.endswith("]"):
+                    skip_until_bracket_close = False
+                continue
+            if stripped.startswith(stop_prefixes):
+                break
+            if stripped.startswith("[YOUR PREVIOUS THOUGHTS"):
+                skip_until_end_thoughts = True
+                continue
+            if stripped.startswith("SHARED PLAN ("):
+                skip_until_blank = True
+                continue
+            if stripped.startswith("[If you SPAWN again,"):
+                if not stripped.endswith("]"):
+                    skip_until_bracket_close = True
+                continue
+            if not stripped or stripped.startswith(boilerplate_prefixes):
+                continue
+            kept.append(stripped)
+        focused = "\n".join(kept).strip()
+        if len(focused) < 12:
+            return text
+        return focused
+
     def _consume_pending_latent_memories(self, Bridge, reader_text: str):
         """Fetch, compress/join, and consume any queued child/dependency memories."""
         if self.latent_pool is None or not self.pending_latent_task_ids:
@@ -1767,9 +1890,10 @@ Your next action:"""
         self.pending_latent_task_ids.clear()
         if not task_ids:
             return None
+        reader_query = self._extract_reader_query(reader_text) if reader_text else ""
         reader_ids = (
-            self.tokeniser.encode(reader_text, add_special_tokens=False)
-            if reader_text
+            self.tokeniser.encode(reader_query, add_special_tokens=False)
+            if reader_query
             else []
         )
         if self.latent_mem is not None and self.latent_mem.slots > 4096:
@@ -1796,6 +1920,7 @@ Your next action:"""
         Bridge.free(self.latent_mem)
         Bridge.free(joined)
         self.latent_mem = merged
+        self._update_peak_kv_slots()
         self._consumed_latent_task_ids.update(task_ids)
         self._latent_last_h = None
         self._latent_last_logits = None
@@ -1818,6 +1943,9 @@ Your next action:"""
                 raise
             if self.latent_mem is not incoming:
                 Bridge.free(incoming)
+            if self._latent_last_h is not None:
+                self._record_think_forwards(1)
+            self._update_peak_kv_slots()
             print(
                 f"  [latent-handoff] agent={self.agent_id} role={self.role} "
                 f"seeded with incoming KV -> slots={self.latent_mem.slots}"
@@ -1826,6 +1954,8 @@ Your next action:"""
             self.latent_mem, self._latent_last_h = Bridge.prefill_seed(
                 self.model, self.tokeniser, prompt
             )
+            self._record_think_forwards(1)
+            self._update_peak_kv_slots()
 
     def _latent_append_text_inplace(self, Bridge, text, *, label="latent"):
         old_mem = self.latent_mem
@@ -1839,6 +1969,8 @@ Your next action:"""
         if new_h is not None:
             self._latent_last_h = new_h
             self._latent_last_logits = None
+            self._record_think_forwards(1)
+            self._update_peak_kv_slots()
             return new_mem.slots - old_slots
         return 0
 
@@ -1870,13 +2002,21 @@ Your next action:"""
                         f"(changed: {', '.join(changed)})"
                     )
                 self._think_context_key = snap
-            if not updated_h:
+            if not updated_h and self._latent_last_h is None:
                 self._latent_append_text_inplace(Bridge, "\n")
 
-        steps = latent_bridge.get_latent_steps()
+        has_fresh_tool_result = bool(
+            self.last_tool_result and self.last_tool_result != self._last_consumed_tool_result
+        )
+        self._last_consumed_tool_result = self.last_tool_result
+        steps = latent_bridge.get_latent_steps_for_role(
+            self.role,
+            has_tool_result=has_fresh_tool_result,
+        )
         mode = latent_bridge.get_latent_think_mode()
         tau = latent_bridge.get_latent_tau()
-        self.latent_mem, stats = Bridge.think_step_latent(
+        logit_lens_k = 1 if os.environ.get("HIVE_LATENT_SHADOW") == "1" else 0
+        self.latent_mem, stats, last_h = Bridge.think_step_latent(
             self.model,
             self.latent_mem,
             self._latent_last_h,
@@ -1884,9 +2024,23 @@ Your next action:"""
             mode=mode,
             tau=tau,
             inplace=True,
+            logit_lens_k=logit_lens_k,
+            return_last_h=True,
         )
-        self._latent_last_h = None
-        self.latent_think_steps += steps
+        self._latent_last_h = last_h
+        steps_executed = int(stats.get("steps_executed", steps) or 0)
+        self._record_think_forwards(steps_executed)
+        self._update_peak_kv_slots()
+        self.latent_think_steps += steps_executed
+        logit_lens = stats.get("logit_lens")
+        if logit_lens:
+            token_ids = [row[0] for row in logit_lens if row]
+            if token_ids:
+                decoded = self.tokeniser.decode(token_ids, skip_special_tokens=True)
+                sanitized = sanitize_thought_text(decoded)
+                if sanitized:
+                    sep = "\n" if self.thought_shadow else ""
+                    self.thought_shadow = (self.thought_shadow + sep + sanitized)[-1000:]
         finite = bool(stats.get("finite", True))
         print(
             f"  [think() latent] agent={self.agent_id} role={self.role} "
@@ -1991,6 +2145,8 @@ Your next action:"""
                     self.latent_mem,
                     inplace=True,
                 )
+                self._record_think_forwards(1)
+                self._update_peak_kv_slots()
                 self._latent_last_h = None
                 self._latent_last_logits = lg.detach()
 
@@ -2029,7 +2185,7 @@ Your next action:"""
         See class-level docstring/comments in the previous revision for the
         full history of fixes to this method -- unchanged in this pass.
         """
-        latent_mode = latent_bridge.get_latent_mode()
+        latent_mode = latent_bridge.get_latent_mode_for_role(self.role)
         if latent_mode == "full":
             return self._think_latent_full(available_tools, requirements)
         if latent_mode == "kv":
@@ -2107,10 +2263,12 @@ Your next action:"""
                 past_key_values=self.KV_Cache,
                 use_cache=True
                 )
+                self._record_think_forwards(1)
 
                 self.last_hidden_state = None
 
                 self.KV_Cache = outputs.past_key_values
+                self._update_peak_kv_slots()
                 logits = outputs.logits
 
                 # Nucleus sample rather than argmax. Cast to float32 before
@@ -2177,6 +2335,8 @@ Your next action:"""
         if generated_ids:
             generated_chunk = self.tokeniser.decode(generated_ids, skip_special_tokens=True)
 
+        self._update_peak_kv_slots()
+
         if hit_eos or hit_degenerate or (hit_token_ceiling and generated_ids):
             self.KV_Cache = None
             self.last_token_id = None
@@ -2185,6 +2345,7 @@ Your next action:"""
         # lines (ACTION:/PAYLOAD:/etc.) can only be recognized reliably once
         # a full line has accumulated, not token-by-token mid-line.
         self.thought_process += sanitize_thought_text(strip_special_tokens(generated_chunk))
+        self._update_peak_kv_slots()
 
         # A cycle that collapsed is treated like the token ceiling: another
         # THINK continues the same KV cache that just produced the loop, so
@@ -2361,7 +2522,7 @@ Your next action:"""
             requirements = self.requirements or []
 
         prompt = self._build_prompt(available_roles, available_tools, requirements)
-        latent_mode = latent_bridge.get_latent_mode()
+        latent_mode = latent_bridge.get_latent_mode_for_role(self.role)
         generated_text = None
 
         if latent_mode in ("kv", "full") and self.pending_latent_task_ids:
@@ -2370,8 +2531,9 @@ Your next action:"""
             )
             if incoming is not None and self.latent_mem is None:
                 self.latent_mem = incoming
+                self._update_peak_kv_slots()
 
-        if latent_mode in ("kv", "full") and self.latent_mem is not None:
+        if self.latent_mem is not None:
             if serving.is_v2():
                 decide_suffix = (
                     f"\n<|im_end|>\n<|im_start|>user\n{prompt}"
@@ -2399,13 +2561,24 @@ Your next action:"""
                         top_p=0.9,
                         stop_check_fn=action_stopper.should_stop_ids,
                     )
+                    gen_tokens = self._count_tokens(generated_text)
+                    self._record_decide_forwards(1 + gen_tokens)
+                    extra_slots = self._count_tokens(decide_suffix) + gen_tokens
+                    if work_mem is not None and self.latent_mem is not None:
+                        work_slots = int(getattr(work_mem, "slots", 0) or 0)
+                        mem_slots = int(getattr(self.latent_mem, "slots", 0) or 0)
+                        if work_slots > mem_slots:
+                            extra_slots = max(extra_slots, work_slots - mem_slots)
+                    self._update_peak_kv_slots(extra_slots=extra_slots)
                 finally:
                     if work_mem is not None:
                         latent_bridge.AgentMemoryBridge.free(work_mem)
                     if self.latent_mem is not None and self.latent_mem.slots != snap_slots:
+                        old_mem = self.latent_mem
                         self.latent_mem = latent_bridge.AgentMemoryBridge.rewind(
-                            self.latent_mem, snap_slots
+                            old_mem, snap_slots
                         )
+                        latent_bridge.AgentMemoryBridge.free(old_mem, empty_cache=False)
                 if not self._looks_degenerate(generated_text):
                     break
                 print(
@@ -2472,6 +2645,10 @@ Your next action:"""
                 with torch.no_grad():
                     outputs = self.model.generate(**inputs, **gen_kwargs)
                 generated_tokens = outputs[0][prompt_len:]
+                self._record_decide_forwards(1 + int(len(generated_tokens)))
+                decide_slots = int(prompt_len) + int(len(generated_tokens))
+                if decide_slots > self.peak_kv_slots:
+                    self.peak_kv_slots = decide_slots
                 generated_text = self.tokeniser.decode(generated_tokens, skip_special_tokens=True).strip()
 
                 if not self._looks_degenerate(generated_text):

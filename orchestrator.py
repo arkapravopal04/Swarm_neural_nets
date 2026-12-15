@@ -12,6 +12,7 @@ RUN & TERMINATE: manages system lifespan, captures run traces, and retrieves exe
 
 import ast
 import difflib
+import os
 import uuid
 import time
 import re
@@ -431,11 +432,30 @@ class Orchestrator:
         self.live_agents: Dict[str, Agent] = {}
         self.memory_pool = None
         if latent_bridge.is_latent_enabled():
+            import inspect
+            import latent_pool
             from latent_pool import LatentMemoryPool
-            self.memory_pool = LatentMemoryPool()
+            hot_gpu_slots = latent_pool.recommended_hot_gpu_slots()
+            pool_params = inspect.signature(LatentMemoryPool.__init__).parameters
+            if "hot_gpu_slots" in pool_params:
+                self.memory_pool = LatentMemoryPool(
+                    max_total_slots=16384,
+                    hot_gpu_slots=hot_gpu_slots,
+                )
+            else:
+                self.memory_pool = LatentMemoryPool(max_total_slots=16384)
         self.latent_steps_total: int = 0
         self.text_think_tokens_total: int = 0
         self._final_pool_stats: Optional[Dict[str, Any]] = None
+        self._latent_step_energy_rem: Dict[str, int] = {}
+        self.forward_passes_total: int = 0
+        self.think_forwards_total: int = 0
+        self.decide_forwards_total: int = 0
+        self.peak_agent_kv_slots: int = 0
+        self._counted_agent_forwards: set = set()
+        # decide_from_memory counts non-finite logit aborts process-wide; keep
+        # this colony's starting value so telemetry reports only its own.
+        self._nonfinite_logit_start: int = int(getattr(latent_bridge, "NONFINITE_LOGIT_EVENTS", 0) or 0)
 
         # Hyperparameters
         self.energy_when_new_by_role = {
@@ -739,6 +759,7 @@ class Orchestrator:
 
             agent_node = self.colony.get_agent(agent_id)
             prev_len = len(live_agent.thought_process)
+            prev_latent_steps = self._int_attr(live_agent, "latent_steps_taken", "latent_think_steps")
             was_capped = getattr(live_agent, "cycles_capped", False)
             # SPAWN closed for lack of energy runs the same reduced-menu
             # decide() as the cap, and its overrides land in
@@ -787,6 +808,7 @@ class Orchestrator:
                 else:
                     # Retire unregistered live_agent immediately so it cannot spin every tick.
                     dropped_live = self.live_agents.pop(agent_id, None)
+                    self._latent_step_energy_rem.pop(agent_id, None)
                     self._record_agent_think_stats(dropped_live)
                     if dropped_live is not None:
                         dropped_live.KV_Cache = None
@@ -818,7 +840,17 @@ class Orchestrator:
                 agent_node.crash_count = 0
 
             new_chars = len(live_agent.thought_process) - prev_len
-            cost = max(1, new_chars // 100)
+            delta_latent_steps = max(
+                0,
+                self._int_attr(live_agent, "latent_steps_taken", "latent_think_steps") - prev_latent_steps,
+            )
+            if delta_latent_steps > 0:
+                total_steps = self._latent_step_energy_rem.get(agent_id, 0) + delta_latent_steps
+                latent_energy = total_steps // 16
+                self._latent_step_energy_rem[agent_id] = total_steps % 16
+                cost = max(1, new_chars // 100) + latent_energy
+            else:
+                cost = max(1, new_chars // 100)
             self.colony.debit_energy(agent_id, cost, category="think_tick")
 
             # The ceiling, checked every cycle rather than only where
@@ -1099,8 +1131,11 @@ class Orchestrator:
                         seen_ids.add(dep_id)
                         pending_ids.append(dep_id)
                 if role == "decomposer":
-                    for child_task in self.task_graph.direct_children(task_id):
-                        cid = getattr(child_task, "task_id", None)
+                    child_ids = [
+                        getattr(child_task, "task_id", None)
+                        for child_task in self.task_graph.direct_children(task_id)
+                    ] + list(self.borrowed_tasks.get(task_id, []))
+                    for cid in child_ids:
                         if cid and cid not in seen_ids and self.memory_pool.has(cid):
                             seen_ids.add(cid)
                             pending_ids.append(cid)
@@ -2001,6 +2036,9 @@ class Orchestrator:
         if self._is_direct_child_of_parent(task_node, parent_id):
             self._drain_pending_overflow(parent_id)
         self._notify_borrowers(task_id, result)
+        if self.memory_pool is not None:
+            self.memory_pool.release_children(task_id)
+            self.memory_pool.release(task_id)
         if parent_id:
             self.messenger.push_event(
                 "parent_notification",
@@ -4474,6 +4512,31 @@ class Orchestrator:
                               and any(v > 10 for v in figure_values(str(result))))
             tool_out_critique = self._tool_output_for_critique(
                 tool_holder, result, agent_id, task_id)
+            tool_code_critique = self._tool_code_for_critique(tool_holder)
+            entity_note = ""
+            if (
+                self._entity_note_enabled()
+                and supplies_data
+                and request_labels
+            ):
+                task_node = self.task_graph.tasks.get(task_id)
+                task_node_desc = (
+                    getattr(task_node, "description", "")
+                    or getattr(agent_node, "task", "")
+                )
+                is_subtask = bool(
+                    task_node is not None and (
+                        getattr(task_node, "parent_task_id", None) is not None
+                        or (self.root_task_id is not None and task_id != self.root_task_id)
+                    )
+                )
+                task_spec_arg = (
+                    {"description": task_node_desc, "is_subtask": is_subtask}
+                    if task_node is not None else task_node_desc
+                )
+                entity_note = self._missing_request_entity_note(
+                    result, task_spec_arg, request_labels, tool_code=tool_code_critique or ""
+                )
             verdict = ({"verdict": "warn", "tier": 2, "resubmission": True,
                         "reason": "identical REPORT resubmitted after a WARN"}
                        if previous_warned is not None and previous_warned == str(result)
@@ -4516,11 +4579,12 @@ class Orchestrator:
                 critique_check=((lambda reason, _tid=task_id, _to=tool_out_critique:
                                  self._critique_unfounded(reason, result, task_id=_tid, tool_output=_to))
                                 if supplies_data else None),
+                **({"code_note": entity_note} if entity_note else {}),
                 # P3 (v2): what the output builds on, shown to the critique,
                 # and the code behind a printout (gate run T4-01 shipped a
                 # printed 706 from code that set p, q = 3, 5 for 3/5, 2/5).
                 **({"built_on": self._built_on_results(task_id),
-                    "tool_code": self._tool_code_for_critique(tool_holder)}
+                    "tool_code": tool_code_critique}
                    if serving.is_v2() else {}),
             )
 
@@ -4802,6 +4866,7 @@ class Orchestrator:
         # writes a failure ghost and unregisters the agent, which is for an
         # agent that died. The colony registry keeps it for the ledger.
         self.last_warned_report.pop(agent_id, None)
+        self._latent_step_energy_rem.pop(agent_id, None)
         finished = self.live_agents.pop(agent_id, None)
         self._record_agent_think_stats(finished)
         if self.memory_pool is not None:
@@ -5057,6 +5122,7 @@ class Orchestrator:
         Returns the ghost context, which only the respawn path uses.
         """
         live_agent = self.live_agents.pop(agent_id, None)
+        self._latent_step_energy_rem.pop(agent_id, None)
         self._record_agent_think_stats(live_agent)
         self.last_warned_report.pop(agent_id, None)
 
@@ -5084,6 +5150,9 @@ class Orchestrator:
                       f"{traceback.format_exc()}")
 
         if live_agent is not None:
+            release_fn = getattr(live_agent, "_release_latent_mem", None)
+            if callable(release_fn):
+                release_fn()
             live_agent.KV_Cache = None
             live_agent.last_hidden_state = None
 
@@ -5478,16 +5547,75 @@ class Orchestrator:
             })
         return records
 
-    def _record_agent_think_stats(self, live_agent) -> None:
-        """Accumulate latent steps and text think tokens once per live agent."""
-        if live_agent is None or getattr(live_agent, "_think_stats_recorded", False):
+    @staticmethod
+    def _int_attr(obj, *names: str) -> int:
+        if obj is None:
+            return 0
+        for name in names:
+            val = getattr(obj, name, None)
+            if isinstance(val, (int, float)) and not isinstance(val, bool):
+                return int(val)
+        return 0
+
+    @classmethod
+    def _agent_forward_counts(cls, live_agent) -> tuple:
+        if live_agent is None:
+            return 0, 0, 0, 0
+        think_fwds = cls._int_attr(live_agent, "think_forwards")
+        decide_fwds = cls._int_attr(live_agent, "decide_forwards")
+        explicit_fp = getattr(live_agent, "forward_passes", None)
+        if isinstance(explicit_fp, (int, float)) and not isinstance(explicit_fp, bool):
+            fp = max(int(explicit_fp), think_fwds + decide_fwds)
+        else:
+            fp = think_fwds + decide_fwds
+        peak_kv = max(
+            cls._int_attr(live_agent, "peak_kv_slots"),
+            cls._int_attr(getattr(live_agent, "latent_mem", None), "slots"),
+        )
+        return fp, think_fwds, decide_fwds, peak_kv
+
+    def _record_agent_forward_stats(self, live_agent) -> None:
+        """Snapshot/accumulate forward passes and peak KV slots once per agent."""
+        if live_agent is None:
             return
-        self.latent_steps_total += int(getattr(live_agent, "latent_think_steps", 0) or 0)
+        key = getattr(live_agent, "agent_id", None)
+        if key is None:
+            key = id(live_agent)
+        if key in self._counted_agent_forwards:
+            return
+        fp, think_fwds, decide_fwds, peak_kv = self._agent_forward_counts(live_agent)
+        self.forward_passes_total += fp
+        self.think_forwards_total += think_fwds
+        self.decide_forwards_total += decide_fwds
+        if peak_kv > self.peak_agent_kv_slots:
+            self.peak_agent_kv_slots = peak_kv
+        self._counted_agent_forwards.add(key)
+
+    def _record_agent_think_stats(self, live_agent) -> None:
+        """Accumulate latent steps, text think tokens, and forward stats once per live agent."""
+        if live_agent is None:
+            return
+        self._record_agent_forward_stats(live_agent)
+        if getattr(live_agent, "_think_stats_recorded", False):
+            return
+        steps = max(
+            self._int_attr(live_agent, "latent_think_steps"),
+            self._int_attr(live_agent, "latent_steps_taken"),
+        )
+        self.latent_steps_total += steps
         tokens = getattr(live_agent, "total_think_tokens", None)
         if tokens is None:
             tokens = getattr(live_agent, "_total_generated", 0)
-        self.text_think_tokens_total += int(tokens or 0)
+        if isinstance(tokens, (int, float)) and not isinstance(tokens, bool):
+            self.text_think_tokens_total += int(tokens)
         live_agent._think_stats_recorded = True
+
+    @staticmethod
+    def _entity_note_enabled() -> bool:
+        """The missing-entity code_note reaches the judge only with
+        HIVE_ENTITY_NOTE=1: off by default so the judge input on the frozen
+        path stays what every baseline was measured with."""
+        return os.environ.get("HIVE_ENTITY_NOTE", "0").strip() == "1"
 
     def _build_latent_telemetry(self) -> Dict[str, Any]:
         """Build latent execution telemetry for the energy ledger and JSON trace."""
@@ -5497,22 +5625,54 @@ class Orchestrator:
         )
         latent_steps = self.latent_steps_total
         text_tokens = self.text_think_tokens_total
+        forward_passes = self.forward_passes_total
+        think_forwards = self.think_forwards_total
+        decide_forwards = self.decide_forwards_total
+        peak_agent_kv = self.peak_agent_kv_slots
         for live_agent in self.live_agents.values():
-            if live_agent is not None and not getattr(live_agent, "_think_stats_recorded", False):
-                latent_steps += int(getattr(live_agent, "latent_think_steps", 0) or 0)
+            if live_agent is None:
+                continue
+            if not getattr(live_agent, "_think_stats_recorded", False):
+                latent_steps += max(
+                    self._int_attr(live_agent, "latent_think_steps"),
+                    self._int_attr(live_agent, "latent_steps_taken"),
+                )
                 tok = getattr(live_agent, "total_think_tokens", None)
                 if tok is None:
                     tok = getattr(live_agent, "_total_generated", 0)
-                text_tokens += int(tok or 0)
+                if isinstance(tok, (int, float)) and not isinstance(tok, bool):
+                    text_tokens += int(tok)
+            key = getattr(live_agent, "agent_id", None)
+            if key is None:
+                key = id(live_agent)
+            if key not in self._counted_agent_forwards:
+                fp, tf, df, pkv = self._agent_forward_counts(live_agent)
+                forward_passes += fp
+                think_forwards += tf
+                decide_forwards += df
+                if pkv > peak_agent_kv:
+                    peak_agent_kv = pkv
         verdicts = getattr(self.colony, "verdict_counts", {}) or {}
         accepts = int(verdicts.get("tier3_accept", 0) or 0)
         rejects = int(verdicts.get("tier3_reject", 0) or 0)
         checked = accepts + rejects
         tier3_accept_rate = (accepts / checked) if checked > 0 else None
+        try:
+            executor_mode = latent_bridge.get_latent_mode_for_role("executor")
+        except ValueError:
+            executor_mode = "invalid"
+        nonfinite = int(getattr(latent_bridge, "NONFINITE_LOGIT_EVENTS", 0) or 0) - int(
+            getattr(self, "_nonfinite_logit_start", 0) or 0)
         return {
             "mode": mode,
+            "executor_latent_mode": executor_mode,
+            "nonfinite_logit_events": max(0, nonfinite),
             "latent_steps_total": latent_steps,
             "text_think_tokens_total": text_tokens,
+            "forward_passes_total": forward_passes,
+            "think_forwards_total": think_forwards,
+            "decide_forwards_total": decide_forwards,
+            "peak_agent_kv_slots": peak_agent_kv,
             "kv_joins": int(pstats.get("joins_performed", 0)),
             "kv_compressions": int(pstats.get("compressions_performed", 0)),
             "peak_kv_slots_gpu": int(pstats.get("peak_gpu_slots", 0)),
@@ -5808,6 +5968,8 @@ class Orchestrator:
         self._notify_borrowers(task_id, abandoned_result)
         if self.memory_pool is not None:
             self.memory_pool.release_children(task_id)
+            if agent_id and agent_id != "orchestrator":
+                self.memory_pool.release_children(agent_id)
             self.memory_pool.release(task_id)
 
         if parent_id:
@@ -6564,6 +6726,7 @@ class Orchestrator:
                 print(f"    mode                      : {latent_telemetry['mode']}")
                 print(f"    latent_steps_total        : {latent_telemetry['latent_steps_total']}")
                 print(f"    text_think_tokens_total   : {latent_telemetry['text_think_tokens_total']}")
+                print(f"    forward_passes_total      : {latent_telemetry['forward_passes_total']}")
                 print(f"    kv_joins                  : {latent_telemetry['kv_joins']}")
                 print(f"    kv_compressions           : {latent_telemetry['kv_compressions']}")
                 print(f"    peak_kv_slots_gpu         : {latent_telemetry['peak_kv_slots_gpu']}")
@@ -6781,6 +6944,9 @@ class Orchestrator:
 
         for live_agent in self.live_agents.values():
             self._record_agent_think_stats(live_agent)
+            release_fn = getattr(live_agent, "_release_latent_mem", None)
+            if callable(release_fn):
+                release_fn()
             live_agent.KV_Cache = None
             live_agent.last_hidden_state = None
         self.live_agents.clear()
@@ -7008,6 +7174,175 @@ class Orchestrator:
         if not text or self._TOOL_ERROR_RE.search(text):
             return None
         return text
+
+    _ENTITY_NON_GROUP_WORDS = frozenset({
+        "rupee", "rupees", "rs", "inr", "dollar", "dollars", "usd", "eur", "euro", "euros",
+        "gbp", "pound", "pounds", "yen", "cent", "cents",
+        "budget", "cost", "costs", "fee", "fees", "price", "prices", "salary", "salaries",
+        "wage", "wages", "rent", "fare", "fares", "fine", "fines", "tax", "taxes",
+        "grant", "grants", "fund", "funds", "expense", "expenses", "spending",
+        "income", "revenue", "profit", "total", "totals", "limit", "limits", "cap", "caps",
+        "maximum", "minimum", "allowance", "percent", "percentage",
+        "day", "days", "week", "weeks", "month", "months", "year", "years",
+        "hour", "hours", "minute", "minutes", "second", "seconds", "night", "nights",
+        "trip", "trips", "km", "kilometer", "kilometers", "kilometre", "kilometres",
+        "mile", "miles", "meter", "meters", "metre", "metres",
+        "kg", "kilogram", "kilograms", "gram", "grams", "liter", "liters", "litre", "litres",
+        "ml", "lb", "lbs", "ton", "tons", "page", "pages", "word", "words",
+        "option", "options", "phase", "phases", "tier", "tiers",
+        "part", "parts", "section", "sections", "question", "questions",
+        "item", "items",
+    })
+    _ENTITY_PERSON_WORDS = frozenset({
+        "student", "students", "teacher", "teachers",
+        "nurse", "nurses", "doctor", "doctors",
+        "adult", "adults", "child", "children",
+        "passenger", "passengers", "crew", "crews",
+        "boy", "boys", "girl", "girls",
+        "man", "men", "woman", "women",
+        "player", "players", "coach", "coaches",
+        "worker", "workers", "staff",
+    })
+    _PER_PERSON_RATE_RE = re.compile(
+        r"\b(?:per\s+person|each\s+person|per\s+head)\b|/\s*person\b",
+        re.IGNORECASE,
+    )
+    _TOTAL_OR_CALC_RE = re.compile(
+        r"\b(?:total|totals|totaling|totalling|altogether|combined|overall)\b"
+        r"|\bsum\s*\(|\d[\d,]*(?:\.\d+)?\s*[x×*+]\s*\d[\d,]*(?:\.\d+)?",
+        re.IGNORECASE,
+    )
+    _GENERIC_SCOPE_RE = re.compile(
+        r"\b(?:all|total|totals|person|people|transport|bus|buses|train|trains)\b",
+        re.IGNORECASE,
+    )
+
+    @staticmethod
+    def _noun_in_text(noun: str, text: str) -> bool:
+        n = noun.lower()
+        if re.search(rf"\b{re.escape(n)}\b", text):
+            return True
+        if n.endswith("ies") and len(n) > 4:
+            return bool(re.search(rf"\b{re.escape(n[:-3] + 'y')}\b", text))
+        if n.endswith("s") and len(n) > 3:
+            if re.search(rf"\b{re.escape(n[:-1])}\b", text):
+                return True
+            if n.endswith(("ses", "xes", "zes", "ches", "shes")) and len(n) > 4:
+                return bool(re.search(rf"\b{re.escape(n[:-2])}\b", text))
+        return False
+
+    @classmethod
+    def _missing_request_entity_note(cls, result, task_spec, request_labels, tool_code="") -> str:
+        """Pure-text check for omitted person groups under a per-person rate
+        (e.g. '5 teachers' omitted when '45 students' is multiplied by a per-person rate)."""
+        if not request_labels:
+            return ""
+        items = request_labels.values() if isinstance(request_labels, dict) else request_labels
+        group_entries = []
+        rate_entries = []
+        for entry in items:
+            if isinstance(entry, (tuple, list)) and len(entry) >= 2:
+                num_str = str(entry[0]).strip()
+                label_str = str(entry[1]).strip()
+            else:
+                text_entry = str(entry or "").strip()
+                m = re.match(r"^\s*(\d[\d,]*(?:\.\d+)?%?)\s*(.*)$", text_entry)
+                if not m:
+                    continue
+                num_str, label_str = m.group(1), m.group(2).strip()
+            if not num_str or num_str.endswith("%") or label_str.startswith("%"):
+                continue
+            try:
+                num_val = float(num_str.replace(",", ""))
+            except ValueError:
+                continue
+            low_label = label_str.lower()
+            if re.search(r"\bper\b|/|\beach\s+person\b", low_label):
+                rate_entries.append((num_val, label_str))
+                continue
+            if not label_str or num_val < 1 or not float(num_val).is_integer():
+                continue
+            words = re.findall(r"[a-z]+", low_label)
+            if not words or any(w in cls._ENTITY_NON_GROUP_WORDS for w in words):
+                continue
+            if not any(w in cls._ENTITY_PERSON_WORDS for w in words):
+                continue
+            display = f"{num_str} {label_str}".strip()
+            group_entries.append((num_str, num_val, label_str, display, words))
+
+        if len(group_entries) < 2:
+            return ""
+
+        combined_text = f"{result or ''}\n{tool_code or ''}"
+        combined_nums = set(figure_values(combined_text))
+        matched_rates = [
+            lbl for rval, lbl in rate_entries
+            if rval in combined_nums and cls._PER_PERSON_RATE_RE.search(lbl)
+        ]
+        rate_match = cls._PER_PERSON_RATE_RE.search(combined_text)
+
+        used = [g for g in group_entries if g[1] in combined_nums]
+        missing = [g for g in group_entries if g[1] not in combined_nums]
+        if not used or not missing:
+            return ""
+
+        if isinstance(task_spec, dict):
+            task_text = str(task_spec.get("description", "") or "").lower()
+            if "is_subtask" in task_spec:
+                is_subtask = bool(task_spec["is_subtask"])
+            elif "parent_task_id" in task_spec:
+                is_subtask = bool(task_spec["parent_task_id"])
+            else:
+                is_subtask = bool(task_text)
+        elif hasattr(task_spec, "description"):
+            task_text = str(getattr(task_spec, "description", "") or "").lower()
+            is_subtask = bool(getattr(task_spec, "parent_task_id", None))
+        else:
+            task_text = str(task_spec or "").lower()
+            is_subtask = bool(task_text)
+
+        req_rate_match = cls._PER_PERSON_RATE_RE.search(task_text)
+        has_total_calc = bool(cls._TOTAL_OR_CALC_RE.search(combined_text))
+        if not (matched_rates or rate_match or (req_rate_match and has_total_calc)):
+            return ""
+
+        for u in used:
+            for m in missing:
+                if u[1] == m[1]:
+                    continue
+                if (u[1] + m[1]) in combined_nums:
+                    continue
+                u_noun = re.escape(u[4][-1])
+                m_noun = re.escape(m[4][-1])
+                if re.search(
+                    rf"\b{u_noun}\s+only\b|\bonly\s+(?:the\s+)?(?:\d+\s+)?{u_noun}\b"
+                    rf"|\bexclud(?:e|ing)\s+(?:the\s+)?(?:\d+\s+)?{m_noun}\b",
+                    task_text,
+                ):
+                    continue
+                if (
+                    is_subtask
+                    and task_text
+                    and not cls._noun_in_text(m[4][-1], task_text)
+                    and cls._noun_in_text(u[4][-1], task_text)
+                    and not cls._GENERIC_SCOPE_RE.search(task_text)
+                ):
+                    continue
+                if matched_rates:
+                    pm = re.search(r"\b(?:per|each)\s+([a-z]+)", matched_rates[0], re.IGNORECASE)
+                    rate_desc = f"and per-{pm.group(1).lower()} rate" if pm else "and per-person rate"
+                elif rate_match:
+                    unit = re.sub(r"^(?:per|each|/)\s*", "", rate_match.group(0).strip(), flags=re.IGNORECASE).lower()
+                    rate_desc = f"and per-{unit} rate"
+                else:
+                    unit = re.sub(r"^(?:per|each|/)\s*", "", req_rate_match.group(0).strip(), flags=re.IGNORECASE).lower()
+                    rate_desc = f"and per-{unit} rate"
+                return (
+                    f"Operand completeness check: request specifies '{m[3]}' alongside "
+                    f"'{u[3]}' ({rate_desc}); verify whether all groups/entities were "
+                    "included in totals."
+                )
+        return ""
 
     TOOL_CODE_CRITIQUE_CHARS = 1500
 

@@ -218,7 +218,24 @@ def _summary(item, orch, status, seconds, peak_mb, error=None):
         "root_respawns": (getattr(orch, "respawn_counts", {}) or {}).get(getattr(orch, "root_task_id", None), 0),
         "tool_calls": getattr(orch, "tool_calls_executed", 0),
         **_thinker_fields(orch),
+        **(_safe_latent_telemetry(orch)),
     }
+
+
+def _safe_latent_telemetry(orch):
+    if orch is not None and callable(getattr(orch, "_build_latent_telemetry", None)):
+        try:
+            res = orch._build_latent_telemetry()
+            if isinstance(res, dict):
+                t = dict(res)
+                latent_mode = t.get("latent_mode") or t.get("mode")
+                if latent_mode is not None:
+                    t["latent_mode"] = latent_mode
+                return t
+        except Exception as e:
+            print(f"[bench_runner] WARNING: _build_latent_telemetry failed: {type(e).__name__}: {e}")
+            return {"telemetry_error": f"{type(e).__name__}: {e}"}
+    return {}
 
 
 def _thinker_fields(orch):
@@ -252,6 +269,80 @@ def _mount_fixture(item, fixtures_root, manifest, work):
     return str(dst)
 
 
+# Env settings that change what a run measures. A folder answered under one
+# set must not be resumed under another: the answers would silently mix.
+# Every HIVE_LATENT* knob (steps per role, think mode, top-k/p, stop_cos, ...)
+# is included by prefix; values are normalised so equivalent spellings match.
+_STAMP_ENV_KEYS = (
+    "HIVE_SERVING", "HIVE_DTYPE", "HIVE_ADAPTER_PATH", "HIVE_ENTITY_NOTE", "HIVE_BASE_REVISION",
+    "HIVE_BUDGET_OVERRIDE",
+)
+_STAMP_ENV_PREFIXES = ("HIVE_LATENT",)
+RUN_STAMP_FILE = "bench_stamp.json"
+
+
+def _stamp_value(key, raw):
+    v = (raw or "").strip()
+    if key == "HIVE_ADAPTER_PATH":
+        return os.path.normpath(os.path.abspath(v)) if v and v.lower() != "none" else v.lower()
+    v = v.lower()
+    if key == "HIVE_LATENT":
+        return v or "off"
+    if key == "HIVE_DTYPE":
+        if v == "auto":   # record what main.load_model resolves it to
+            try:
+                import torch
+                if torch.cuda.is_available():
+                    try:
+                        native = torch.cuda.is_bf16_supported(including_emulation=False)
+                    except TypeError:
+                        native = torch.cuda.get_device_capability()[0] >= 8
+                    return "bf16" if native else "fp16"
+            except Exception:
+                pass
+            return "fp16"
+        return {"": "fp16", "float16": "fp16", "bfloat16": "bf16"}.get(v, v)
+    if key == "HIVE_SERVING":
+        return v or "legacy"   # unset serves legacy (serving.is_v2)
+    if key == "HIVE_ENTITY_NOTE":
+        return v or "0"
+    return v
+
+
+def _run_stamp(seed):
+    keys = set(_STAMP_ENV_KEYS) | {"HIVE_LATENT"}
+    keys |= {k for k in os.environ if k.startswith(_STAMP_ENV_PREFIXES)}
+    stamp = {}
+    for k in sorted(keys):
+        v = _stamp_value(k, os.environ.get(k))
+        if v or k in _STAMP_ENV_KEYS or k == "HIVE_LATENT":
+            stamp[k] = v
+    stamp["seed"] = int(seed)
+    return stamp
+
+
+def _check_run_stamp(out, seed, *, resuming):
+    """Write out/bench_stamp.json; refuse to resume a folder whose stamp differs."""
+    path = Path(out) / RUN_STAMP_FILE
+    new = _run_stamp(seed)
+    if path.exists():
+        try:
+            old = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            old = None
+        if resuming and old is not None and old != new:
+            diff = {k: (old.get(k), new.get(k)) for k in set(old) | set(new) if old.get(k) != new.get(k)}
+            raise RuntimeError(
+                f"{out} holds answers from a different config {diff}; "
+                "use a fresh out_dir instead of resuming")
+        if resuming and old is None:
+            raise RuntimeError(f"{out}: unreadable {RUN_STAMP_FILE}; use a fresh out_dir")
+    elif resuming:
+        print(f"[bench] WARNING: {out} has answers but no {RUN_STAMP_FILE} (older run); "
+              "resuming on trust -- prefer a fresh out_dir.")
+    path.write_text(json.dumps(new, indent=1, sort_keys=True), encoding="utf-8")
+
+
 def run_bench(make_colony, items, out_dir, fixtures_root=None, manifest=None, seed=24):
     """Run every item not yet answered in out_dir. Returns the summary rows
     written this call."""
@@ -259,6 +350,7 @@ def run_bench(make_colony, items, out_dir, fixtures_root=None, manifest=None, se
     (out / "logs").mkdir(parents=True, exist_ok=True)
     answers_path, summary_path = out / "answers.jsonl", out / "summary.jsonl"
     done = _done_ids(answers_path)
+    _check_run_stamp(out, seed, resuming=bool(done))
     _heal_jsonl(summary_path, id_key="id")
     _heal_jsonl(out / "thinker.jsonl", id_key="id")
     try:
@@ -290,7 +382,12 @@ def run_bench(make_colony, items, out_dir, fixtures_root=None, manifest=None, se
         work.mkdir(parents=True, exist_ok=True)
         artifacts_dir = work / "artifacts"
         artifacts_dir.mkdir(parents=True, exist_ok=True)
-        fixture = _mount_fixture(item, fixtures_root, manifest, work)
+        # A missing fixture is this item's error, not the end of the batch.
+        fixture, mount_error = None, None
+        try:
+            fixture = _mount_fixture(item, fixtures_root, manifest, work)
+        except Exception as e:
+            mount_error = f"fixture mount failed: {type(e).__name__}: {e}"
         orch, answer, status, error = None, None, "ok", None
         t0 = time.time()
         old_roots = (
@@ -310,6 +407,8 @@ def run_bench(make_colony, items, out_dir, fixtures_root=None, manifest=None, se
             try:
                 print(f"[bench] item {item['id']} (tier {item.get('tier')}) seed={item_seed}"
                       + (f" fixture={fixture}" if fixture else ""))
+                if mount_error:
+                    raise RuntimeError(mount_error)
                 orch = make_colony()
                 if getattr(orch, "item_id", None) is None:
                     orch.item_id = item["id"]
@@ -343,6 +442,29 @@ def run_bench(make_colony, items, out_dir, fixtures_root=None, manifest=None, se
         if torch is not None and torch.cuda.is_available():
             torch.cuda.empty_cache()
     return written
+
+
+def run_ab(make_colony, items, out_dir, arms=("off", "full"), fixtures_root=None, manifest=None, seed=24, **kwargs):
+    results = {}
+    old_val = os.environ.get("HIVE_LATENT")
+    # The executor override would make a "full" arm's executors run another
+    # mode while the arm is labelled full: run_ab arms are uniform.
+    old_exec = os.environ.pop("HIVE_LATENT_EXECUTOR_MODE", None)
+    if old_exec is not None and old_exec.strip():
+        print(f"[bench] run_ab: ignoring HIVE_LATENT_EXECUTOR_MODE={old_exec!r} for the A/B arms.")
+    try:
+        for arm in arms:
+            os.environ["HIVE_LATENT"] = str(arm)
+            arm_out = Path(out_dir) / str(arm)
+            results[arm] = run_bench(make_colony, items, arm_out, fixtures_root=fixtures_root, manifest=manifest, seed=seed, **kwargs)
+    finally:
+        if old_val is None:
+            os.environ.pop("HIVE_LATENT", None)
+        else:
+            os.environ["HIVE_LATENT"] = old_val
+        if old_exec is not None:
+            os.environ["HIVE_LATENT_EXECUTOR_MODE"] = old_exec
+    return results
 
 
 if __name__ == "__main__":

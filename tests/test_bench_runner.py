@@ -138,3 +138,124 @@ def test_committed_splits_cover_the_main_set():
     assert not set(s["dev"]) & set(s["validation"])
     for pid in ("T1-03", "T2-11", "T3-14", "T4-11"):  # run 24's items are dev items
         assert pid in s["dev"]
+
+
+class _LatentOrch(_Orch):
+    def _build_latent_telemetry(self):
+        return {
+            "mode": "full",
+            "latent_steps_total": 5,
+            "text_think_tokens_total": 10,
+            "kv_joins": 1,
+            "kv_compressions": 0,
+            "peak_kv_slots_gpu": 12,
+            "peak_kv_slots_cpu": 0,
+            "oom_fallbacks": 0,
+            "tier3_accept_rate": 1.0,
+            "forward_passes_total": 20,
+            "peak_agent_kv_slots": 4,
+        }
+
+
+def test_summary_with_and_without_latent_telemetry():
+    orch = _LatentOrch(answer="ok")
+    row = bench_runner._summary(ITEM, orch, "ok", 1.0, 100.0)
+    assert row["latent_mode"] == "full"
+    assert row["latent_steps_total"] == 5
+
+    orch_plain = _Orch(answer="ok")
+    row_plain = bench_runner._summary(ITEM, orch_plain, "ok", 1.0, 100.0)
+    assert "latent_mode" not in row_plain
+
+
+def test_run_ab_arms_and_env_restoration(tmp_path):
+    os.environ.pop("HIVE_LATENT", None)
+    captured = {}
+
+    def make():
+        captured[os.environ.get("HIVE_LATENT")] = True
+        return _Orch(answer="ok")
+
+    res = bench_runner.run_ab(make, [ITEM], tmp_path, arms=("off", "full"))
+    assert "off" in res and "full" in res
+    assert (tmp_path / "off").exists()
+    assert (tmp_path / "full").exists()
+    assert captured.get("off") and captured.get("full")
+    assert "HIVE_LATENT" not in os.environ
+
+
+
+def test_run_ab_restores_env_when_an_arm_raises(tmp_path, monkeypatch):
+    # run_bench swallows per-item errors, so make the arm itself raise to
+    # exercise run_ab's finally (a colony raising would not reach it).
+    import pytest
+    monkeypatch.setenv("HIVE_LATENT", "kv")
+    monkeypatch.setenv("HIVE_LATENT_EXECUTOR_MODE", "off")
+
+    def boom(*a, **kw):
+        assert os.environ["HIVE_LATENT"] == "full"
+        assert "HIVE_LATENT_EXECUTOR_MODE" not in os.environ
+        raise RuntimeError("arm failed")
+
+    monkeypatch.setattr(bench_runner, "run_bench", boom)
+    with pytest.raises(RuntimeError, match="arm failed"):
+        bench_runner.run_ab(lambda: None, [ITEM], tmp_path, arms=("full",))
+    assert os.environ["HIVE_LATENT"] == "kv"
+    assert os.environ["HIVE_LATENT_EXECUTOR_MODE"] == "off"
+
+
+def test_run_ab_arms_run_uniform_without_the_executor_override(tmp_path, monkeypatch):
+    monkeypatch.setenv("HIVE_LATENT_EXECUTOR_MODE", "off")
+    seen = []
+
+    def make():
+        seen.append((os.environ.get("HIVE_LATENT"), os.environ.get("HIVE_LATENT_EXECUTOR_MODE")))
+        return _Orch(answer="ok")
+
+    bench_runner.run_ab(make, [ITEM], tmp_path, arms=("off", "full"))
+    assert seen == [("off", None), ("full", None)]
+    assert os.environ["HIVE_LATENT_EXECUTOR_MODE"] == "off"
+
+
+def test_run_bench_refuses_to_resume_under_a_different_config(tmp_path, monkeypatch):
+    import pytest
+    monkeypatch.setenv("HIVE_LATENT", "full")
+    bench_runner.run_bench(lambda: _Orch(answer="ok"), [ITEM], tmp_path)
+    stamp = json.loads((tmp_path / bench_runner.RUN_STAMP_FILE).read_text(encoding="utf-8"))
+    assert stamp["HIVE_LATENT"] == "full"
+    # Same config: resumes (nothing new to run)
+    assert bench_runner.run_bench(lambda: _Orch(answer="ok"), [ITEM], tmp_path) == []
+    monkeypatch.setenv("HIVE_LATENT", "off")
+    with pytest.raises(RuntimeError, match="different config"):
+        bench_runner.run_bench(lambda: _Orch(answer="ok"), [ITEM, CHOICE], tmp_path)
+    with pytest.raises(RuntimeError, match="different config"):
+        bench_runner.run_bench(lambda: _Orch(answer="ok"), [ITEM], tmp_path, seed=7)
+
+
+def test_a_missing_fixture_is_one_items_error_not_the_end_of_the_batch(tmp_path):
+    manifest = {ITEM["id"]: "assets/missing.csv"}
+    rows = bench_runner.run_bench(lambda: _Orch(answer="ok"), [ITEM, CHOICE], tmp_path / "out",
+                                  fixtures_root=str(tmp_path / "fixtures"), manifest=manifest)
+    by_id = {r["id"]: r for r in rows}
+    assert by_id[ITEM["id"]]["status"] == "error"
+    assert "fixture mount failed" in by_id[ITEM["id"]]["error"]
+    assert by_id[CHOICE["id"]]["status"] == "ok"
+
+
+
+def test_run_stamp_normalises_equivalent_spellings(monkeypatch):
+    for k in list(os.environ):
+        if k.startswith("HIVE_"):
+            monkeypatch.delenv(k, raising=False)
+    a = bench_runner._run_stamp(24)
+    monkeypatch.setenv("HIVE_LATENT", "OFF")
+    monkeypatch.setenv("HIVE_DTYPE", "float16")
+    monkeypatch.setenv("HIVE_ENTITY_NOTE", "0")
+    monkeypatch.setenv("HIVE_SERVING", "legacy")
+    assert bench_runner._run_stamp(24) == a
+    import torch
+    if not torch.cuda.is_available():
+        monkeypatch.setenv("HIVE_DTYPE", "auto")      # resolves to fp16 without a GPU
+        assert bench_runner._run_stamp(24) == a
+    monkeypatch.setenv("HIVE_LATENT_STEPS_EXECUTOR", "8")     # any HIVE_LATENT* knob counts
+    assert bench_runner._run_stamp(24) != a

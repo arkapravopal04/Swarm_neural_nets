@@ -6,12 +6,17 @@ AgentMemoryBridge facade over latent.kv.
 """
 
 import contextlib
+import logging
 import math
 import os
 import sys
 
+_LOG = logging.getLogger(__name__)
+NONFINITE_LOGIT_EVENTS: int = 0
+
 VALID_LATENT_MODES = ("off", "kv", "full")
 VALID_THINK_MODES = ("raw", "rms_match", "soft_proj", "wa")
+_ROLE_LATENT_STEPS = {"decomposer": 12, "executor": 16, "verifier": 12}
 
 
 def get_latent_mode() -> str:
@@ -22,6 +27,21 @@ def get_latent_mode() -> str:
             f"Invalid HIVE_LATENT={mode!r}; expected one of {VALID_LATENT_MODES}"
         )
     return mode
+
+
+def get_latent_mode_for_role(role: str) -> str:
+    """Return validated HIVE_LATENT mode for `role` (respecting HIVE_LATENT_EXECUTOR_MODE)."""
+    base_mode = get_latent_mode()
+    if base_mode in ("kv", "full") and (role or "").strip().lower() == "executor":
+        raw = os.environ.get("HIVE_LATENT_EXECUTOR_MODE")
+        if raw is not None and raw.strip():
+            mode = raw.strip().lower()
+            if mode not in VALID_LATENT_MODES:
+                raise ValueError(
+                    f"Invalid HIVE_LATENT_EXECUTOR_MODE={mode!r}; expected one of {VALID_LATENT_MODES}"
+                )
+            return mode
+    return base_mode
 
 
 def is_latent_enabled() -> bool:
@@ -36,6 +56,37 @@ def get_latent_steps() -> int:
     if steps < 1:
         raise ValueError(f"Invalid HIVE_LATENT_STEPS={steps}; must be >= 1")
     return steps
+
+
+def get_latent_steps_for_role(role: str, *, has_tool_result: bool = False) -> int:
+    """Return validated latent steps for `role` (with optional post-tool override)."""
+    role_norm = (role or "").strip().lower()
+    role_key = f"HIVE_LATENT_STEPS_{role_norm.upper()}" if role_norm else ""
+    raw_role = os.environ.get(role_key) if role_key else None
+    if raw_role is not None and raw_role.strip():
+        base = int(raw_role.strip())
+        if base < 1:
+            raise ValueError(f"Invalid {role_key}={base}; must be >= 1")
+    else:
+        raw_base = os.environ.get("HIVE_LATENT_STEPS")
+        if raw_base is not None and raw_base.strip():
+            base = int(raw_base.strip())
+            if base < 1:
+                raise ValueError(f"Invalid HIVE_LATENT_STEPS={base}; must be >= 1")
+        else:
+            base = _ROLE_LATENT_STEPS.get(role_norm, 16)
+
+    if has_tool_result:
+        raw_post = os.environ.get("HIVE_LATENT_STEPS_POST_TOOL")
+        if raw_post is not None and raw_post.strip():
+            post = int(raw_post.strip())
+            if post < 1:
+                raise ValueError(
+                    f"Invalid HIVE_LATENT_STEPS_POST_TOOL={post}; must be >= 1"
+                )
+            return post
+        return min(base, 6)
+    return base
 
 
 def get_latent_think_mode() -> str:
@@ -55,6 +106,41 @@ def get_latent_tau() -> float:
     if not math.isfinite(tau) or tau <= 0:
         raise ValueError(f"Invalid HIVE_LATENT_TAU={tau}; must be finite and > 0")
     return tau
+
+
+def get_latent_topk() -> int | None:
+    """Return validated HIVE_LATENT_TOPK (positive int or None; empty or 0 -> None)."""
+    raw = os.environ.get("HIVE_LATENT_TOPK")
+    if raw is None or not raw.strip():
+        return None
+    topk = int(raw.strip())
+    if topk < 0:
+        raise ValueError(f"Invalid HIVE_LATENT_TOPK={topk}; must be >= 0")
+    return None if topk == 0 else topk
+
+
+def get_latent_topp() -> float:
+    """Return validated HIVE_LATENT_TOPP (finite float in (0, 1], default 1.0)."""
+    raw = os.environ.get("HIVE_LATENT_TOPP")
+    topp = 1.0 if (raw is None or not raw.strip()) else float(raw.strip())
+    if not math.isfinite(topp) or topp <= 0.0 or topp > 1.0:
+        raise ValueError(
+            f"Invalid HIVE_LATENT_TOPP={topp}; must be finite and 0 < p <= 1.0"
+        )
+    return topp
+
+
+def get_latent_stop_cos() -> float | None:
+    """Return validated HIVE_LATENT_STOP_COS (finite float in [-1, 1] or None)."""
+    raw = os.environ.get("HIVE_LATENT_STOP_COS")
+    if raw is None or not raw.strip():
+        return None
+    cos = float(raw.strip())
+    if not math.isfinite(cos) or cos < -1.0 or cos > 1.0:
+        raise ValueError(
+            f"Invalid HIVE_LATENT_STOP_COS={cos}; must be finite and -1.0 <= c <= 1.0"
+        )
+    return cos
 
 
 def _kv():
@@ -145,6 +231,12 @@ class AgentMemoryBridge:
         mode: str | None = None,
         tau: float | None = None,
         inplace: bool = True,
+        top_k: int | None = None,
+        top_p: float | None = None,
+        stop_cos: float | None = None,
+        min_steps: int = 4,
+        logit_lens_k: int = 0,
+        return_last_h: bool = False,
     ):
         """Run continuous latent thinking steps on `mem` with adapter OFF."""
         import torch
@@ -155,10 +247,16 @@ class AgentMemoryBridge:
             mode = get_latent_think_mode()
         if tau is None:
             tau = get_latent_tau()
+        if top_k is None:
+            top_k = get_latent_topk()
+        if top_p is None:
+            top_p = get_latent_topp()
+        if stop_cos is None:
+            stop_cos = get_latent_stop_cos()
 
         kv = _kv()
         with torch.no_grad(), _adapter_off_ctx(model):
-            mem_out, stats = kv.think_latent(
+            return kv.think_latent(
                 model,
                 mem,
                 last_h,
@@ -166,8 +264,13 @@ class AgentMemoryBridge:
                 mode=mode,
                 inplace=inplace,
                 tau=tau,
+                top_k=top_k,
+                top_p=top_p,
+                stop_cos=stop_cos,
+                min_steps=min_steps,
+                logit_lens_k=logit_lens_k,
+                return_last_h=return_last_h,
             )
-        return mem_out, stats
 
     @staticmethod
     def snapshot(mem) -> int:
@@ -241,8 +344,20 @@ class AgentMemoryBridge:
                 suffix_tensor = torch.tensor([suffix_ids], dtype=torch.long)
                 work_mem, lg, _ = kv.run(model, suffix_tensor, work_mem, inplace=True)
 
-                for _ in range(max_new_tokens):
+                for step in range(max_new_tokens):
                     step_logits = lg[0].float().cpu()
+                    if not torch.isfinite(step_logits).all():
+                        global NONFINITE_LOGIT_EVENTS
+                        NONFINITE_LOGIT_EVENTS += 1
+                        _LOG.warning(
+                            "Non-finite logits in decide_from_memory at step=%d (generated=%d, total_events=%d)",
+                            step,
+                            len(generated_ids),
+                            NONFINITE_LOGIT_EVENTS,
+                        )
+                        raise RuntimeError(
+                            f"Non-finite logits encountered in decide_from_memory at step {step}"
+                        )
                     if repetition_penalty != 1.0 and repetition_penalty > 0 and generated_ids:
                         step_logits = step_logits.clone()
                         recent = torch.tensor(list(set(generated_ids)), dtype=torch.long)
@@ -285,6 +400,8 @@ class AgentMemoryBridge:
                         break
 
                     generated_ids.append(next_id)
+                    if step == max_new_tokens - 1:
+                        break
                     work_mem, lg, _ = kv.run(
                         model,
                         torch.tensor([[next_id]], dtype=torch.long),
@@ -306,8 +423,8 @@ class AgentMemoryBridge:
         return text, work_mem
 
     @staticmethod
-    def free(mem) -> None:
-        """Explicitly drop tensor references in `mem` and empty CUDA cache."""
+    def free(mem, *, empty_cache: bool = True) -> None:
+        """Explicitly drop tensor references in `mem` and optionally empty CUDA cache."""
         if mem is None:
             return
         cache = getattr(mem, "cache", None)
@@ -326,7 +443,8 @@ class AgentMemoryBridge:
         if hasattr(mem, "next_pos"):
             setattr(mem, "next_pos", 0)
 
-        import torch
+        if empty_cache:
+            import torch
 
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()

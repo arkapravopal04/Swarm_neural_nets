@@ -26,6 +26,10 @@ import time
 from text_utils import dedupe_and_cap as _dedupe_and_cap, sanitize_thought_text as _sanitize_thought_text
 
 
+def _as_int(v):
+    return v if isinstance(v, int) and not isinstance(v, bool) else 0
+
+
 TIER_1_CRASH = "TIER_1_CRASH"
 SEMANTIC_DRIFT = "SEMANTIC_DRIFT"
 SELF_REPORTED = "SELF_REPORTED"
@@ -68,6 +72,33 @@ def extract(dead_agent, verdict: dict = None) -> dict:
     else:
         san_thoughts = raw_thoughts
 
+    raw_shadow = getattr(dead_agent, "thought_shadow", "")
+    shadow = (
+        _sanitize_thought_text(raw_shadow).strip()
+        if isinstance(raw_shadow, str) and raw_shadow.strip()
+        else ""
+    )
+    if len(shadow) > 1000:
+        shadow = shadow[-1000:]
+
+    # A latent agent thinks in KV, so its thought_process is empty by design;
+    # only then stand its last tool result in. A text agent keeps HEAD's record.
+    thought_in_latent = (
+        getattr(dead_agent, "latent_mem", None) is not None
+        or _as_int(getattr(dead_agent, "latent_think_steps", 0)) > 0
+    )
+    if thought_in_latent and (not isinstance(san_thoughts, str) or not san_thoughts.strip()):
+        fallback_parts = []
+        last_tool_result = getattr(dead_agent, "last_tool_result", None)
+        if isinstance(last_tool_result, str) and last_tool_result.strip():
+            san_tool = _sanitize_thought_text(last_tool_result).strip()
+            if san_tool:
+                fallback_parts.append(san_tool)
+        if fallback_parts:
+            san_thoughts = "\n".join(fallback_parts)
+            if len(san_thoughts) > 2000:
+                san_thoughts = san_thoughts[-2000:]
+
     # FIX: confirmed via code audit -- this previously read
     # dead_agent.node.energy_spent unconditionally. That only works when
     # dead_agent is a live Agent instance (agent_node.py's Agent always has
@@ -98,6 +129,7 @@ def extract(dead_agent, verdict: dict = None) -> dict:
         "failure_reason": failure_reason,
         "warning_count": dead_agent.warning_count,
         "thought_process": san_thoughts,
+        **({"thought_shadow": shadow} if shadow else {}),
         "energy_spent": energy_spent,
         # FIX: confirmed via a real run -- this was documented as "tensor,
         # None in Phase 1" but was never actually None. Agent.think() sets
