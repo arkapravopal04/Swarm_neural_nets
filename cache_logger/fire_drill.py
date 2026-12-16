@@ -276,7 +276,7 @@ print('download /kaggle/working/fire_drill.zip')"""),
 
 def write_notebook(cases):
     ship = [{k: v for k, v in c.items() if k != "source"} for c in cases]
-    payload = json.dumps(ship, ensure_ascii=False).replace("'''", "' ''")
+    payload = json.dumps(ship, ensure_ascii=False, indent=1).replace("'''", "' ''")
     cells = []
     for kind, src in CELLS:
         src = src.replace("__CASES__", payload)
@@ -285,7 +285,8 @@ def write_notebook(cases):
             cell.update(execution_count=None, outputs=[])
         cells.append(cell)
     nb = {"cells": cells, "metadata": {"kernelspec": {"name": "python3", "display_name": "Python 3",
-                                                      "language": "python"}},
+                                                      "language": "python"},
+                       "language_info": {"name": "python"}},
           "nbformat": 4, "nbformat_minor": 5}
     with open(DRILL / "fire_drill_kaggle.ipynb", "w", encoding="utf-8") as f:
         json.dump(nb, f, ensure_ascii=False, indent=1)
