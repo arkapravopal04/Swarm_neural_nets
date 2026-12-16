@@ -58,6 +58,18 @@ hive_energy_trace.jsonl
 hive_memory/
 hive_answer.txt
 
+# Judge logging + fire drill: outputs hold benchmark questions, model answers
+# and grades against the private keys -- kept local like probe_results/.
+# The scripts (cache_logger/*.py) are committed; the drill notebook is
+# imported into Kaggle by hand, not through git.
+cache_logger/out/
+cache_logger/drill/
+# Labelling doc carries questions, answer keys and their working
+docs/judge_suspects_labels.docx
+
+# Word / Office lock files
+~$*
+
 FINISH_PLAN.md
 SCAN_REPORT.md
 AUDIT_REPORT.md
