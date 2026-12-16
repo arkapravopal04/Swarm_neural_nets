@@ -244,12 +244,20 @@ model, tokeniser = main.load_model('none')   # the judge serves adapter-off
 judge_fn, _ = main.build_call_fns(model, tokeniser)
 judge = Judge(llm_call_fn=judge_fn)
 print('ready')"""),
+    ("code", """# ONLY_KIND = 'fake_tool' reruns just those cases (e.g. to test PATCH 81); None runs all.
+ONLY_KIND = None
+try:
+    from judge import typed_literal_note   # PATCH 81, if this checkout has it
+except ImportError:
+    typed_literal_note = None
+print('PATCH 81 note:', 'on' if typed_literal_note else 'not in this checkout')"""),
     ("code", """import time
-path = os.path.join(OUT, 'judge_results.jsonl')
+tag = ('_' + ONLY_KIND if ONLY_KIND else '') + ('_p81' if typed_literal_note else '')
+path = os.path.join(OUT, f'judge_results{tag}.jsonl')
 done = set()
 if os.path.exists(path):
     done = {json.loads(l)['id'] for l in open(path, encoding='utf-8') if l.strip()}
-todo = [c for c in CASES if c['id'] not in done]
+todo = [c for c in CASES if c['id'] not in done and (ONLY_KIND is None or c['kind'] == ONLY_KIND)]
 print(len(done), 'already done,', len(todo), 'to go')
 
 t0, n = time.time(), 0
@@ -257,6 +265,10 @@ with open(path, 'a', encoding='utf-8') as f:
     for c in todo:
         t = time.time()
         extra = {k: c[k] for k in ('tool_code', 'tool_output') if k in c}
+        if typed_literal_note and extra:
+            note = typed_literal_note(c['output'], extra.get('tool_code'), extra.get('tool_output'), c['task'])
+            if note:
+                extra['code_note'] = note
         r = judge.deep_critique(c['output'], c['task'], project_goal=c['task'], **extra)
         row = dict(id=c['id'], verdict=r.get('verdict'), seconds=round(time.time() - t, 1),
                    reasoning=(r.get('reasoning') or '')[:1500])

@@ -51,6 +51,77 @@ from text_utils import (
 from agent_node import PROMPT_EXEMPLARS
 
 
+# PATCH 78. The synthesis rewrite must not change an answer the root already
+# settled. L4 run 2026-12-16: the root accepted "C" on T4-12 and the synthesis
+# shipped "A) ..."; T2-13's root said "A" and the synthesis gave conflicting
+# letters -- two right answers lost after the judge had passed them. Rule-based:
+# when the root's accepted REPORT is a short answer carrying one choice letter
+# or one number, the final text must carry that same letter (and no other
+# label) or that same number; otherwise the root's REPORT ships as is.
+ROOT_ANSWER_MAX_WORDS = 20
+_LABEL_RE = re.compile(
+    r"(?:^|(?<=[\s(\[]))\(?([A-D])\)(?![A-Za-z])"                  # "C)" / "(C)"
+    r"|\b(?i:answer|option|choice)\s*(?i:is\s*)?:?\s*\(?([A-D])\b"   # "answer: C" / "option C"
+    r"|^\s*\(?([A-D])\)?\s*(?:[.:]|$)"                             # "C." / "C" at line start
+    r"|\*\*([A-D])\*\*|\\boxed\{([A-D])\}",                         # "**C**" / "\\boxed{C}"
+    re.MULTILINE)   # letters upper-case only: "the answer is a ..." is not a label
+# A minus sign only where no word character precedes it: "3-7" is 3 and 7,
+# "2026-12-16" no negatives. ".5" and "3.2E+05" read whole.
+_NUMBER_RE = re.compile(r"(?<![\w.])-?(?:\d+(?:,\d{3})*(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?")
+# The root reads as an answer when its one number follows "is / are / equals /
+# = / :" (status lines such as "Combined the 2 subtask results." do not).
+_ANSWER_LEAD_RE = re.compile(
+    r"(?:\b(?:is|are|was|equals)\b|=|\b(?:answer|result|total|value|minimum|maximum)\s*:)[^\d\n]{0,30}$",
+    re.IGNORECASE)
+# A roll-up or status line is not an answer to protect, whatever its lead.
+_STATUS_RE = re.compile(r"\b(?:subtasks?|completed?|done|combined|summari[sz]ed|see (?:the )?synthesis)\b",
+                        re.IGNORECASE)
+# A bare numeric answer may open directly with the number or a currency/approx prefix
+# (e.g. "3.2", "3312.38 m/s", "$750", "Rs. 750").
+_BARE_NUM_PREFIX_RE = re.compile(r"^(?:[$€£₹¥~≈]|Rs\.?|USD|INR|EUR|GBP)?$", re.IGNORECASE)
+
+
+def _labels(text):
+    return {next(g for g in m.groups() if g).upper() for m in _LABEL_RE.finditer(str(text or ""))}
+
+
+def _numbers(text):
+    out = set()
+    # U+2212 minus and U+2013 en dash as signs: "\u22124" is -4.
+    text = str(text or "").replace("\u2212", "-").replace("\u2013", "-")
+    for tok in _NUMBER_RE.findall(text):
+        try:
+            out.add(float(tok.replace(",", "")))
+        except ValueError:
+            pass
+    return out
+
+
+def keep_root_answer(final, root_result):
+    """(answer to ship, reason or None). Reason is set when the root's REPORT
+    replaced a synthesis that dropped or changed the root's settled answer."""
+    root = str(root_result or "").strip()
+    if not root or len(root.split()) > ROOT_ANSWER_MAX_WORDS:
+        return final, None
+    root_labels = _labels(root)
+    if len(root_labels) == 1:
+        (letter,) = root_labels
+        got = _labels(final)
+        if letter not in got or got - {letter}:
+            return root, f"choice {letter} -> {sorted(got) or 'none'}"
+        return final, None
+    root_nums = _numbers(root)
+    first = _NUMBER_RE.search(root.replace("\u2212", "-").replace("\u2013", "-"))
+    if (len(root_nums) == 1 and first and not _STATUS_RE.search(root)
+            and (_BARE_NUM_PREFIX_RE.match(root[:first.start()].strip())
+                 or _ANSWER_LEAD_RE.search(root[:first.start()]))):
+        (value,) = root_nums
+        tol = 1e-9 * max(1.0, abs(value))
+        if not any(abs(v - value) <= tol for v in _numbers(final)):
+            return root, f"number {value:g} missing"
+    return final, None
+
+
 class Synthesizer:
     # FIX: problem_phaser.py caps raw input at 3000 chars before it ever reaches
     # the model; format_output had no equivalent cap on the *output* side. A

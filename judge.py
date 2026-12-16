@@ -32,6 +32,7 @@ import re
 import numpy as np
 import serving
 from text_utils import dedupe_and_cap as _dedupe_and_cap
+from text_utils import figure_values as _figure_values
 
 
 # --- Tier 2 thresholds -----------------------------------------------------
@@ -44,6 +45,10 @@ SEMANTIC_EXECUTE_THRESHOLD = 0.3   # at or below this -> execute, too far gone
 # Strike system: after this many warnings, skip the similarity check
 # entirely on the next tier 2 pass and execute regardless of current score.
 MAX_WARNINGS = 3
+
+# PATCH 79: a REPORT this short under SEMANTIC_EXECUTE_THRESHOLD goes to the
+# tier-3 critique instead of being executed on the topic score alone.
+DRIFT_FLOOR_SHORT_WORDS = 40
 
 # PATCH 41: WARNs a task may draw (across all its attempts) before a further
 # low-similarity REPORT goes to the tier-3 critique instead of another WARN.
@@ -67,6 +72,58 @@ _PLACEHOLDER_REPORTS = {
     "n/a", "na", "tbd", "todo", "none", "null", "done", "ok", "okay",
     "no answer", "no content", "pending", "n a",
 }
+
+
+def _code_without_comments_or_asserts(code):
+    """PATCH 81. The code with # comments and assert statements removed: a figure
+    named only in "# expect 4096" or "assert abs(x - 12.5) < 1e-9" is a check,
+    not a typed-in answer."""
+    import ast
+    import io
+    import tokenize
+    try:
+        toks = [t for t in tokenize.generate_tokens(io.StringIO(code).readline)
+                if t.type != tokenize.COMMENT]
+        code = tokenize.untokenize(toks)
+    except (tokenize.TokenError, IndentationError, SyntaxError):
+        code = re.sub(r"#[^\n]*", "", code)   # unparsable snippet: cut naively
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return "\n".join(l for l in code.splitlines() if not re.match(r"^\s*assert\b", l))
+    lines = code.splitlines(keepends=True)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assert) and getattr(node, "end_lineno", None) is not None:
+            for ln in range(node.lineno - 1, node.end_lineno):
+                raw = lines[ln].encode("utf-8")
+                lo = node.col_offset if ln == node.lineno - 1 else 0
+                hi = node.end_col_offset if ln == node.end_lineno - 1 else len(raw.rstrip(b"\r\n"))
+                lines[ln] = (raw[:lo] + (b" " * max(0, hi - lo)) + raw[hi:]).decode("utf-8")
+    return "".join(lines)
+
+
+def typed_literal_note(output, tool_code, tool_output, task_text=""):
+    """PATCH 81. A code note when the printout only echoes a number typed into
+    the code, else "". Gate log T4-14: the agent put its guess 2730.67 into
+    run_code and the critique accepted it as "matches the code". Fire drill
+    2026-12-16: the same x1.5-wrong answers were caught 7 of 11 times bare and
+    4 of 11 with a run_code that just prints them. A figure counts when the
+    REPORT states it, the code holds it as a literal, the printout shows it,
+    and the task text does not supply it (inputs may be typed in). Small whole
+    numbers (indices, counts) are ignored."""
+    if not tool_code or not tool_output:
+        return ""
+    said = _figure_values(str(output))
+    typed = set(_figure_values(_code_without_comments_or_asserts(str(tool_code))))
+    printed = set(_figure_values(str(tool_output)))
+    given = set(_figure_values(str(task_text or "")))
+    echoed = [said[v] for v in said
+              if v in typed and v in printed and v not in given
+              and not (float(v).is_integer() and abs(v) <= 10)]
+    if not echoed:
+        return ""
+    return (f"the printed figure(s) {', '.join(echoed)} are typed into the code as constants, "
+            f"not computed by it, so the printout is no evidence that they are right")
 
 
 class Judge:
@@ -672,6 +729,7 @@ class Judge:
                      f"not gated]" if goal_similarity is not None else "")
 
         escalated = False
+        floor_escalated = False   # PATCH 79
         if str(getattr(agent, "role", "")).lower() == "decomposer":
             similarity = None
         elif output_embedding is None or target_embedding is None:
@@ -691,7 +749,19 @@ class Judge:
 
             similarity = self.semantic_check(output_embedding, target_embedding)
 
-            if similarity <= SEMANTIC_EXECUTE_THRESHOLD:
+            # PATCH 79. A short answer under the drift floor goes to the deep
+            # critique instead of being killed on a topic score. Gate runs on
+            # 2026-12-16 executed answer-shaped REPORTs of 14-17 words ("The
+            # smallest N is 12: for G=12 and N=12, all three constraints are
+            # satisfied.") at 0.26-0.29, and the L4 run rejected a right "C"
+            # four times at 0.05-0.19 -- the same task respawned 24 times. A
+            # cosine against the task text says nothing about whether a short
+            # answer is right; the critique can. Long off-topic output still
+            # meets the floor below.
+            if (similarity <= SEMANTIC_EXECUTE_THRESHOLD and needs_deep_check
+                    and len(str(output).split()) <= DRIFT_FLOOR_SHORT_WORDS):
+                escalated = floor_escalated = True
+            elif similarity <= SEMANTIC_EXECUTE_THRESHOLD:
                 return {
                     "verdict": "execute",
                     "reason": (f"semantic drift too severe "
@@ -707,7 +777,9 @@ class Judge:
             # attempts on the same task drew, so a respawn does not restart
             # the loop. Only a call that may run tier 3 escalates; the
             # SEMANTIC_EXECUTE_THRESHOLD floor above still applies first.
-            if (similarity <= SEMANTIC_WARN_THRESHOLD and needs_deep_check
+            if escalated:
+                pass   # PATCH 79 already sent it to the critique
+            elif (similarity <= SEMANTIC_WARN_THRESHOLD and needs_deep_check
                     and agent.warning_count + max(0, prior_warnings)
                     >= WARN_ESCALATE_AFTER):
                 escalated = True
@@ -773,7 +845,8 @@ class Judge:
                            "first_reason_chars": len(str(first_reason or ""))}
         out = {"verdict": "execute" if critique["verdict"] == "reject" else "promote",
                "reason": critique["reasoning"], "tier": 3,
-               "escalated": escalated, "similarity": similarity,
+               "escalated": escalated, "floor_escalated": floor_escalated,
+               "similarity": similarity,
                "ungrounded_figures": figures,
                "labelled_estimates": list(labelled_estimates or [])}
         if recheck:

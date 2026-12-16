@@ -64,6 +64,7 @@ hive_answer.txt
 # imported into Kaggle by hand, not through git.
 cache_logger/out/
 cache_logger/drill/
+cache_logger/*.jsonl
 # Labelling doc carries questions, answer keys and their working
 docs/judge_suspects_labels.docx
 

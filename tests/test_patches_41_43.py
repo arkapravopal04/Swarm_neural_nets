@@ -87,8 +87,14 @@ def test_warn_on_an_earlier_attempt_counts_for_a_respawn():
 
 
 def test_severe_drift_still_executes_at_tier_2():
+    # PATCH 79: only output longer than DRIFT_FLOOR_SHORT_WORDS is still
+    # executed under the floor; a short one goes to the critique
+    # (tests/test_patches_78_81.py).
     j = _judge(0.228)
-    v = _decide(j, _Agent(warning_count=1))
+    long_answer = " ".join([ANSWER] * 3)
+    assert len(long_answer.split()) > judge_mod.DRIFT_FLOOR_SHORT_WORDS
+    v = j.decide(_Agent(warning_count=1), long_answer, "text", output_embedding=VEC,
+                 target_embedding=VEC, needs_deep_check=True)
     assert v["verdict"] == "execute" and v["tier"] == 2
     assert j.critiques == 0
 

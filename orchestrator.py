@@ -80,7 +80,8 @@ from text_utils import (
 # For DEGENERATE_ANSWER_MESSAGE only -- the synthesizer instance is injected,
 # not constructed here. Imported so a run that produced nothing usable says so
 # in the same words whichever guard caught it.
-from synthesizer import Synthesizer
+from synthesizer import Synthesizer, keep_root_answer
+from judge import typed_literal_note
 import ghost_extractor
 
 # Software-framing interventions, all on by default (see Orchestrator.__init__).
@@ -336,6 +337,19 @@ class Orchestrator:
         # agent for that task. A2: this is now enforcement, not just
         # observation -- see MAX_TASK_ATTEMPTS below.
         self.respawn_counts: Dict[str, int] = {}
+        # PATCH 80. The same subtask text re-spawned under a new task_id
+        # (a respawned decomposer re-issuing its batch) used to start again at
+        # zero attempts: gate run g6 T4-09 abandoned "Compute a filtered
+        # latest-revision view with cutoff sequence 12." under two task_ids,
+        # and the L4 run looped T4-12 for 24 respawns. Attempts now also count
+        # per normalised description. A task is known by every wording it has
+        # had (PATCH 63 rewrites it to the request's words on a retry, and the
+        # re-plan copy arrives with those words), so its attempts are recorded
+        # under each. The root is left out: a child carrying the whole request
+        # failing is not the root's own re-plans failing.
+        self.text_attempts: Dict[str, int] = {}
+        self._root_answer_critiqued = False   # PATCH 78
+        self._attempt_keys: Dict[str, set] = {}
 
         # task_id -> the last REPORT text seen for that task, whatever the
         # judge made of it. The salvage value when a task is abandoned:
@@ -1638,6 +1652,17 @@ class Orchestrator:
             text = " ".join(str(t.result).split())
             out.append(f"{t.description}: {text[:excerpt]}{'...' if len(text) > excerpt else ''}")
         return out
+
+    def _given_text_for_literals(self, task_id):
+        """PATCH 81. Text whose figures an agent may type into code as inputs:
+        the full request, the goal, the task's description, and the accepted
+        results it builds on (the source _ungrounded_figures uses)."""
+        spec = self.spec or {}
+        task = self.task_graph.tasks.get(task_id)
+        parts = [str(spec.get("raw_text") or ""), str(spec.get("goal") or ""),
+                 str(getattr(task, "description", "") or "")]
+        parts += [str(t.result) for t in self._supporting_completed_tasks(task_id)]
+        return chr(10).join(p for p in parts if p)
 
     def _ungrounded_figures(self, result, task_id, estimates_out=None, tool_output=None):
         """PATCH 62. Figures `result` states that are neither in the request,
@@ -4537,6 +4562,14 @@ class Orchestrator:
                 entity_note = self._missing_request_entity_note(
                     result, task_spec_arg, request_labels, tool_code=tool_code_critique or ""
                 )
+            # PATCH 81: a printout that only echoes a typed-in figure is no evidence.
+            # "Given" is what _ungrounded_figures counts as source: the full
+            # request (uncapped), the goal, this task's description and the
+            # accepted results it builds on.
+            literal_note = typed_literal_note(
+                result, tool_code_critique, tool_out_critique,
+                self._given_text_for_literals(task_id))
+            code_note = "; ".join(n for n in (entity_note, literal_note) if n)
             verdict = ({"verdict": "warn", "tier": 2, "resubmission": True,
                         "reason": "identical REPORT resubmitted after a WARN"}
                        if previous_warned is not None and previous_warned == str(result)
@@ -4579,7 +4612,7 @@ class Orchestrator:
                 critique_check=((lambda reason, _tid=task_id, _to=tool_out_critique:
                                  self._critique_unfounded(reason, result, task_id=_tid, tool_output=_to))
                                 if supplies_data else None),
-                **({"code_note": entity_note} if entity_note else {}),
+                **({"code_note": code_note} if code_note else {}),
                 # P3 (v2): what the output builds on, shown to the critique,
                 # and the code behind a printout (gate run T4-01 shipped a
                 # printed 706 from code that set p, q = 3, 5 for 3/5, 2/5).
@@ -4587,6 +4620,16 @@ class Orchestrator:
                     "tool_code": tool_code_critique}
                    if serving.is_v2() else {}),
             )
+
+            if task_id == self.root_task_id:
+                # PATCH 78: the guard protects only a root answer the critique passed
+                # (PATCH 68's root gate accepts the roll-up unchecked, tier 0).
+                self._root_answer_critiqued = (verdict.get("tier") == 3
+                                               and verdict.get("verdict") == "promote")
+            if literal_note and verdict.get("tier") == 3:   # PATCH 81: the critique saw it
+                self.colony.record_verdict("tool_typed_literal")
+                print(f"  [typed-literal] {agent_id}/{task_id}: {literal_note} "
+                      f"({'accepted' if verdict.get('verdict') == 'promote' else 'rejected'}, PATCH 81).")
 
             # PATCH 71. A reject whose ground code found false, critiqued once more.
             recheck = verdict.get("arith_recheck") if verdict.get("tier") == 3 else None
@@ -4630,7 +4673,16 @@ class Orchestrator:
                       f"the critique: {verdict['labelled_estimates']} -- "
                       f"{'rejected' if rejected else 'accepted'} (PATCH 77).")
 
-            if verdict.get("escalated"):
+            if verdict.get("floor_escalated"):
+                # PATCH 79: a short answer under the drift floor, critiqued instead of killed.
+                self.last_warned_report.pop(agent_id, None)
+                accepted = verdict.get("verdict") == "promote"
+                self.colony.record_verdict("drift_floor_escalated_accept" if accepted
+                                           else "drift_floor_escalated_reject")
+                print(f"  [drift-floor] {agent_id}/{task_id}: short answer at similarity "
+                      f"{verdict.get('similarity'):.3f} sent to the deep critique instead of "
+                      f"being executed ({'accepted' if accepted else 'rejected'}) (PATCH 79).")
+            elif verdict.get("escalated"):
                 self.last_warned_report.pop(agent_id, None)
                 accepted = verdict.get("verdict") == "promote"
                 self.colony.record_verdict("warn_escalated")
@@ -4926,9 +4978,19 @@ class Orchestrator:
                         # PATCH 75: the "Not completed:" line follows the banner's list.
                         abandoned_ids=set(self._unanswered_abandoned()),
                     )
-                    # Read by terminate()'s partial banner: this answer is a
-                    # synthesis, not the root agent's raw REPORT.
-                    self._final_spec_synthesized = True
+                    # PATCH 78: the rewrite may not change the root's settled answer.
+                    kept_reason = None
+                    if getattr(self, "_root_answer_critiqued", False):
+                        final_answer, kept_reason = keep_root_answer(final_answer, result)
+                    # Read by terminate()'s partial banner: True when this answer
+                    # is a synthesis, not the root agent's raw REPORT. Set after
+                    # the guard so an exception cannot leave it claiming one.
+                    self._final_spec_synthesized = kept_reason is None
+                    if kept_reason is not None:
+                        self.synthesizer._record_trim("root_answer_kept")
+                        self.colony.record_verdict("synthesis_root_answer_kept")
+                        print(f"  [synthesis-guard] synthesis changed the root's answer "
+                              f"({kept_reason}) -- shipping the root's REPORT instead (PATCH 78).")
                 except Exception:
                     print(f"Warning: Synthesizer failed on root completion -- "
                           f"falling back to the raw agent result instead of crashing.\n"
@@ -5236,6 +5298,23 @@ class Orchestrator:
                 reason = reason[:97] + "..."
             print(f"      {score:.2f}  {meta.get('failure_type') or 'unknown'}  {reason!r}")
 
+    def _attempt_keys_for(self, task_id, task_node):
+        """PATCH 80. Every normalised wording this task has had, the current
+        one added; empty for the root or a task with no description (those
+        count by task_id only)."""
+        if task_id == self.root_task_id:
+            return set()
+        keys = self._attempt_keys.setdefault(task_id, set())
+        desc = getattr(task_node, "description", None) if task_node is not None else None
+        key = re.sub(r"[^a-z0-9]+", " ", str(desc or "").lower()).strip()
+        if key:
+            # Same parent task + same wording: a re-issued copy (a respawned
+            # decomposer keeps its task_id). Generic text such as "Verify the
+            # result." under two different parents is different work.
+            parent = getattr(task_node, "parent_task_id", None)
+            keys.add(f"{parent}|{key}")
+        return set(keys)
+
     def _kill_and_respawn(self, agent_id: str, task_id: Optional[str], role: str,
                            parent_id: Optional[str], verdict: Optional[Dict[str, Any]] = None,
                            count_attempt: bool = True,
@@ -5324,6 +5403,16 @@ class Orchestrator:
         # (a cache hit is a completion, not another attempt) and before the
         # respawn it would otherwise authorise.
         attempts = self.respawn_counts.get(task_id, 0)
+        own_attempts = attempts
+        # PATCH 80: a copy of a subtask already tried under another task_id
+        # carries those attempts with it.
+        text_keys = self._attempt_keys_for(task_id, task_node)
+        inherited = max((self.text_attempts.get(k, 0) for k in text_keys), default=0)
+        if count_attempt and inherited > attempts:
+            self.colony.record_verdict("attempts_inherited_by_text")
+            print(f"  [attempt-cap] {task_id}: same subtask text already used "
+                  f"{inherited} attempt(s) under another task_id (PATCH 80).")
+            attempts = inherited
         if count_attempt and attempts >= self.MAX_TASK_ATTEMPTS:
             self._abandon_task(task_id, parent_id, agent_id, attempts)
             return
@@ -5384,6 +5473,12 @@ class Orchestrator:
             print(f"Agent {agent_id} failed. Respawning {role} with ghost context "
                   f"(attempt {attempts + 2} of {self.MAX_TASK_ATTEMPTS + 1} for this task).")
             self.respawn_counts[task_id] = attempts + 1
+            # after the PATCH 63 rewrite above, so the new wording is counted too
+            prev_keys = set(self._attempt_keys.get(task_id, set()))
+            text_keys = self._attempt_keys_for(task_id, task_node)
+            prev_text_attempts = {k: self.text_attempts.get(k) for k in text_keys}
+            for k in text_keys:
+                self.text_attempts[k] = max(self.text_attempts.get(k, 0), attempts + 1)
         else:
             print(f"Agent {agent_id}'s subtask batch was rejected. Respawning {role} "
                   f"with ghost context (rejection "
@@ -5392,10 +5487,18 @@ class Orchestrator:
         if self.spawn_agent(role=role, task_id=task_id, parent_id=parent_id,
                             ghost_context=ghost_context) is None:
             if count_attempt:
-                if attempts == 0:
+                if own_attempts == 0:
                     self.respawn_counts.pop(task_id, None)
                 else:
-                    self.respawn_counts[task_id] = attempts
+                    self.respawn_counts[task_id] = own_attempts   # PATCH 80: not the inherited count
+                # PATCH 80: undo the text counts and the new wording too
+                for k, v in prev_text_attempts.items():
+                    if v is None:
+                        self.text_attempts.pop(k, None)
+                    else:
+                        self.text_attempts[k] = v
+                if task_id in self._attempt_keys:
+                    self._attempt_keys[task_id] = prev_keys
             if task_node is not None:
                 task_node.description = prev_desc
                 task_node.description_embedding = prev_emb
@@ -6460,6 +6563,9 @@ class Orchestrator:
                   f"{verdicts.get('warn_escalated', 0)}  (accepted "
                   f"{verdicts.get('warn_escalated_accept', 0)}, rejected "
                   f"{verdicts.get('warn_escalated_reject', 0)})")
+            print(f"    short answers under the drift floor critiqued (PATCH 79): accepted "
+                  f"{verdicts.get('drift_floor_escalated_accept', 0)}, rejected "
+                  f"{verdicts.get('drift_floor_escalated_reject', 0)}")
 
             print(chr(10) + "  SOFTWARE FRAMING (code-shaped work on a non-software request)")
             if not self._software_framing_guard_active:
@@ -6894,6 +7000,7 @@ class Orchestrator:
         rows = (
             ("synthesis cut at a degenerate tail", trims.get("cut", 0)),
             ("synthesis cut at a repeated block ", trims.get("repeat_cut", 0)),
+            ("synthesis replaced by the root's answer (PATCH 78)", trims.get("root_answer_kept", 0)),
             ("synthesis cut at a status report  ", trims.get("status_tail", 0)),
             ("synthesis cut at a meta tail (P56)", trims.get("meta_tail", 0)),
             ("synthesis near-copies dropped (P60)", trims.get("near_dup", 0)),
