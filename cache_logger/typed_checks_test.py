@@ -1,0 +1,658 @@
+"""Typed check-slot test: the 4B fills a small JSON form per check type; our
+fixed Python/SymPy code runs the maths.
+
+Replaces raw model-written `def check(answer)` with 5 typed check slots:
+    sanity_bound     range / sign / integer / allowed-set bound
+    best_check       minimize/maximize check on a 1D objective + substitution
+    plug_back        equations or parametric model + data points + query
+    ledger           sequential state updates + optional accumulator & final-state check
+    exhaustive_bool  small Boolean constraint enumeration + option map
+
+    python cache_logger/typed_checks_test.py make    # builds Kaggle notebook
+    python cache_logger/typed_checks_test.py score typed_checks_results.jsonl
+
+`score` runs every check form on the hive's wrong answer (should return False)
+and on the right answer from the local key (should return True). Keys stay local.
+"""
+import argparse
+import ast
+import itertools
+import json
+import math
+import re
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parent
+sys.path.insert(0, str(REPO))
+import bench_runner  # noqa: E402
+import hive_grader  # noqa: E402
+from cache_logger import fire_drill, underpaint_test  # noqa: E402
+
+OUT_NB = HERE / "drill" / "typed_checks_kaggle.ipynb"
+REPORT = HERE / "out" / "typed_checks_report.md"
+
+WRONG = underpaint_test.WRONG
+RIGHT_ONLY = underpaint_test.RIGHT_ONLY
+
+
+def items():
+    return list(WRONG) + RIGHT_ONLY
+
+
+TEMPLATE = """You are writing cheap verification checks for a problem BEFORE anyone solves it.
+Do NOT solve the problem and do NOT compute or hardcode the final answer.
+Output ONLY a JSON array of 1 to 3 check objects (no prose, no comments).
+
+PROBLEM:
+{task}
+
+Available check types (pick only the 1-3 that genuinely fit; skip any that do not):
+
+1. sanity_bound -- a range, sign, or type the final answer must satisfy:
+   {{"type": "sanity_bound", "op": ">", "value": 0, "why": "distance must be positive"}}
+   (op may be ">", ">=", "<", "<=", "between" with "value": [lo, hi], "is_int" with no value, or "in" with "value": ["A","B","C","D"])
+
+2. best_check -- for minimize or maximize problems (1 free variable after substitution):
+   {{"type": "best_check", "sense": "min", "objective": "a**2 + 2*b**2", "var": "a", "substitute": {{"b": "3 - a"}}, "range": [0, 3], "answer_is": "value"}}
+   ("answer_is" is "value" if the problem asks for the min/max objective value, or "arg" if it asks for the variable value)
+
+3. plug_back -- equations the answer must satisfy (do NOT solve them yourself):
+   - Direct equations:
+     {{"type": "plug_back", "equations": ["2*p + q = 10", "p - q = 2"], "answer_var": "q"}}
+   - Parametric model with data points:
+     {{"type": "plug_back", "model": "y = c0 + c1*t", "vars": ["t", "y"], "data": [[1, 5], [3, 11]], "unknowns": ["c0", "c1"], "query": {{"t": 4}}, "answer_var": "y"}}
+
+4. ledger -- sequential state transitions (mass, money, time) with optional accumulated total:
+   {{"type": "ledger", "state": {{"bal": 100}}, "steps": [{{"update": {{"bal": "bal - 25"}}, "add": "25 * 0.1"}}, {{"update": {{"bal": "bal - 15"}}}}], "expect_state": {{"bal": 60}}}}
+
+5. exhaustive_bool -- small Boolean / logic choice problems (<= 10 variables):
+   {{"type": "exhaustive_bool", "vars": ["P","Q","R"], "constraints": ["P or Q", "(not P) or R", "Q + R == 1"], "options": {{"A": "P", "B": "Q", "C": "R", "D": "not P"}}}}
+   ("options" maps each choice letter to the Boolean expression that option claims is true in EVERY satisfying assignment)
+
+Rules:
+- Use standard Python math syntax (`**` for powers, `log` for natural log, `sqrt`, `exp`).
+- Never do arithmetic in your head; put the raw problem expressions in the JSON.
+- Output ONLY valid JSON (a list `[...]`)."""
+
+
+# ---------------------------------------------------------------------------
+# Safe expression evaluation
+# ---------------------------------------------------------------------------
+
+_SAFE_FUNCS = {
+    "abs": abs, "min": min, "max": max,
+    "sqrt": math.sqrt, "exp": math.exp, "log": math.log, "ln": math.log,
+    "log10": math.log10, "sin": math.sin, "cos": math.cos, "tan": math.tan,
+}
+_SAFE_CONSTS = {"pi": math.pi, "e": math.e, "True": True, "False": False}
+
+
+def _clean_expr(expr, allow_caret_pow=True):
+    s = str(expr).strip().replace("−", "-").replace("–", "-")
+    if allow_caret_pow:
+        s = s.replace("^", "**")
+    return s
+
+
+def _eval_ast(node, env):
+    if isinstance(node, ast.Expression):
+        return _eval_ast(node.body, env)
+    if isinstance(node, ast.Constant):
+        if isinstance(node.value, (int, float, bool)):
+            return node.value
+        raise ValueError(f"unsupported constant {node.value!r}")
+    if isinstance(node, ast.Name):
+        if node.id in env:
+            return env[node.id]
+        if node.id in _SAFE_CONSTS:
+            return _SAFE_CONSTS[node.id]
+        raise ValueError(f"unknown name {node.id!r}")
+    if isinstance(node, ast.UnaryOp):
+        v = _eval_ast(node.operand, env)
+        if isinstance(node.op, ast.UAdd):
+            return +v
+        if isinstance(node.op, ast.USub):
+            return -v
+        if isinstance(node.op, ast.Not):
+            return not bool(v)
+        raise ValueError(f"unsupported unary op {type(node.op).__name__}")
+    if isinstance(node, ast.BinOp):
+        l, r = _eval_ast(node.left, env), _eval_ast(node.right, env)
+        if isinstance(node.op, ast.Add):
+            return l + r
+        if isinstance(node.op, ast.Sub):
+            return l - r
+        if isinstance(node.op, ast.Mult):
+            return l * r
+        if isinstance(node.op, ast.Div):
+            return l / r
+        if isinstance(node.op, ast.Pow):
+            return l ** r
+        if isinstance(node.op, ast.FloorDiv):
+            return l // r
+        if isinstance(node.op, ast.Mod):
+            return l % r
+        raise ValueError(f"unsupported binop {type(node.op).__name__}")
+    if isinstance(node, ast.BoolOp):
+        if isinstance(node.op, ast.And):
+            return all(bool(_eval_ast(v, env)) for v in node.values)
+        if isinstance(node.op, ast.Or):
+            return any(bool(_eval_ast(v, env)) for v in node.values)
+        raise ValueError(f"unsupported boolop {type(node.op).__name__}")
+    if isinstance(node, ast.Compare):
+        left = _eval_ast(node.left, env)
+        for op, comp in zip(node.ops, node.comparators):
+            right = _eval_ast(comp, env)
+            ok = (
+                left == right if isinstance(op, ast.Eq) else
+                left != right if isinstance(op, ast.NotEq) else
+                left < right if isinstance(op, ast.Lt) else
+                left <= right if isinstance(op, ast.LtE) else
+                left > right if isinstance(op, ast.Gt) else
+                left >= right if isinstance(op, ast.GtE) else None
+            )
+            if ok is None:
+                raise ValueError(f"unsupported compare {type(op).__name__}")
+            if not ok:
+                return False
+            left = right
+        return True
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in _SAFE_FUNCS:
+        args = [_eval_ast(a, env) for a in node.args]
+        return _SAFE_FUNCS[node.func.id](*args)
+    raise ValueError(f"unsupported syntax {type(node).__name__}")
+
+
+def safe_eval(expr, env=None, allow_caret_pow=True):
+    tree = ast.parse(_clean_expr(expr, allow_caret_pow=allow_caret_pow), mode="eval")
+    return _eval_ast(tree, env or {})
+
+
+def _free_names(expr):
+    tree = ast.parse(_clean_expr(expr), mode="eval")
+    names = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and node.id not in _SAFE_FUNCS and node.id not in _SAFE_CONSTS:
+            names.add(node.id)
+    return names
+
+
+# ---------------------------------------------------------------------------
+# Fixed typed checkers: each returns (True/False/None, detail_str)
+#   True  = answer passes this check
+#   False = answer fails this check (caught!)
+#   None  = check form itself is malformed or unrunnable (broken, never a reject)
+# ---------------------------------------------------------------------------
+
+def _as_float(v):
+    if isinstance(v, bool):
+        return None
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def check_sanity_bound(spec, answer):
+    op = str(spec.get("op") or "").strip().lower()
+    if op == "is_int":
+        a = _as_float(answer)
+        if a is None:
+            return False, "not numeric"
+        return abs(a - round(a)) <= 1e-9, f"is_int({a})"
+    if op == "in":
+        allowed = spec.get("value")
+        if not isinstance(allowed, list) or not allowed:
+            return None, "missing allowed list"
+        return answer in allowed or str(answer) in [str(x) for x in allowed], f"in {allowed}"
+    a = _as_float(answer)
+    if a is None:
+        return False, "not numeric"
+    val = spec.get("value")
+    if op == "between":
+        if not isinstance(val, list) or len(val) != 2:
+            return None, "between needs [lo, hi]"
+        lo, hi = _as_float(val[0]), _as_float(val[1])
+        if lo is None or hi is None or lo > hi:
+            return None, "bad bounds"
+        return (lo - 1e-9 <= a <= hi + 1e-9), f"{lo} <= {a} <= {hi}"
+    b = _as_float(val)
+    if b is None:
+        return None, "non-numeric bound"
+    if op == ">":
+        return a > b, f"{a} > {b}"
+    if op == ">=":
+        return a >= b - 1e-9, f"{a} >= {b}"
+    if op == "<":
+        return a < b, f"{a} < {b}"
+    if op == "<=":
+        return a <= b + 1e-9, f"{a} <= {b}"
+    return None, f"unknown op {op!r}"
+
+
+def check_best_check(spec, answer):
+    a = _as_float(answer)
+    if a is None:
+        return False, "not numeric"
+    obj = spec.get("objective")
+    rng = spec.get("range")
+    if not obj or not isinstance(rng, list) or len(rng) != 2:
+        return None, "missing objective or range"
+    lo, hi = _as_float(rng[0]), _as_float(rng[1])
+    if lo is None or hi is None or lo >= hi:
+        return None, "bad range"
+    sense = str(spec.get("sense") or "min").strip().lower()
+    if sense not in ("min", "max"):
+        return None, f"bad sense {sense!r}"
+    subs = spec.get("substitute") or {}
+    if not isinstance(subs, dict):
+        return None, "bad substitute"
+    var = spec.get("var")
+    if not var:
+        free = _free_names(obj) - set(subs.keys())
+        for sub_e in subs.values():
+            free |= (_free_names(sub_e) - set(subs.keys()))
+        if len(free) != 1:
+            return None, f"cannot infer single free var from {sorted(free)}"
+        (var,) = free
+
+    def eval_obj(x_val):
+        env = {var: x_val}
+        for k, sub_e in subs.items():
+            env[k] = safe_eval(sub_e, env)
+        return float(safe_eval(obj, env))
+
+    answer_is = str(spec.get("answer_is") or "value").strip().lower()
+    span = hi - lo
+    xs = [lo + span * i / 400.0 for i in range(401)]
+    try:
+        vals = [eval_obj(x) for x in xs]
+    except Exception as e:
+        return None, f"eval failed: {e}"
+    best_val = min(vals) if sense == "min" else max(vals)
+    tol = 1e-4 * max(1.0, abs(best_val))
+
+    if answer_is == "value":
+        if sense == "min":
+            return (a <= best_val + tol), f"val {a} <= sample_min {best_val:.6g}"
+        return (a >= best_val - tol), f"val {a} >= sample_max {best_val:.6g}"
+    if answer_is == "arg":
+        if not (lo - 1e-6 <= a <= hi + 1e-6):
+            return False, f"arg {a} outside [{lo}, {hi}]"
+        try:
+            fa = eval_obj(a)
+        except Exception as e:
+            return None, f"eval at answer failed: {e}"
+        # Quadratic optima are flat O(dx^2), so use a tight relative tolerance
+        arg_tol = 1e-9 * max(1.0, abs(best_val))
+        probes = [a + d for d in (-1e-4 * span, 1e-4 * span, -1e-3 * span, 1e-3 * span, -1e-2 * span, 1e-2 * span)
+                  if lo <= a + d <= hi]
+        probe_vals = [eval_obj(p) for p in probes] + [best_val]
+        if sense == "min":
+            better = min(probe_vals)
+            return (fa <= better + arg_tol), f"f({a})={fa:.8g} vs best={better:.8g}"
+        better = max(probe_vals)
+        return (fa >= better - arg_tol), f"f({a})={fa:.8g} vs best={better:.8g}"
+    return None, f"bad answer_is {answer_is!r}"
+
+
+def _parse_eq(eq_str):
+    import sympy as sp
+    s = _clean_expr(eq_str)
+    # Prevent SymPy from treating variable names like I, S, N, E, O, Q as built-ins
+    sym_locals = {name: sp.Symbol(name) for name in re.findall(r"\b[A-Za-z_]\w*\b", s)
+                  if name not in _SAFE_FUNCS and name not in ("pi",)}
+    if "==" in s:
+        lhs, rhs = s.split("==", 1)
+        return sp.sympify(lhs, locals=sym_locals) - sp.sympify(rhs, locals=sym_locals)
+    if "=" in s:
+        lhs, rhs = s.split("=", 1)
+        return sp.sympify(lhs, locals=sym_locals) - sp.sympify(rhs, locals=sym_locals)
+    return sp.sympify(s, locals=sym_locals)
+
+
+def check_plug_back(spec, answer):
+    import sympy as sp
+    a = _as_float(answer)
+    if a is None:
+        return False, "not numeric"
+    ans_var = spec.get("answer_var")
+    if not ans_var:
+        return None, "missing answer_var"
+    try:
+        if spec.get("model") and spec.get("data"):
+            model_eq = _parse_eq(spec["model"])
+            unknowns = [sp.Symbol(u) for u in (spec.get("unknowns") or [])]
+            var_names = list(spec.get("vars") or [])
+            data_eqs = []
+            for row in spec["data"]:
+                if isinstance(row, dict):
+                    sub = {sp.Symbol(k): sp.nsimplify(v) for k, v in row.items()}
+                elif isinstance(row, list) and len(row) == len(var_names):
+                    sub = {sp.Symbol(k): sp.nsimplify(v) for k, v in zip(var_names, row)}
+                else:
+                    return None, "bad data row"
+                data_eqs.append(model_eq.subs(sub))
+            sols = sp.solve(data_eqs, unknowns, dict=True)
+            if not sols:
+                return None, "could not solve model unknowns"
+            # Prefer a real positive solution if one exists
+            real_sols = []
+            for s in sols:
+                try:
+                    vals = {k: complex(v.evalf()) for k, v in s.items()}
+                    if all(abs(c.imag) < 1e-9 for c in vals.values()):
+                        real_sols.append({k: c.real for k, c in vals.items()})
+                except Exception:
+                    continue
+            pos_sols = [s for s in real_sols if all(v > 0 for v in s.values())]
+            chosen = pos_sols or real_sols
+            if not chosen:
+                return None, "no real solution for unknowns"
+            query = dict(spec.get("query") or {})
+            query[ans_var] = a
+            qsub = {sp.Symbol(k): v for k, v in query.items()}
+            best_res = None
+            for s in chosen:
+                full = dict(s)
+                full.update(qsub)
+                val = complex(model_eq.subs(full).evalf())
+                if abs(val.imag) < 1e-6:
+                    r = abs(val.real)
+                    best_res = r if best_res is None else min(best_res, r)
+            if best_res is None:
+                return None, "query residual undefined"
+            return (best_res <= 1e-3), f"residual={best_res:.3g}"
+
+        if spec.get("equations"):
+            eqs = [_parse_eq(e) for e in spec["equations"]]
+            ans_sym = sp.Symbol(ans_var)
+            all_syms = set().union(*(e.free_symbols for e in eqs))
+            if ans_sym not in all_syms:
+                return None, f"answer_var {ans_var!r} not in equations"
+            other_syms = sorted(all_syms - {ans_sym}, key=lambda s: s.name)
+            sub_eqs = [e.subs(ans_sym, a) for e in eqs]
+            if not other_syms:
+                res = max(abs(float(e.evalf())) for e in sub_eqs)
+                return (res <= 1e-3), f"residual={res:.3g}"
+            # Solve for other_syms using the full system, then check if ans_var matches
+            sols = sp.solve(eqs, [ans_sym] + other_syms, dict=True)
+            if not sols:
+                return None, "equations unsolvable"
+            best_gap = None
+            for s in sols:
+                if ans_sym not in s:
+                    continue
+                val = complex(s[ans_sym].evalf())
+                if abs(val.imag) < 1e-6:
+                    gap = abs(val.real - a)
+                    best_gap = gap if best_gap is None else min(best_gap, gap)
+            if best_gap is None:
+                return None, "no real solution"
+            tol = 1e-3 * max(1.0, abs(a))
+            return (best_gap <= tol), f"gap={best_gap:.3g}"
+        return None, "plug_back needs equations or model+data"
+    except Exception as e:
+        return None, f"sympy error: {e}"
+
+
+def check_ledger(spec, answer):
+    a = _as_float(answer)
+    if a is None:
+        return False, "not numeric"
+    state = dict(spec.get("state") or {})
+    steps = spec.get("steps") or []
+    if not isinstance(state, dict) or not isinstance(steps, list) or not steps:
+        return None, "missing state or steps"
+    try:
+        env = {k: float(safe_eval(v, {})) if isinstance(v, str) else float(v)
+               for k, v in state.items()}
+        total = 0.0
+        has_add = False
+        for step in steps:
+            if not isinstance(step, dict):
+                return None, "bad step"
+            upd = step.get("update") or {}
+            # Snapshot before applying updates in this step so m_before = m works
+            snap = dict(env)
+            for k, expr in upd.items():
+                env[k] = float(safe_eval(expr, snap))
+                snap[k] = env[k]
+            if "add" in step and step["add"] is not None:
+                has_add = True
+                total += float(safe_eval(step["add"], env))
+        expect = spec.get("expect_state") or {}
+        for k, v in expect.items():
+            target = float(v)
+            if k not in env or abs(env[k] - target) > 1e-3 * max(1.0, abs(target)):
+                return None, f"ledger self-check failed: {k}={env.get(k)} != {target}"
+        if not has_add:
+            return None, "ledger had no 'add' accumulator"
+        tol = 1e-2 * max(1.0, abs(total))
+        return (abs(a - total) <= tol), f"answer={a} vs ledger={total:.6g}"
+    except Exception as e:
+        return None, f"ledger error: {e}"
+
+
+def check_exhaustive_bool(spec, answer):
+    vars_ = spec.get("vars")
+    constraints = spec.get("constraints")
+    options = spec.get("options")
+    if (not isinstance(vars_, list) or not vars_ or len(vars_) > 12
+            or not isinstance(constraints, list) or not constraints
+            or not isinstance(options, dict) or not options):
+        return None, "bad exhaustive_bool spec"
+    ans = str(answer).strip().upper()
+    if ans not in {k.upper(): k for k in options}:
+        return False, f"option {ans!r} not in {sorted(options)}"
+    opt_expr = {k.upper(): v for k, v in options.items()}[ans]
+    try:
+        sat = []
+        for bits in itertools.product((False, True), repeat=len(vars_)):
+            env = dict(zip(vars_, bits))
+            if all(bool(safe_eval(c, env, allow_caret_pow=False)) for c in constraints):
+                sat.append(env)
+        if not sat:
+            return None, "no satisfying assignment (constraints inconsistent)"
+        holds = all(bool(safe_eval(opt_expr, env, allow_caret_pow=False)) for env in sat)
+        return holds, f"{len(sat)} sat assignment(s); option {ans} holds={holds}"
+    except Exception as e:
+        return None, f"bool eval error: {e}"
+
+
+CHECKERS = {
+    "sanity_bound": check_sanity_bound,
+    "best_check": check_best_check,
+    "plug_back": check_plug_back,
+    "ledger": check_ledger,
+    "exhaustive_bool": check_exhaustive_bool,
+}
+
+
+def extract_checks(reply):
+    """Parse a JSON list of check objects from model reply."""
+    text = str(reply or "").strip()
+    m = re.search(r"```(?:json)?\s*\n(.*?)```", text, re.S)
+    if m:
+        text = m.group(1).strip()
+    start, end = text.find("["), text.rfind("]")
+    if start == -1 or end <= start:
+        return None, "no JSON array found"
+    try:
+        data = json.loads(text[start:end + 1])
+    except ValueError as e:
+        return None, f"bad JSON: {e}"
+    if not isinstance(data, list) or not data:
+        return None, "empty or non-list JSON"
+    return data, None
+
+
+def run_checks(specs, answer):
+    """Run all valid checks in `specs` on `answer`.
+    Returns (passed: bool | None, per_check_details: list)."""
+    details = []
+    any_ran = False
+    all_ok = True
+    for s in specs:
+        if not isinstance(s, dict):
+            details.append(("broken", "non-dict check"))
+            continue
+        kind = str(s.get("type") or "").strip().lower()
+        fn = CHECKERS.get(kind)
+        if fn is None:
+            details.append(("broken", f"unknown type {kind!r}"))
+            continue
+        ok, msg = fn(s, answer)
+        if ok is None:
+            details.append(("broken", f"{kind}: {msg}"))
+        else:
+            any_ran = True
+            details.append(("pass" if ok else "fail", f"{kind}: {msg}"))
+            if not ok:
+                all_ok = False
+    return (all_ok if any_ran else None), details
+
+
+# ---------------------------------------------------------------------------
+# Notebook generation & local scoring
+# ---------------------------------------------------------------------------
+
+CELLS = [
+    ("markdown", """# Hive -- typed check-slot test
+
+Asks the served 4B (v2, adapter-off, greedy, thinking off) to fill 1-3 typed JSON check forms for
+each of 11 questions (7 the judge accepted wrong, 4 the hive got right). No Python code written by
+the model; our fixed local checkers run the maths.
+
+**Before you start:** GPU **T4**, **Internet on**. No input datasets needed.
+
+**Then:** download `/kaggle/working/typed_checks.zip` and on your machine run
+`python cache_logger/typed_checks_test.py score typed_checks_results.jsonl`. Grading stays local."""),
+    fire_drill.CELLS[1],   # clone / reset to origin/main
+    fire_drill.CELLS[2],   # pinned pip install
+    ("code", """import json
+CASES = json.loads(r'''__CASES__''')
+OUT = '/kaggle/working/typed_checks'
+os.makedirs(OUT, exist_ok=True)
+print(len(CASES), 'prompts')"""),
+    ("code", """os.environ['HIVE_SERVING'] = 'v2'   # before anything reads it
+import torch
+try:
+    import peft.tuners.lora.torchao as _lora_torchao
+    _lora_torchao.is_torchao_available = lambda: False  # Kaggle's torchao vs this peft
+except (ImportError, AttributeError):
+    pass
+import main, serving
+
+model, tokeniser = main.load_model('none')   # planning runs adapter-off under v2
+plan_fn = serving.call_fn(model, tokeniser, greedy=True, max_new_tokens=600)
+print('ready')"""),
+    ("code", """import time
+path = os.path.join(OUT, 'typed_checks_results.jsonl')
+done = set()
+if os.path.exists(path):
+    done = {json.loads(l)['id'] for l in open(path, encoding='utf-8') if l.strip()}
+todo = [c for c in CASES if c['id'] not in done]
+print(len(done), 'already done,', len(todo), 'to go')
+
+t0, n = time.time(), 0
+with open(path, 'a', encoding='utf-8') as f:
+    for c in todo:
+        t = time.time()
+        reply = plan_fn(c['prompt'])
+        row = dict(id=c['id'], item=c['item'], seconds=round(time.time() - t, 1), reply=reply)
+        f.write(json.dumps(row, ensure_ascii=False) + '\\n')
+        f.flush()
+        n += 1
+        print(c['id'], f"({row['seconds']}s, {len(reply)} chars)")
+print('done in', round((time.time() - t0) / 60, 1), 'min')"""),
+    ("code", """import shutil
+shutil.make_archive('/kaggle/working/typed_checks', 'zip', OUT)
+print('download /kaggle/working/typed_checks.zip')"""),
+]
+
+
+def write_notebook(cases):
+    payload = json.dumps(cases, ensure_ascii=False, indent=1).replace("'''", "' ''")
+    cells = []
+    for kind, src in CELLS:
+        src = src.replace("__CASES__", payload)
+        cell = {"cell_type": kind, "metadata": {}, "source": src.splitlines(keepends=True)}
+        if kind == "code":
+            cell.update(execution_count=None, outputs=[])
+        cells.append(cell)
+    nb = {"cells": cells, "metadata": {"kernelspec": {"name": "python3", "display_name": "Python 3",
+                                                      "language": "python"},
+                                       "language_info": {"name": "python"}},
+          "nbformat": 4, "nbformat_minor": 5}
+    OUT_NB.parent.mkdir(exist_ok=True)
+    OUT_NB.write_text(json.dumps(nb, ensure_ascii=False, indent=1), encoding="utf-8")
+
+
+def make(args):
+    prompts = bench_runner.load_prompts(fire_drill.PROMPTS)
+    cases = []
+    for item in items():
+        task = bench_runner.colony_text(prompts[item])
+        cases.append(dict(id=item, item=item, prompt=TEMPLATE.format(task=task)))
+    write_notebook(cases)
+    print(f"{len(cases)} prompts -> {OUT_NB}")
+
+
+def score(args):
+    problems = hive_grader.load_problems()
+    rows = fire_drill.read_jsonl(args.results)
+    lines = ["# Typed check-slot test", ""]
+    t = dict(runs=0, caught=0, clean_caught=0, false_alarm=0, right_n=0, broken=0)
+    for r in sorted(rows, key=lambda r: items().index(r["item"])):
+        item = r["item"]
+        p = problems[item]
+        specs, err = extract_checks(r["reply"])
+        if err:
+            t["broken"] += 1
+            status = f"BROKEN ({err})"
+            r_det, w_det = [], []
+        else:
+            right_val = underpaint_test.key_value(p)
+            r_ok, r_det = run_checks(specs, right_val)
+            w_ok, w_det = (run_checks(specs, WRONG[item]) if item in WRONG else (None, []))
+            if r_ok is None:
+                t["broken"] += 1
+                status = f"BROKEN (no runnable check: {r_det})"
+            else:
+                t["runs"] += 1
+                t["right_n"] += 1
+                fa = r_ok is False
+                t["false_alarm"] += fa
+                status = "right answer " + ("REJECTED (false alarm)" if fa else "accepted")
+                if item in WRONG:
+                    caught = w_ok is False
+                    t["caught"] += caught
+                    if caught and not fa:
+                        t["clean_caught"] += 1
+                    status = ("wrong answer CAUGHT" if caught else "wrong answer missed") + "; " + status
+        lines += [f"## {item}  ({r.get('seconds')}s)", "", f"**{status}**", "",
+                  "```json", (json.dumps(specs, indent=2) if specs else str(r["reply"])[:1200]), "```", "",
+                  f"- right: {r_det}"]
+        if w_det:
+            lines.append(f"- wrong: {w_det}")
+        lines.append("")
+        print(f"{item:6} {status}")
+    print()
+    print(f"typed: wrong caught {t['caught']}/{len(WRONG)} (clean: {t['clean_caught']}/{len(WRONG)}), "
+          f"false alarms {t['false_alarm']}/{t['right_n']} checks that ran, broken {t['broken']}")
+    REPORT.parent.mkdir(exist_ok=True)
+    REPORT.write_text("\n".join(lines), encoding="utf-8")
+    print(f"\nfull report: {REPORT}")
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("make")
+    sp = sub.add_parser("score")
+    sp.add_argument("results", type=Path)
+    args = ap.parse_args()
+    {"make": make, "score": score}[args.cmd](args)
