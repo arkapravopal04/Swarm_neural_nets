@@ -34,8 +34,8 @@ REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 import hive_grader  # noqa: E402
 
-ACCEPT = re.compile(r"^SUBTASK COMPLETE: (agent_\w+)/(\w+) -- .* -- verdict=promote \(VERDICT: accept")
-REJECT = re.compile(r"^Judge EXECUTE on (agent_\w+)/(\w+): VERDICT: reject")
+ACCEPT = re.compile(r"^SUBTASK COMPLETE: (agent_\w+)/(\w+) -- .* -- verdict=promote \((?:VERDICT: accept|REASONING:)")
+REJECT = re.compile(r"^Judge EXECUTE on (agent_\w+)/(\w+): (?:VERDICT: reject|REASONING:)")
 REPORT = re.compile(r"agent=(agent_\w+) role=\w+ action='REPORT' payload=(.*)$")
 CODE = re.compile(r"agent=(agent_\w+) role=\w+ action='TOOL' payload=(\{.*'tool_name': 'run_code'.*\})$")
 NUMBER = re.compile(r"-?\d+\.\d+|-?\d{2,}")
@@ -65,7 +65,8 @@ def code_numbers(payload):
 
 def judge_reason(lines, i):
     """The judge's words: rest of the verdict line plus its continuation lines."""
-    text = lines[i].split("VERDICT:", 1)[-1]
+    line = lines[i]
+    text = line.split("REASONING:", 1)[-1] if "REASONING:" in line else line.split("VERDICT:", 1)[-1]
     for nxt in lines[i + 1:i + 8]:
         if text.rstrip().endswith(")") or nxt.startswith(("  [", "SUBTASK", "Judge ", "Agent ", "Executing", "[")):
             break

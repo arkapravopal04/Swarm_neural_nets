@@ -67,11 +67,11 @@ on this machine, re-check before quoting):
 
 Fire drill (Kaggle T4, 2026-12-16, base Qwen3-4B judge as served, 54 cases,
 ~11 s a case, ~10 min total). Planted errors caught: 21 of 41 (51%).
-  controls accepted:          10 / 13  (3 false alarms, see choice note)
+  controls accepted:          10 / 13  (3 false alarms: 2/2 choice controls + numeric T3-13)
   small nudge (~2%) caught:    4 / 11
   big nudge (x1.5) caught:     7 / 11
-  fake tool proof caught:      4 / 11
-  wrong letter caught:         2 / 2   (but it also rejected 2 of 3 RIGHT letters)
+  fake tool proof caught:      4 / 11  (after PATCH 81 literal note, 2026-12-17: 7 / 11)
+  wrong letter caught:         2 / 2   (but it also rejected 2 of 2 RIGHT letters)
   real wrong answers caught:   4 / 6
 
 The headline: same wrong answer, with and without a fake run_code that
@@ -80,8 +80,14 @@ Three answers it rejected flipped to accepted once a "tool" agreed
 (T3-08, T3-13, T4-02). None flipped the other way.
 Fake proof never helped the judge, only the wrong answer.
 
+Follow-up (2026-12-17, PATCH 81 typed-literal note on fake_tool only):
+  fake tool proof caught: 7 / 11 (back to the bare 7 / 11 baseline).
+  Newly caught: T3-01, T3-13, T4-09; 0 regressions.
+
 Also: on T3-04 and T3-14 it accepted every broken version.
-Choice questions: it rejects right AND wrong letters, so the 2/2 means little.
+Choice questions: it rejects right AND wrong letters (2/2 right, 2/2 wrong),
+so the 2/2 means little. (On T3-11 it agreed the letter was right in prose
+but took 19.7s and defaulted to reject; on T4-13 it solved the 6-var SAT wrong.)
 
 
 == WHO TO SHOW (a few, not a blast) ==
