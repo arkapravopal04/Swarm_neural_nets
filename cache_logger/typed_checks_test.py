@@ -48,28 +48,31 @@ Output ONLY a JSON array of 1 to 3 check objects (no prose, no comments).
 PROBLEM:
 {task}
 
-Available check types (pick only the 1-3 that genuinely fit; skip any that do not):
+Available check types (pick only the 1-3 that genuinely fit; skip any that do not).
+The examples show the FORMAT ONLY. Every <...> is a placeholder: replace it with this
+problem's own expressions, numbers and reasons. Never copy an example's wording.
 
 1. sanity_bound -- a range, sign, or type the final answer must satisfy:
-   {{"type": "sanity_bound", "op": ">", "value": 0, "why": "distance must be positive"}}
-   (op may be ">", ">=", "<", "<=", "between" with "value": [lo, hi], "is_int" with no value, or "in" with "value": ["A","B","C","D"])
+   {{"type": "sanity_bound", "op": "<op>", "value": <number>, "why": "<reason from this problem>"}}
+   (op is ">", ">=", "<", "<=", "between" with "value": [<lo>, <hi>], "is_int" with no value,
+   or "in" with "value": [<allowed answers>]. Numeric ops are only for numeric answers.)
 
 2. best_check -- for minimize or maximize problems (1 free variable after substitution):
-   {{"type": "best_check", "sense": "min", "objective": "a**2 + 2*b**2", "var": "a", "substitute": {{"b": "3 - a"}}, "range": [0, 3], "answer_is": "value"}}
-   ("answer_is" is "value" if the problem asks for the min/max objective value, or "arg" if it asks for the variable value)
+   {{"type": "best_check", "sense": "<min or max>", "objective": "<expression to optimise>", "var": "<free variable>", "substitute": {{"<other variable>": "<expression in the free variable>"}}, "range": [<lo>, <hi>], "answer_is": "<value or arg>"}}
+   ("answer_is" is "value" if the problem asks for the optimal objective value, "arg" if it asks for the variable)
 
 3. plug_back -- equations the answer must satisfy (do NOT solve them yourself):
    - Direct equations:
-     {{"type": "plug_back", "equations": ["2*p + q = 10", "p - q = 2"], "answer_var": "q"}}
+     {{"type": "plug_back", "equations": ["<lhs> = <rhs>", "<lhs> = <rhs>"], "answer_var": "<variable the answer is>"}}
    - Parametric model with data points:
-     {{"type": "plug_back", "model": "y = c0 + c1*t", "vars": ["t", "y"], "data": [[1, 5], [3, 11]], "unknowns": ["c0", "c1"], "query": {{"t": 4}}, "answer_var": "y"}}
+     {{"type": "plug_back", "model": "<output> = <formula>", "vars": ["<input>", "<output>"], "data": [[<input>, <output>], [<input>, <output>]], "unknowns": ["<parameter>"], "query": {{"<input>": <value>}}, "answer_var": "<variable the answer is>"}}
 
-4. ledger -- sequential state transitions (mass, money, time) with optional accumulated total:
-   {{"type": "ledger", "state": {{"bal": 100}}, "steps": [{{"update": {{"bal": "bal - 25"}}, "add": "25 * 0.1"}}, {{"update": {{"bal": "bal - 15"}}}}], "expect_state": {{"bal": 60}}}}
+4. ledger -- sequential state transitions (mass, money, time) with an accumulated total the answer must equal:
+   {{"type": "ledger", "state": {{"<state>": <start>}}, "steps": [{{"update": {{"<state>": "<new value>"}}, "add": "<amount added to the total>"}}], "expect_state": {{"<state>": <final value given in the problem>}}}}
 
 5. exhaustive_bool -- small Boolean / logic choice problems (<= 10 variables):
-   {{"type": "exhaustive_bool", "vars": ["P","Q","R"], "constraints": ["P or Q", "(not P) or R", "Q + R == 1"], "options": {{"A": "P", "B": "Q", "C": "R", "D": "not P"}}}}
-   ("options" maps each choice letter to the Boolean expression that option claims is true in EVERY satisfying assignment)
+   {{"type": "exhaustive_bool", "vars": ["<name>", "<name>"], "constraints": ["<Boolean rule>", "<Boolean rule>"], "options": {{"<letter>": "<expression that option claims is always true>"}}}}
+   (Rules use and / or / not / ==; "X implies Y" is allowed.)
 
 Rules:
 - Use standard Python math syntax (`**` for powers, `log` for natural log, `sqrt`, `exp`).
@@ -89,10 +92,21 @@ _SAFE_FUNCS = {
 _SAFE_CONSTS = {"pi": math.pi, "e": math.e, "True": True, "False": False}
 
 
-def _clean_expr(expr, allow_caret_pow=True):
+def _clean_expr(expr, allow_caret_pow=True, brackets_to_parens=False):
     s = str(expr).strip().replace("−", "-").replace("–", "-")
+    if brackets_to_parens:
+        s = s.replace("[", "(").replace("]", ")")
     if allow_caret_pow:
         s = s.replace("^", "**")
+    return s
+
+
+def _clean_bool_expr(expr):
+    s = _clean_expr(expr, allow_caret_pow=False)
+    # Support "X implies Y" -> "(not (X)) or (Y)"
+    m = re.match(r"^(.*?)\bimplies\b(.*)$", s, re.I)
+    if m:
+        return f"(not ({m.group(1).strip()})) or ({m.group(2).strip()})"
     return s
 
 
@@ -200,7 +214,7 @@ def check_sanity_bound(spec, answer):
     if op == "is_int":
         a = _as_float(answer)
         if a is None:
-            return False, "not numeric"
+            return None, "numeric bound on a non-numeric answer"
         return abs(a - round(a)) <= 1e-9, f"is_int({a})"
     if op == "in":
         allowed = spec.get("value")
@@ -208,8 +222,8 @@ def check_sanity_bound(spec, answer):
             return None, "missing allowed list"
         return answer in allowed or str(answer) in [str(x) for x in allowed], f"in {allowed}"
     a = _as_float(answer)
-    if a is None:
-        return False, "not numeric"
+    if a is None:   # e.g. "> 0" on a letter: the check does not apply, it is not a reject
+        return None, "numeric bound on a non-numeric answer"
     val = spec.get("value")
     if op == "between":
         if not isinstance(val, list) or len(val) != 2:
@@ -317,7 +331,9 @@ def check_best_check(spec, answer):
 
 def _parse_eq(eq_str):
     import sympy as sp
-    s = _clean_expr(eq_str)
+    s = _clean_expr(eq_str, brackets_to_parens=True)
+    if any(op in s for op in (">=", "<=", ">", "<")):
+        raise ValueError("inequality not an equation")
     # Prevent SymPy from treating variable names like I, S, N, E, O, Q as built-ins
     sym_locals = {name: sp.Symbol(name) for name in re.findall(r"\b[A-Za-z_]\w*\b", s)
                   if name not in _SAFE_FUNCS and name not in ("pi",)}
@@ -469,11 +485,11 @@ def check_exhaustive_bool(spec, answer):
         sat = []
         for bits in itertools.product((False, True), repeat=len(vars_)):
             env = dict(zip(vars_, bits))
-            if all(bool(safe_eval(c, env, allow_caret_pow=False)) for c in constraints):
+            if all(bool(safe_eval(_clean_bool_expr(c), env, allow_caret_pow=False)) for c in constraints):
                 sat.append(env)
         if not sat:
             return None, "no satisfying assignment (constraints inconsistent)"
-        holds = all(bool(safe_eval(opt_expr, env, allow_caret_pow=False)) for env in sat)
+        holds = all(bool(safe_eval(_clean_bool_expr(opt_expr), env, allow_caret_pow=False)) for env in sat)
         return holds, f"{len(sat)} sat assignment(s); option {ans} holds={holds}"
     except Exception as e:
         return None, f"bool eval error: {e}"
