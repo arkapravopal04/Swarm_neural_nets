@@ -8,14 +8,21 @@ Replaces raw model-written `def check(answer)` with 5 typed check slots:
     ledger           sequential state updates + optional accumulator & final-state check
     exhaustive_bool  small Boolean constraint enumeration + option map
 
-    python cache_logger/typed_checks_test.py make    # builds Kaggle notebook
+    python cache_logger/typed_checks_test.py make            # builds Kaggle notebook
+    python cache_logger/typed_checks_test.py make --think    # think-first arm
     python cache_logger/typed_checks_test.py score typed_checks_results.jsonl
+
+The think-first arm gives the 4B its thinking budget before it fills the forms,
+but tells it to think about the checks (units, limits, phases, what must add
+up), not to solve. `score` flags any item whose thinking reached the answer
+anyway: checks written after solving are not independent of the solver.
 
 `score` runs every check form on the hive's wrong answer (should return False)
 and on the right answer from the local key (should return True). Keys stay local.
 """
 import argparse
 import ast
+import hashlib
 import itertools
 import json
 import math
@@ -31,7 +38,9 @@ import hive_grader  # noqa: E402
 from cache_logger import fire_drill, underpaint_test  # noqa: E402
 
 OUT_NB = HERE / "drill" / "typed_checks_kaggle.ipynb"
+OUT_NB_THINK = HERE / "drill" / "typed_checks_think_kaggle.ipynb"
 REPORT = HERE / "out" / "typed_checks_report.md"
+REPORT_THINK = HERE / "out" / "typed_checks_think_report.md"
 
 # The 11 items the earlier runs were tuned on.
 TUNED_WRONG = underpaint_test.WRONG
@@ -94,6 +103,22 @@ Rules:
 - Use standard Python math syntax (`*` for every multiplication, `**` for powers, `log` for natural log, `sqrt`, `exp`).
 - Never do arithmetic in your head; put the raw problem expressions in the JSON.
 - Output ONLY valid JSON (a list `[...]`)."""
+
+# Think-first arm: same forms, examples and rules; only the opening changes.
+# The thinking is aimed at the checks, never at the answer.
+THINK_GUIDE = """You are writing cheap verification checks for a problem BEFORE anyone solves it.
+First think it through, but think about the CHECKS, not the answer. In your thinking:
+1. List every given quantity with its unit; note any units the problem mixes.
+2. List the limits and constraints the answer must respect.
+3. Describe the shape of the solution: its steps, phases or cases, and which limit applies where.
+4. Say what must add up, balance or stay consistent, and which check types below fit.
+Do NOT work out the final answer, not even roughly, and do not guess its size.
+After thinking, output ONLY a JSON array of 1 to 3 check objects (no prose, no comments)."""
+_TEMPLATE_HEAD = """You are writing cheap verification checks for a problem BEFORE anyone solves it.
+Do NOT solve the problem and do NOT compute or hardcode the final answer.
+Output ONLY a JSON array of 1 to 3 check objects (no prose, no comments)."""
+assert TEMPLATE.startswith(_TEMPLATE_HEAD)
+THINK_TEMPLATE = THINK_GUIDE + TEMPLATE[len(_TEMPLATE_HEAD):]
 
 
 # ---------------------------------------------------------------------------
@@ -295,6 +320,8 @@ def check_best_check(spec, answer):
         if len(free) != 1:
             return None, f"cannot infer single free var from {sorted(free)}"
         (var,) = free
+    if not subs and _clean_expr(obj) == var:
+        return None, "trivial objective (bare variable)"
 
     def eval_obj(x_val):
         env = {var: x_val}
@@ -627,25 +654,23 @@ def run_checks(specs, answer, task_text=None):
 # Notebook generation & local scoring
 # ---------------------------------------------------------------------------
 
-CELLS = [
-    ("markdown", """# Hive -- typed check-slot test
+_HEAD_MD = """# Hive -- typed check-slot test__TITLE__
 
-Asks the served 4B (v2, adapter-off, greedy, thinking off) to fill 1-3 typed JSON check forms for
-each of 11 questions (7 the judge accepted wrong, 4 the hive got right). No Python code written by
+__WHAT__ Each of 20 questions (the 11 tuned ones plus 9 fresh). No Python code written by
 the model; our fixed local checkers run the maths.
 
 **Before you start:** GPU **T4**, **Internet on**. No input datasets needed.
 
-**Then:** download `/kaggle/working/typed_checks.zip` and on your machine run
-`python cache_logger/typed_checks_test.py score typed_checks_results.jsonl`. Grading stays local."""),
-    fire_drill.CELLS[1],   # clone / reset to origin/main
-    fire_drill.CELLS[2],   # pinned pip install
-    ("code", """import json
+**Then:** download `/kaggle/working/__NAME__.zip` and on your machine run
+`python cache_logger/typed_checks_test.py score __NAME___results.jsonl`. Grading stays local."""
+
+_CASES_CELL = """import json
 CASES = json.loads(r'''__CASES__''')
-OUT = '/kaggle/working/typed_checks'
+OUT = '/kaggle/working/__NAME__'
 os.makedirs(OUT, exist_ok=True)
-print(len(CASES), 'prompts')"""),
-    ("code", """os.environ['HIVE_SERVING'] = 'v2'   # before anything reads it
+print(len(CASES), 'prompts')"""
+
+_LOAD_CELL = """os.environ['HIVE_SERVING'] = 'v2'   # before anything reads it
 import torch
 try:
     import peft.tuners.lora.torchao as _lora_torchao
@@ -655,38 +680,113 @@ except (ImportError, AttributeError):
 import main, serving
 
 model, tokeniser = main.load_model('none')   # planning runs adapter-off under v2
-plan_fn = serving.call_fn(model, tokeniser, greedy=True, max_new_tokens=600)
-print('ready')"""),
-    ("code", """import time
-path = os.path.join(OUT, 'typed_checks_results.jsonl')
+"""
+
+_PLAIN_GEN = _LOAD_CELL + """plan_fn = serving.call_fn(model, tokeniser, greedy=True, max_new_tokens=600)
+
+def generate(c):
+    return dict(reply=plan_fn(c['prompt']))
+print('ready')"""
+
+# The thinker's pattern (thinker.py): thinking on, Qwen3's sampled settings
+# (greedy thinking loops), adapter off. A run that hits the budget is closed
+# and the form is filled greedily, so every item ends with a reply to score.
+_THINK_GEN = _LOAD_CELL + """import zlib
+THINK_TOKENS, FILL_TOKENS, CLOSE = 4096, 800, '\\n</think>\\n\\n'
+stops = serving.stop_ids(tokeniser)
+pad = tokeniser.pad_token_id if tokeniser.pad_token_id is not None else stops[-1]
+
+def _cut(ids):
+    return ids[:next((k for k, t in enumerate(ids) if t in stops), len(ids))]
+
+def generate(c):
+    torch.manual_seed(zlib.crc32(c['id'].encode()))   # sampled, but repeatable per item
+    ids = torch.tensor([serving.render(tokeniser, c['prompt'], thinking=True)],
+                       device=serving._model_device(model))
+    with torch.no_grad(), serving.adapter_off(model, force=True):
+        out = model.generate(input_ids=ids, attention_mask=torch.ones_like(ids),
+                             max_new_tokens=THINK_TOKENS, do_sample=True, temperature=0.6,
+                             top_p=0.95, top_k=20, eos_token_id=stops, pad_token_id=pad)
+        new = out[0, ids.shape[1]:].tolist()
+        used = _cut(new)
+        capped = len(used) == len(new)   # no stop token: hit the budget
+        text = tokeniser.decode(used, skip_special_tokens=False)
+        tokens = len(used)
+        if capped:   # out of budget: close the thought if still open, then fill the form
+            tail_text = CLOSE if '</think>' not in text else ''
+            seq = out
+            if tail_text:
+                tail = tokeniser(tail_text, return_tensors='pt', add_special_tokens=False)['input_ids']
+                seq = torch.cat([out, tail.to(out.device)], dim=1)
+            more = model.generate(input_ids=seq, attention_mask=torch.ones_like(seq),
+                                  max_new_tokens=FILL_TOKENS, do_sample=False, temperature=None,
+                                  top_p=None, top_k=None, eos_token_id=stops, pad_token_id=pad)
+            m = _cut(more[0, seq.shape[1]:].tolist())
+            text += tail_text + tokeniser.decode(m, skip_special_tokens=False)
+            tokens += len(m)
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    for sp in ('<|im_end|>', '<|endoftext|>'):
+        text = text.replace(sp, '')
+    think, sep, reply = text.partition('</think>')
+    if not sep:   # no thinking block at all
+        think, reply = '', text
+    return dict(reply=reply.strip(), think=think.replace('<think>', '').strip(),
+                capped=capped, tokens=tokens)
+print('ready')"""
+
+# Resume skips a row only if it was made from the same prompt: an edited
+# prompt reruns (run 3 silently reused run 2's replies).
+_LOOP_CELL = """import time
+path = os.path.join(OUT, '__NAME___results.jsonl')
 done = set()
 if os.path.exists(path):
-    done = {json.loads(l)['id'] for l in open(path, encoding='utf-8') if l.strip()}
-todo = [c for c in CASES if c['id'] not in done]
-print(len(done), 'already done,', len(todo), 'to go')
+    done = {(r['id'], r.get('prompt_sha')) for r in
+            (json.loads(l) for l in open(path, encoding='utf-8') if l.strip())}
+todo = [c for c in CASES if (c['id'], c['prompt_sha']) not in done]
+print(len(CASES) - len(todo), 'already done with this prompt,', len(todo), 'to go')
 
-t0, n = time.time(), 0
+t0 = time.time()
 with open(path, 'a', encoding='utf-8') as f:
     for c in todo:
         t = time.time()
-        reply = plan_fn(c['prompt'])
-        row = dict(id=c['id'], item=c['item'], seconds=round(time.time() - t, 1), reply=reply)
+        row = dict(id=c['id'], item=c['item'], prompt_sha=c['prompt_sha'], **generate(c))
+        row['seconds'] = round(time.time() - t, 1)
         f.write(json.dumps(row, ensure_ascii=False) + '\\n')
         f.flush()
-        n += 1
-        print(c['id'], f"({row['seconds']}s, {len(reply)} chars)")
-print('done in', round((time.time() - t0) / 60, 1), 'min')"""),
-    ("code", """import shutil
-shutil.make_archive('/kaggle/working/typed_checks', 'zip', OUT)
-print('download /kaggle/working/typed_checks.zip')"""),
-]
+        print(c['id'], f"({row['seconds']}s, {row.get('tokens', '?')} tokens,"
+              f" {len(row['reply'])} reply chars{', CAPPED' if row.get('capped') else ''})")
+print('done in', round((time.time() - t0) / 60, 1), 'min')"""
+
+_ZIP_CELL = """import shutil
+shutil.make_archive('/kaggle/working/__NAME__', 'zip', OUT)
+print('download /kaggle/working/__NAME__.zip')"""
+
+ARMS = {
+    False: dict(name="typed_checks", title="", nb=OUT_NB, template=TEMPLATE, gen=_PLAIN_GEN,
+                what="Asks the served 4B (v2, adapter-off, greedy, thinking off, 600 tokens) to fill "
+                     "1-3 typed JSON check forms for"),
+    True: dict(name="typed_checks_think", title=" (think-first arm)", nb=OUT_NB_THINK,
+               template=THINK_TEMPLATE, gen=_THINK_GEN,
+               what="Asks the served 4B (v2, adapter-off, thinking ON with a 4096-token budget, "
+                    "Qwen3 sampling, seeded per item) to think about the checks -- units, limits, "
+                    "phases, what must add up -- without solving, then fill 1-3 typed JSON check "
+                    "forms for. About 1-3 min per item on a T4."),
+}
 
 
-def write_notebook(cases):
+def _cells(arm):
+    return [("markdown", _HEAD_MD.replace("__TITLE__", arm["title"]).replace("__WHAT__", arm["what"])),
+            fire_drill.CELLS[1],   # clone / reset to origin/main
+            fire_drill.CELLS[2],   # pinned pip install
+            ("code", _CASES_CELL), ("code", arm["gen"]), ("code", _LOOP_CELL), ("code", _ZIP_CELL)]
+
+
+def write_notebook(cases, arm):
     payload = json.dumps(cases, ensure_ascii=False, indent=1).replace("'''", "' ''")
     cells = []
-    for kind, src in CELLS:
-        src = src.replace("__CASES__", payload)
+    for kind, src in _cells(arm):
+        src = src.replace("__CASES__", payload).replace("__NAME__", arm["name"])
         cell = {"cell_type": kind, "metadata": {}, "source": src.splitlines(keepends=True)}
         if kind == "code":
             cell.update(execution_count=None, outputs=[])
@@ -695,26 +795,61 @@ def write_notebook(cases):
                                                       "language": "python"},
                                        "language_info": {"name": "python"}},
           "nbformat": 4, "nbformat_minor": 5}
-    OUT_NB.parent.mkdir(exist_ok=True)
-    OUT_NB.write_text(json.dumps(nb, ensure_ascii=False, indent=1), encoding="utf-8")
+    arm["nb"].parent.mkdir(exist_ok=True)
+    arm["nb"].write_text(json.dumps(nb, ensure_ascii=False, indent=1), encoding="utf-8")
 
 
 def make(args):
+    arm = ARMS[args.think]
     prompts = bench_runner.load_prompts(fire_drill.PROMPTS)
     cases = []
     for item in items():
         task = bench_runner.colony_text(prompts[item])
-        cases.append(dict(id=item, item=item, prompt=TEMPLATE.format(task=task)))
-    write_notebook(cases)
-    print(f"{len(cases)} prompts -> {OUT_NB}")
+        prompt = arm["template"].format(task=task)
+        sha = hashlib.sha256((arm["name"] + "\n" + prompt).encode("utf-8")).hexdigest()[:12]
+        cases.append(dict(id=item, item=item, prompt_sha=sha, prompt=prompt))
+    write_notebook(cases, arm)
+    print(f"{len(cases)} prompts -> {arm['nb']}")
+
+
+_NUM_IN_TEXT = re.compile(r"(?<![\w.])-?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?")
+
+
+def solved_in_thinking(think, key):
+    """True if the thinking text states the key answer: a number within 0.5%
+    of a numeric key, or "answer is X" / a boxed X for a letter key. Then the
+    checks were written by something that had already solved the problem."""
+    think = str(think or "")
+    if not think:
+        return False
+    if isinstance(key, str):
+        k = re.escape(key.strip())
+        return bool(re.search(rf"(?:answer|option|choice)\s*(?:is|:)?\s*\(?{k}\b|boxed\{{{k}\}}", think, re.I))
+    try:
+        kf = float(key)
+    except (TypeError, ValueError):
+        return False
+    tol = 0.005 * max(abs(kf), 1e-9)
+    for m in _NUM_IN_TEXT.finditer(think):
+        try:
+            if abs(float(m.group()) - kf) <= tol:
+                return True
+        except ValueError:
+            pass
+    return False
 
 
 def score(args):
     problems = hive_grader.load_problems()
-    rows = fire_drill.read_jsonl(args.results)
+    raw_rows = fire_drill.read_jsonl(args.results)
+    # Keep the latest row per item if a resumed run appended after a prompt_sha change.
+    rows = list({r["item"]: r for r in raw_rows}.values())
     prompts = bench_runner.load_prompts(fire_drill.PROMPTS)
-    lines = ["# Typed check-slot test", ""]
-    tallies = {g: dict(runs=0, caught=0, clean_caught=0, false_alarm=0, right_n=0, broken=0, wrong_n=0)
+    think_arm = any("think" in r for r in rows)
+    report = args.report or (REPORT_THINK if think_arm else REPORT)
+    lines = ["# Typed check-slot test" + (" (think-first arm)" if think_arm else ""), ""]
+    tallies = {g: dict(runs=0, caught=0, clean_caught=0, false_alarm=0, right_n=0, broken=0, wrong_n=0,
+                       solved=0, capped=0)
                for g in ("tuned", "fresh")}
     for r in sorted(rows, key=lambda r: items().index(r["item"])):
         item = r["item"]
@@ -723,6 +858,9 @@ def score(args):
         task_text = bench_runner.colony_text(prompts[item])
         if item in WRONG:
             t["wrong_n"] += 1
+        solved = solved_in_thinking(r.get("think"), underpaint_test.key_value(p))
+        t["solved"] += solved
+        t["capped"] += bool(r.get("capped"))
         specs, err = extract_checks(r["reply"])
         if err:
             t["broken"] += 1
@@ -747,28 +885,38 @@ def score(args):
                     if caught and not fa:
                         t["clean_caught"] += 1
                     status = ("wrong answer CAUGHT" if caught else "wrong answer missed") + "; " + status
-        lines += [f"## {item}  ({r.get('seconds')}s)", "", f"**{status}**", "",
+        if solved:
+            status += "; SOLVED IN THINKING (checks not independent)"
+        if r.get("capped"):
+            status += "; thinking capped"
+        lines += [f"## {item}  ({r.get('seconds')}s, {r.get('tokens', '?')} tokens)", "", f"**{status}**", "",
                   "```json", (json.dumps(specs, indent=2) if specs else str(r["reply"])[:1200]), "```", "",
                   f"- right: {r_det}"]
         if w_det:
             lines.append(f"- wrong: {w_det}")
+        if r.get("think"):
+            lines += ["", "<details><summary>thinking</summary>", "", "```text", r["think"], "```",
+                      "", "</details>"]
         lines.append("")
         print(f"{item:6} {'fresh' if item in FRESH else 'tuned'}  {status}")
     print()
     for g, t in tallies.items():
         if t["wrong_n"] or t["right_n"] or t["broken"]:
             print(f"{g:5}: wrong caught {t['caught']}/{t['wrong_n']} (clean: {t['clean_caught']}/{t['wrong_n']}), "
-                  f"false alarms {t['false_alarm']}/{t['right_n']} checks that ran, broken {t['broken']}")
-    REPORT.parent.mkdir(exist_ok=True)
-    REPORT.write_text("\n".join(lines), encoding="utf-8")
-    print(f"\nfull report: {REPORT}")
+                  f"false alarms {t['false_alarm']}/{t['right_n']} checks that ran, broken {t['broken']}"
+                  + (f", solved in thinking {t['solved']}, capped {t['capped']}" if think_arm else ""))
+    report.parent.mkdir(exist_ok=True)
+    report.write_text("\n".join(lines), encoding="utf-8")
+    print(f"\nfull report: {report}")
 
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("make")
+    mp = sub.add_parser("make")
+    mp.add_argument("--think", action="store_true", help="think-first arm (thinking on, 4096 tokens)")
     sp = sub.add_parser("score")
     sp.add_argument("results", type=Path)
+    sp.add_argument("--report", type=Path, default=None)
     args = ap.parse_args()
     {"make": make, "score": score}[args.cmd](args)
