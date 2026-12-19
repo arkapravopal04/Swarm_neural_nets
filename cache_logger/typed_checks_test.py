@@ -272,12 +272,29 @@ def check_best_check(spec, answer):
     except Exception as e:
         return None, f"eval failed: {e}"
     best_val = min(vals) if sense == "min" else max(vals)
+    # Refine around the best grid point (ternary search), so the optimum is
+    # exact enough to check the answer from both sides.
+    i = vals.index(best_val)
+    left, right = xs[max(i - 1, 0)], xs[min(i + 1, len(xs) - 1)]
+    better = (lambda u, v: u < v) if sense == "min" else (lambda u, v: u > v)
+    try:
+        for _ in range(100):
+            m1, m2 = left + (right - left) / 3, right - (right - left) / 3
+            if better(eval_obj(m1), eval_obj(m2)):
+                right = m2
+            else:
+                left = m1
+        refined = eval_obj((left + right) / 2)
+        if better(refined, best_val):
+            best_val = refined
+    except Exception:
+        pass   # keep the grid value
     tol = 1e-4 * max(1.0, abs(best_val))
 
     if answer_is == "value":
-        if sense == "min":
-            return (a <= best_val + tol), f"val {a} <= sample_min {best_val:.6g}"
-        return (a >= best_val - tol), f"val {a} >= sample_max {best_val:.6g}"
+        # Two-sided: a value past the optimum is impossible, not "even better".
+        word = "min" if sense == "min" else "max"
+        return (abs(a - best_val) <= tol), f"val {a} vs true {word} {best_val:.6g}"
     if answer_is == "arg":
         if not (lo - 1e-6 <= a <= hi + 1e-6):
             return False, f"arg {a} outside [{lo}, {hi}]"
@@ -489,6 +506,35 @@ def extract_checks(reply):
     return data, None
 
 
+CHECK_TIMEOUT_S = 20
+
+
+def _child(kind, spec, answer, q):
+    try:
+        q.put(CHECKERS[kind](spec, answer))
+    except Exception as e:   # a checker should never raise; count it as broken
+        q.put((None, f"checker raised: {e}"))
+
+
+def _run_one(kind, spec, answer):
+    """One checker in a separate process, so a sympy solve that never ends
+    (a hard plug_back system) cannot hang the scorer."""
+    import multiprocessing as mp
+    ctx = mp.get_context("spawn")
+    q = ctx.Queue()
+    proc = ctx.Process(target=_child, args=(kind, spec, answer, q))
+    proc.start()
+    proc.join(CHECK_TIMEOUT_S)
+    if proc.is_alive():
+        proc.terminate()
+        proc.join()
+        return None, f"timeout after {CHECK_TIMEOUT_S}s"
+    try:
+        return q.get(timeout=5)
+    except Exception:
+        return None, "checker crashed"
+
+
 def run_checks(specs, answer):
     """Run all valid checks in `specs` on `answer`.
     Returns (passed: bool | None, per_check_details: list)."""
@@ -504,7 +550,7 @@ def run_checks(specs, answer):
         if fn is None:
             details.append(("broken", f"unknown type {kind!r}"))
             continue
-        ok, msg = fn(s, answer)
+        ok, msg = _run_one(kind, s, answer)
         if ok is None:
             details.append(("broken", f"{kind}: {msg}"))
         else:
