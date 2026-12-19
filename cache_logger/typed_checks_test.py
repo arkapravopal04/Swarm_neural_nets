@@ -33,12 +33,21 @@ from cache_logger import fire_drill, underpaint_test  # noqa: E402
 OUT_NB = HERE / "drill" / "typed_checks_kaggle.ipynb"
 REPORT = HERE / "out" / "typed_checks_report.md"
 
-WRONG = underpaint_test.WRONG
-RIGHT_ONLY = underpaint_test.RIGHT_ONLY
+# The 11 items the earlier runs were tuned on.
+TUNED_WRONG = underpaint_test.WRONG
+TUNED_RIGHT_ONLY = underpaint_test.RIGHT_ONLY
+# The other 9 g6 items, untouched by any tuning: the honest test. The hive's
+# shipped wrong answers from gates_g6_p78_81 (g6 s0, 2026-12-17); T4-01 and
+# T4-10 were abandoned with no answer, so only the false-alarm side applies.
+FRESH_WRONG = {"T3-10": 0.761904, "T3-11": "B", "T4-02": 0.31622777, "T4-03": 8.0,
+               "T4-04": 0.05, "T4-06": 28.57142857, "T4-09": 311.0}
+FRESH_RIGHT_ONLY = ["T4-01", "T4-10"]
+WRONG = {**TUNED_WRONG, **FRESH_WRONG}
+FRESH = set(FRESH_WRONG) | set(FRESH_RIGHT_ONLY)
 
 
 def items():
-    return list(WRONG) + RIGHT_ONLY
+    return list(TUNED_WRONG) + TUNED_RIGHT_ONLY + list(FRESH_WRONG) + FRESH_RIGHT_ONLY
 
 
 TEMPLATE = """You are writing cheap verification checks for a problem BEFORE anyone solves it.
@@ -48,34 +57,41 @@ Output ONLY a JSON array of 1 to 3 check objects (no prose, no comments).
 PROBLEM:
 {task}
 
-Available check types (pick only the 1-3 that genuinely fit; skip any that do not).
-The examples show the FORMAT ONLY. Every <...> is a placeholder: replace it with this
-problem's own expressions, numbers and reasons. Never copy an example's wording.
+Check types (pick only the 1-3 that genuinely fit; skip any that do not):
+- sanity_bound: a range, sign, or type the answer must satisfy. op is ">", ">=", "<", "<=",
+  "between" (value [lo, hi]), "is_int" (no value), or "in" (value: list of allowed answers).
+  Its numbers must come from the problem text, or be 0 or 1. Never estimate a magnitude.
+- best_check: for minimize / maximize problems with 1 free variable after substitution.
+  "answer_is" is "value" (the optimal objective value) or "arg" (the variable's value).
+- plug_back: equations, or a model fitted to data points, that the answer must satisfy.
+  Every unknown in the model must be fitted from the data; the answer is "answer_var".
+- ledger: step-by-step state (mass, money, stock) with a running total the answer must equal.
+  Every "update" and "add" must be a formula with numbers, never a name for an unknown result.
+- exhaustive_bool: small logic problems; every rule is a Boolean expression.
 
-1. sanity_bound -- a range, sign, or type the final answer must satisfy:
-   {{"type": "sanity_bound", "op": "<op>", "value": <number>, "why": "<reason from this problem>"}}
-   (op is ">", ">=", "<", "<=", "between" with "value": [<lo>, <hi>], "is_int" with no value,
-   or "in" with "value": [<allowed answers>]. Numeric ops are only for numeric answers.)
+Below are four WORKED EXAMPLES on made-up problems. They show how to turn a problem into
+checks. Your problem is different: use only its own expressions, numbers and reasons.
 
-2. best_check -- for minimize or maximize problems (1 free variable after substitution):
-   {{"type": "best_check", "sense": "<min or max>", "objective": "<expression to optimise>", "var": "<free variable>", "substitute": {{"<other variable>": "<expression in the free variable>"}}, "range": [<lo>, <hi>], "answer_is": "<value or arg>"}}
-   ("answer_is" is "value" if the problem asks for the optimal objective value, "arg" if it asks for the variable)
+Example problem: "A rectangular pen is fenced on three sides with 40 m of fence; the fourth
+side is a wall. What is the largest possible area in m^2?"
+[{{"type": "sanity_bound", "op": ">", "value": 0, "why": "an area is positive"}},
+ {{"type": "best_check", "sense": "max", "objective": "x*(40 - 2*x)", "var": "x", "range": [0, 20], "answer_is": "value"}}]
 
-3. plug_back -- equations the answer must satisfy (do NOT solve them yourself):
-   - Direct equations:
-     {{"type": "plug_back", "equations": ["<lhs> = <rhs>", "<lhs> = <rhs>"], "answer_var": "<variable the answer is>"}}
-   - Parametric model with data points:
-     {{"type": "plug_back", "model": "<output> = <formula>", "vars": ["<input>", "<output>"], "data": [[<input>, <output>], [<input>, <output>]], "unknowns": ["<parameter>"], "query": {{"<input>": <value>}}, "answer_var": "<variable the answer is>"}}
+Example problem: "A cart holding 80 kg drops 10 kg at stop 1 and 15 kg at stop 2, paying
+2 coins per kg dropped, and ends with 55 kg. How many coins are paid in total?"
+[{{"type": "ledger", "state": {{"mass": 80}}, "steps": [{{"update": {{"mass": "mass - 10"}}, "add": "2*10"}}, {{"update": {{"mass": "mass - 15"}}, "add": "2*15"}}], "expect_state": {{"mass": 55}}}}]
 
-4. ledger -- sequential state transitions (mass, money, time) with an accumulated total the answer must equal:
-   {{"type": "ledger", "state": {{"<state>": <start>}}, "steps": [{{"update": {{"<state>": "<new value>"}}, "add": "<amount added to the total>"}}], "expect_state": {{"<state>": <final value given in the problem>}}}}
+Example problem: "A spring follows x = F/k. It stretches 2 cm under 4 N and 5 cm under 10 N.
+What force (N) stretches it 7 cm?"
+[{{"type": "plug_back", "model": "x = F/k", "vars": ["F", "x"], "data": [[4, 2], [10, 5]], "unknowns": ["k"], "query": {{"x": 7}}, "answer_var": "F"}},
+ {{"type": "sanity_bound", "op": ">", "value": 10, "why": "7 cm is more than the 5 cm stretch that needed 10 N"}}]
 
-5. exhaustive_bool -- small Boolean / logic choice problems (<= 10 variables):
-   {{"type": "exhaustive_bool", "vars": ["<name>", "<name>"], "constraints": ["<Boolean rule>", "<Boolean rule>"], "options": {{"<letter>": "<expression that option claims is always true>"}}}}
-   (Rules use and / or / not / ==; "X implies Y" is allowed.)
+Example problem: "Exactly one of P and Q is true. If P then R. R is false. Which is always
+true? A) P  B) Q  C) R"
+[{{"type": "exhaustive_bool", "vars": ["P", "Q", "R"], "constraints": ["P + Q == 1", "P implies R", "not R"], "options": {{"A": "P", "B": "Q", "C": "R"}}}}]
 
 Rules:
-- Use standard Python math syntax (`**` for powers, `log` for natural log, `sqrt`, `exp`).
+- Use standard Python math syntax (`*` for every multiplication, `**` for powers, `log` for natural log, `sqrt`, `exp`).
 - Never do arithmetic in your head; put the raw problem expressions in the JSON.
 - Output ONLY valid JSON (a list `[...]`)."""
 
@@ -92,17 +108,25 @@ _SAFE_FUNCS = {
 _SAFE_CONSTS = {"pi": math.pi, "e": math.e, "True": True, "False": False}
 
 
-def _clean_expr(expr, allow_caret_pow=True, brackets_to_parens=False):
+def _clean_expr(expr, allow_caret_pow=True, brackets_to_parens=False, implicit_mult=None):
     s = str(expr).strip().replace("−", "-").replace("–", "-")
     if brackets_to_parens:
         s = s.replace("[", "(").replace("]", ")")
     if allow_caret_pow:
         s = s.replace("^", "**")
+    if implicit_mult is None:
+        implicit_mult = allow_caret_pow   # numeric expressions only, never Boolean ones
+    if implicit_mult:
+        # "4(y-1)" -> "4*(y-1)", ")(" -> ")*(", ")2" -> ")*2". A number glued to a
+        # name ("log10(") is left alone: \b needs a non-word character before it.
+        s = re.sub(r"\b(\d+(?:\.\d+)?)\s*\(", r"\1*(", s)
+        s = re.sub(r"\)\s*(?=[(\d])", ")*", s)
     return s
 
 
 def _clean_bool_expr(expr):
     s = _clean_expr(expr, allow_caret_pow=False)
+    s = re.sub(r"\bxor\b", "!=", s, flags=re.I)   # Booleans: xor is "not equal"
     # Support "X implies Y" -> "(not (X)) or (Y)"
     m = re.match(r"^(.*?)\bimplies\b(.*)$", s, re.I)
     if m:
@@ -249,7 +273,7 @@ def check_sanity_bound(spec, answer):
 def check_best_check(spec, answer):
     a = _as_float(answer)
     if a is None:
-        return False, "not numeric"
+        return None, "numeric check on a non-numeric answer"
     obj = spec.get("objective")
     rng = spec.get("range")
     if not obj or not isinstance(rng, list) or len(rng) != 2:
@@ -350,7 +374,7 @@ def check_plug_back(spec, answer):
     import sympy as sp
     a = _as_float(answer)
     if a is None:
-        return False, "not numeric"
+        return None, "numeric check on a non-numeric answer"
     ans_var = spec.get("answer_var")
     if not ans_var:
         return None, "missing answer_var"
@@ -434,7 +458,7 @@ def check_plug_back(spec, answer):
 def check_ledger(spec, answer):
     a = _as_float(answer)
     if a is None:
-        return False, "not numeric"
+        return None, "numeric check on a non-numeric answer"
     state = dict(spec.get("state") or {})
     steps = spec.get("steps") or []
     if not isinstance(state, dict) or not isinstance(steps, list) or not steps:
@@ -551,7 +575,26 @@ def _run_one(kind, spec, answer):
         return None, "checker crashed"
 
 
-def run_checks(specs, answer):
+_NUM_RE = re.compile(r"-?\d+(?:,\d{3})*(?:\.\d+)?(?:[eE][+-]?\d+)?")
+
+
+def _bound_from_problem(spec, task_text):
+    """A sanity_bound's numbers must appear in the problem (or be 0 or 1): a
+    small model guessing a magnitude ("unlikely to exceed 10000") is not a check."""
+    op = str(spec.get("op") or "").strip().lower()
+    if op in ("is_int", "in"):
+        return True
+    val = spec.get("value")
+    vals = val if isinstance(val, list) else [val]
+    given = {float(t.replace(",", "")) for t in _NUM_RE.findall(task_text)} | {0.0, 1.0}
+    for v in vals:
+        f = _as_float(v)
+        if f is None or not any(abs(f - g) <= 1e-9 * max(1.0, abs(g)) for g in given):
+            return False
+    return True
+
+
+def run_checks(specs, answer, task_text=None):
     """Run all valid checks in `specs` on `answer`.
     Returns (passed: bool | None, per_check_details: list)."""
     details = []
@@ -565,6 +608,9 @@ def run_checks(specs, answer):
         fn = CHECKERS.get(kind)
         if fn is None:
             details.append(("broken", f"unknown type {kind!r}"))
+            continue
+        if kind == "sanity_bound" and task_text is not None and not _bound_from_problem(s, task_text):
+            details.append(("broken", f"sanity_bound: value {s.get('value')!r} not from the problem"))
             continue
         ok, msg = _run_one(kind, s, answer)
         if ok is None:
@@ -666,11 +712,17 @@ def make(args):
 def score(args):
     problems = hive_grader.load_problems()
     rows = fire_drill.read_jsonl(args.results)
+    prompts = bench_runner.load_prompts(fire_drill.PROMPTS)
     lines = ["# Typed check-slot test", ""]
-    t = dict(runs=0, caught=0, clean_caught=0, false_alarm=0, right_n=0, broken=0)
+    tallies = {g: dict(runs=0, caught=0, clean_caught=0, false_alarm=0, right_n=0, broken=0, wrong_n=0)
+               for g in ("tuned", "fresh")}
     for r in sorted(rows, key=lambda r: items().index(r["item"])):
         item = r["item"]
         p = problems[item]
+        t = tallies["fresh" if item in FRESH else "tuned"]
+        task_text = bench_runner.colony_text(prompts[item])
+        if item in WRONG:
+            t["wrong_n"] += 1
         specs, err = extract_checks(r["reply"])
         if err:
             t["broken"] += 1
@@ -678,8 +730,8 @@ def score(args):
             r_det, w_det = [], []
         else:
             right_val = underpaint_test.key_value(p)
-            r_ok, r_det = run_checks(specs, right_val)
-            w_ok, w_det = (run_checks(specs, WRONG[item]) if item in WRONG else (None, []))
+            r_ok, r_det = run_checks(specs, right_val, task_text)
+            w_ok, w_det = (run_checks(specs, WRONG[item], task_text) if item in WRONG else (None, []))
             if r_ok is None:
                 t["broken"] += 1
                 status = f"BROKEN (no runnable check: {r_det})"
@@ -701,10 +753,12 @@ def score(args):
         if w_det:
             lines.append(f"- wrong: {w_det}")
         lines.append("")
-        print(f"{item:6} {status}")
+        print(f"{item:6} {'fresh' if item in FRESH else 'tuned'}  {status}")
     print()
-    print(f"typed: wrong caught {t['caught']}/{len(WRONG)} (clean: {t['clean_caught']}/{len(WRONG)}), "
-          f"false alarms {t['false_alarm']}/{t['right_n']} checks that ran, broken {t['broken']}")
+    for g, t in tallies.items():
+        if t["wrong_n"] or t["right_n"] or t["broken"]:
+            print(f"{g:5}: wrong caught {t['caught']}/{t['wrong_n']} (clean: {t['clean_caught']}/{t['wrong_n']}), "
+                  f"false alarms {t['false_alarm']}/{t['right_n']} checks that ran, broken {t['broken']}")
     REPORT.parent.mkdir(exist_ok=True)
     REPORT.write_text("\n".join(lines), encoding="utf-8")
     print(f"\nfull report: {REPORT}")
