@@ -277,7 +277,7 @@ _STAMP_ENV_KEYS = (
     "HIVE_SERVING", "HIVE_DTYPE", "HIVE_ADAPTER_PATH", "HIVE_ENTITY_NOTE", "HIVE_BASE_REVISION",
     "HIVE_BUDGET_OVERRIDE",
 )
-_STAMP_ENV_PREFIXES = ("HIVE_LATENT",)
+_STAMP_ENV_PREFIXES = ("HIVE_LATENT", "HIVE_JUDGE_THINK")
 RUN_STAMP_FILE = "bench_stamp.json"
 
 
@@ -306,12 +306,23 @@ def _stamp_value(key, raw):
         return v or "legacy"   # unset serves legacy (serving.is_v2)
     if key == "HIVE_ENTITY_NOTE":
         return v or "0"
+    if key == "HIVE_JUDGE_THINK":
+        return "1" if v in ("1", "true", "on", "yes") else ""
     return v
 
 
 def _run_stamp(seed):
     keys = set(_STAMP_ENV_KEYS) | {"HIVE_LATENT"}
     keys |= {k for k in os.environ if k.startswith(_STAMP_ENV_PREFIXES)}
+    # The judge-think settings only shape a run when the thinking judge is
+    # actually on (serving.judge_thinking: v2 serving and HIVE_JUDGE_THINK on).
+    # Otherwise leave them out, so an off run matches a stamp from before them.
+    judge_think_on = (
+        (os.environ.get("HIVE_SERVING") or "legacy").strip().lower() == "v2"
+        and _stamp_value("HIVE_JUDGE_THINK", os.environ.get("HIVE_JUDGE_THINK")) == "1"
+    )
+    if not judge_think_on:
+        keys = {k for k in keys if not k.startswith("HIVE_JUDGE_THINK")}
     stamp = {}
     for k in sorted(keys):
         v = _stamp_value(k, os.environ.get(k))

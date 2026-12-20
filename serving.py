@@ -24,6 +24,34 @@ def is_v2() -> bool:
     return os.environ.get("HIVE_SERVING", "legacy").strip().lower() == "v2"
 
 
+def judge_thinking() -> bool:
+    """True when v2 serving is active and thinking-ON judging (HIVE_JUDGE_THINK) is enabled."""
+    if not is_v2():
+        return False
+    return os.environ.get("HIVE_JUDGE_THINK", "").strip().lower() in ("1", "true", "on", "yes")
+
+
+def _positive_int_env(name: str, default: int) -> int:
+    raw = (os.environ.get(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        val = int(raw)
+        return val if val > 0 else default
+    except ValueError:
+        return default
+
+
+def judge_think_max_tokens(default: int = 1536) -> int:
+    """Token budget for thinking-ON judge calls (HIVE_JUDGE_THINK_TOKENS)."""
+    return _positive_int_env("HIVE_JUDGE_THINK_TOKENS", default)
+
+
+def judge_think_fill_tokens(default: int = 384) -> int:
+    """Clean-closure continuation budget when a thinking-ON judge call hits its cap."""
+    return _positive_int_env("HIVE_JUDGE_THINK_FILL", default)
+
+
 def stop_ids(tokenizer):
     """The two ids a v2 turn ends on (S3), passed to generate() explicitly."""
     unk_id = getattr(tokenizer, "unk_token_id", None)
@@ -190,39 +218,148 @@ def prompt_builder_hash(root=None) -> str:
     return h.hexdigest()[:12]
 
 
-def encode(tokenizer, user_text: str, device, prefill: str = ""):
+def encode(tokenizer, user_text: str, device, prefill: str = "", thinking: bool = False):
     """generate() inputs for a v2 call: the rendered chat prompt as a batch
     of one, with its attention mask."""
     import torch
-    ids = torch.tensor([render(tokenizer, user_text, prefill=prefill)], device=device)
+    ids = torch.tensor([render(tokenizer, user_text, thinking=thinking, prefill=prefill)], device=device)
     return {"input_ids": ids, "attention_mask": torch.ones_like(ids)}
 
 
-def call_fn(model, tokenizer, greedy=False, prefill="", max_new_tokens=300):
-    """The v2 prompt -> text call for the judge (greedy, prefill "REASONING:")
-    and the synthesizer (sampled): chat template, adapter off, no prompt
-    penalty, explicit stops. A prompt ending in `prefill` has it moved out of
-    the user turn into the assistant turn (S9), so the model continues directly
-    from the prefill; the judge prepends it to the completion as before."""
+def _cut_at_stop(ids, stops):
+    stop_set = set(stops or ())
+    for idx, tid in enumerate(ids):
+        if tid in stop_set:
+            return ids[:idx], False
+    return list(ids), True
+
+
+def _strip_think_visible(text: str) -> str:
+    """Return only the visible reply after </think>, or '' if <think> never closed."""
+    s = str(text or "")
+    for sp in ("<|im_end|>", "<|endoftext|>"):
+        s = s.replace(sp, "")
+    if "</think>" in s:
+        return s.rsplit("</think>", 1)[1].strip()
+    if "<think>" in s:
+        return ""
+    return s.strip()
+
+
+def call_fn(
+    model,
+    tokenizer,
+    greedy=False,
+    prefill="",
+    max_new_tokens=300,
+    *,
+    thinking=False,
+    fill_tokens=0,
+    temperature=None,
+    top_p=None,
+    top_k=None,
+):
+    """The v2 prompt -> text call for the judge and synthesizer: chat template,
+    adapter off, no prompt penalty, explicit stops.
+
+    When `thinking=False` (default): moves a trailing `prefill` out of the user
+    turn into the assistant turn (S9).
+    When `thinking=True`: enables Qwen3 thinking (<think>...</think>), uses
+    Qwen3's recommended thinking sampling (T=0.6, top_p=0.95, top_k=20 unless
+    overridden), performs a greedy clean-closure pass (`fill_tokens`) if the
+    first pass hits `max_new_tokens` without closing </think> or emitting a
+    verdict, and strips the <think>...</think> block before returning the
+    visible critique text.
+    """
+    import re
     import torch
+
+    _verdict_check_re = re.compile(
+        r"\bverdict[*_`]*\s*:[\s*'\"_`\[\(*]*(?:accept(?:ed)?|reject(?:ed)?)\b",
+        re.IGNORECASE,
+    )
 
     def call(prompt: str) -> str:
         pre = ""
         stripped_prompt = prompt.rstrip()
         if prefill and stripped_prompt.endswith(prefill):
-            prompt, pre = stripped_prompt[:-len(prefill)], prefill
-        inputs = encode(tokenizer, prompt, _model_device(model), prefill=pre)
+            prompt = stripped_prompt[:-len(prefill)]
+            if not thinking:
+                pre = prefill
+
+        stops = stop_ids(tokenizer)
+        pad_id = tokenizer.pad_token_id if getattr(tokenizer, "pad_token_id", None) is not None else tokenizer.eos_token_id
+        inputs = encode(tokenizer, prompt, _model_device(model), prefill=pre, thinking=thinking)
+
+        if not thinking:
+            if greedy:
+                sampling = dict(do_sample=False, temperature=None, top_p=None, top_k=None)
+                min_toks = min(2, max_new_tokens)
+            else:
+                sampling = dict(
+                    do_sample=True,
+                    temperature=0.7 if temperature is None else temperature,
+                    top_p=0.9 if top_p is None else top_p,
+                )
+                if top_k is not None:
+                    sampling["top_k"] = top_k
+                min_toks = min(10, max_new_tokens)
+            with torch.no_grad(), adapter_off(model):
+                out = model.generate(**inputs, max_new_tokens=max_new_tokens, min_new_tokens=min_toks,
+                                     **sampling, eos_token_id=stops,
+                                     pad_token_id=tokenizer.eos_token_id)
+            return tokenizer.decode(out[0][inputs["input_ids"].shape[1]:], skip_special_tokens=True).strip()
+
+        # Thinking-ON path (Qwen3 recommended sampling + clean closure on cap)
         if greedy:
             sampling = dict(do_sample=False, temperature=None, top_p=None, top_k=None)
-            min_toks = min(2, max_new_tokens)
         else:
-            sampling = dict(do_sample=True, temperature=0.7, top_p=0.9)
-            min_toks = min(10, max_new_tokens)
+            sampling = dict(
+                do_sample=True,
+                temperature=0.6 if temperature is None else temperature,
+                top_p=0.95 if top_p is None else top_p,
+                top_k=20 if top_k is None else top_k,
+            )
         with torch.no_grad(), adapter_off(model):
-            out = model.generate(**inputs, max_new_tokens=max_new_tokens, min_new_tokens=min_toks,
-                                 **sampling, eos_token_id=stop_ids(tokenizer),
-                                 pad_token_id=tokenizer.eos_token_id)
-        return tokenizer.decode(out[0][inputs["input_ids"].shape[1]:], skip_special_tokens=True).strip()
+            out = model.generate(
+                **inputs,
+                max_new_tokens=max_new_tokens,
+                **sampling,
+                eos_token_id=stops,
+                pad_token_id=pad_id,
+            )
+            comp = out[0][inputs["input_ids"].shape[1]:].tolist()
+            used, capped = _cut_at_stop(comp, stops)
+            raw = tokenizer.decode(used, skip_special_tokens=False)
+            for sp in ("<|im_end|>", "<|endoftext|>"):
+                raw = raw.replace(sp, "")
+
+            if capped and fill_tokens > 0:
+                vis_now = _strip_think_visible(raw)
+                needs_close = ("<think>" in raw and "</think>" not in raw) or not _verdict_check_re.search(vis_now)
+                if needs_close:
+                    tail_text = "\n</think>\n\n" if ("<think>" in raw and "</think>" not in raw) else ""
+                    seq = out
+                    if tail_text:
+                        tail_ids = tokenizer(tail_text, return_tensors="pt", add_special_tokens=False)["input_ids"].to(out.device)
+                        seq = torch.cat([out, tail_ids], dim=1)
+                    more = model.generate(
+                        input_ids=seq,
+                        attention_mask=torch.ones_like(seq),
+                        max_new_tokens=fill_tokens,
+                        do_sample=False,
+                        temperature=None,
+                        top_p=None,
+                        top_k=None,
+                        eos_token_id=stops,
+                        pad_token_id=pad_id,
+                    )
+                    more_used, _ = _cut_at_stop(more[0][seq.shape[1]:].tolist(), stops)
+                    raw = raw + tail_text + tokenizer.decode(more_used, skip_special_tokens=False)
+
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        return _strip_think_visible(raw)
     return call
 
 # Qwen3's generation prompt with thinking off: an empty think block, then the

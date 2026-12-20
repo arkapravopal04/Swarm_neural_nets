@@ -318,10 +318,31 @@ def load_model(adapter_path=None):
 
 def build_call_fns(model, tokeniser):
     """(judge_fn, synth_fn). Legacy: shared prompt format, synth gets a higher token budget.
-    v2: judge reasons first (REASONING: prefill) then rules greedily; synthesizer stays sampled; both adapter-off."""
+    v2: judge reasons first (REASONING: prefill, greedy, thinking off) OR with HIVE_JUDGE_THINK=1
+    thinks first (<think>...</think>, sampled T=0.6, clean closure); synthesizer stays sampled;
+    both adapter-off."""
     if serving.is_v2():
-        return (serving.call_fn(model, tokeniser, greedy=True, prefill=Judge.REASONING_PREFILL, max_new_tokens=450),
-                serving.call_fn(model, tokeniser, max_new_tokens=700))
+        if serving.judge_thinking():
+            max_toks = serving.judge_think_max_tokens()
+            fill_toks = serving.judge_think_fill_tokens()
+            print(f"[judge] HIVE_JUDGE_THINK=1 (max_new_tokens={max_toks}, fill_tokens={fill_toks}, T=0.6, adapter_off)")
+            judge_fn = serving.call_fn(
+                model,
+                tokeniser,
+                greedy=False,
+                prefill="",
+                max_new_tokens=max_toks,
+                thinking=True,
+                fill_tokens=fill_toks,
+                temperature=0.6,
+                top_p=0.95,
+                top_k=20,
+            )
+        else:
+            judge_fn = serving.call_fn(
+                model, tokeniser, greedy=True, prefill=Judge.REASONING_PREFILL, max_new_tokens=450
+            )
+        return (judge_fn, serving.call_fn(model, tokeniser, max_new_tokens=700))
     return (build_llm_call_fn(model, tokeniser, max_new_tokens=300),
             build_llm_call_fn(model, tokeniser, max_new_tokens=700))
 

@@ -458,6 +458,7 @@ class Judge:
         safe_tool_code = _esc_fence(tool_code) if tool_code is not None and tool_code != "" else ""
 
         v2 = serving.is_v2()
+        judge_think = serving.judge_thinking()
         prefill = self.REASONING_PREFILL if v2 else self.VERDICT_PREFILL
 
         prompt = (
@@ -523,8 +524,8 @@ class Judge:
                "matches that comparison, and (3) whether every part of the subtask is answered. "
                "If rejecting, state the error in the first sentence.\n"
                "Then end on a new line with exactly one verdict: 'VERDICT: accept' or "
-               "'VERDICT: reject'.\n"
-               + self.REASONING_PREFILL
+               "'VERDICT: reject'."
+               + ("" if judge_think else "\n" + self.REASONING_PREFILL)
                if v2 else
                "Respond with exactly one verdict line: 'VERDICT: accept' or "
                "'VERDICT: reject', followed by a brief reasoning.\n"
@@ -532,7 +533,14 @@ class Judge:
         )
 
         completion = self.llm_call_fn(prompt)
-        raw_completion = str(completion or "").lstrip()
+        raw_completion = str(completion or "")
+        for _sp in ("<|im_end|>", "<|endoftext|>"):
+            raw_completion = raw_completion.replace(_sp, "")
+        if "</think>" in raw_completion:
+            raw_completion = raw_completion.rsplit("</think>", 1)[1]
+        elif "<think>" in raw_completion:
+            raw_completion = ""
+        raw_completion = raw_completion.lstrip()
         if v2:
             cleaned_completion = re.sub(
                 r"^(?:[*_`]*reasoning[*_`]*\s*:\s*)+",
