@@ -341,3 +341,22 @@ def test_colony_gates_notebook_valid_python_with_judge_think():
     assert "JUDGE_THINK = True" in full_src
     assert "HIVE_JUDGE_THINK" in full_src
     assert "-jthink" in full_src
+
+
+def test_colony_gates_colab_notebook_valid_python_and_oom_guards():
+    nb = json.loads((ROOT / "colony_gates_colab.ipynb").read_text(encoding="utf-8"))
+    code_cells = [c for c in nb["cells"] if c["cell_type"] == "code"]
+    for idx, cell in enumerate(code_cells):
+        src = "".join(cell["source"])
+        if src.lstrip().startswith("!"):
+            continue
+        ast.parse(src, filename=f"colab_gates_cell_{idx}.py")
+    full_src = "\n".join("".join(c["source"]) for c in code_cells)
+    assert "PYTORCH_CUDA_ALLOC_CONF" in full_src
+    assert "expandable_segments:True" in full_src
+    assert "device='cpu'" in full_src
+    assert "JUDGE_THINK = True" in full_src
+    assert "HIVE_JUDGE_THINK" in full_src
+    assert "-jthink" in full_src
+    # Allocator env var must be set in an earlier cell than torch is imported
+    assert full_src.index("PYTORCH_CUDA_ALLOC_CONF") < full_src.index("shutil, torch")
