@@ -76,6 +76,7 @@ SCAN_REPORT.md
 AUDIT_REPORT.md
 LATENT_PLAN.txt
 LATENT_STORY.txt
+JUDGE_RL_PLAN.txt
 colab_out/
 watch_tower_latent_gate.json
 latent/*audit*.txt
