@@ -350,14 +350,46 @@ class TestTrainGrpoModule:
         assert args.lr == pytest.approx(5e-5)
         assert args.max_new_tokens == 1024
 
-        # trim_train_log_to_step removes crashed steps > checkpoint step
+        # trim_train_log_to_step removes crashed steps > checkpoint step AND truncated lines
         log_path = tmp_path / "train_log.jsonl"
-        rows = [{"step": s, "loss": 0.1} for s in (1, 2, 3, 4, 5)]
-        log_path.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+        rows = [{"step": s, "loss": 0.1, "note": "a\u2028b\u2029c\x85d"} for s in (1, 2, 3, 4, 5)]
+        raw_log = "\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n{\"step\": 6, \"trunc"
+        log_path.write_text(raw_log, encoding="utf-8")
         removed = train_grpo.trim_train_log_to_step(log_path, max_step=3)
-        assert removed == 2
+        assert removed == 3
         kept = train_grpo.read_jsonl(log_path)
         assert [r["step"] for r in kept] == [1, 2, 3]
+        assert kept[0]["note"] == "a\u2028b\u2029c\x85d"
+
+    def test_read_jsonl_unicode_line_separators_and_tmp_ckpt_recovery(self, tmp_path):
+        # Simulate GSM8K rows written with ensure_ascii=False containing U+2028 / U+2029 / U+0085
+        jl = tmp_path / "unicode_train.jsonl"
+        rows_in = [
+            {"id": "r1", "problem": "Line1\u2028Line2\u2029Next\x85End", "label": "accept"},
+            {"id": "r2", "problem": "Clean row", "label": "reject"},
+        ]
+        jl.write_text(
+            "\n".join(json.dumps(r, ensure_ascii=False) for r in rows_in) + "\n",
+            encoding="utf-8",
+        )
+        assert train_grpo.read_jsonl(jl) == rows_in
+        assert eval_judge.read_jsonl(jl) == rows_in
+
+        # Tolerant resume skips a half-written trailing crash line
+        with open(jl, "a", encoding="utf-8") as fh:
+            fh.write('{"id": "r3", "verdict": "acc')
+        assert eval_judge.read_jsonl(jl, tolerant=True) == rows_in
+
+        # find_latest_checkpoint recovers .tmp directory if killed mid-swap, prefers clean dir
+        ckpt_tmp = tmp_path / "ckpt_step_50.tmp"
+        ckpt_tmp.mkdir()
+        (ckpt_tmp / "trainer_state.json").write_text('{"step": 50}', encoding="utf-8")
+        assert train_grpo.find_latest_checkpoint(tmp_path) == ckpt_tmp
+
+        ckpt_clean = tmp_path / "ckpt_step_50"
+        ckpt_clean.mkdir()
+        (ckpt_clean / "trainer_state.json").write_text('{"step": 50}', encoding="utf-8")
+        assert train_grpo.find_latest_checkpoint(tmp_path) == ckpt_clean
 
     def test_schulman_kl_properties(self):
         logp = torch.tensor([-0.2, -1.5, -3.0, -0.05])
@@ -525,6 +557,70 @@ class TestTrainGrpoModule:
             if p.requires_grad:
                 assert torch.allclose(p.detach(), saved_lora[n], atol=1e-6)
 
+    def test_real_qwen3_peft_grad_checkpointing_rollout_and_update(self):
+        train_grpo.disable_peft_torchao_probe()
+        from peft import LoraConfig, get_peft_model
+        from transformers import Qwen3Config, Qwen3ForCausalLM
+
+        torch.manual_seed(11)
+        cfg = Qwen3Config(
+            vocab_size=64,
+            hidden_size=32,
+            intermediate_size=64,
+            num_hidden_layers=2,
+            num_attention_heads=2,
+            num_key_value_heads=2,
+            head_dim=16,
+            eos_token_id=2,
+            pad_token_id=2,
+        )
+        base = Qwen3ForCausalLM(cfg)
+        base.config.use_cache = False
+        base.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+        base.enable_input_require_grads()
+        model = get_peft_model(
+            base,
+            LoraConfig(
+                r=4,
+                lora_alpha=8,
+                lora_dropout=0.0,
+                target_modules=train_grpo.DEFAULT_TARGET_MODULES,
+                task_type="CAUSAL_LM",
+                bias="none",
+            ),
+        )
+        model.train()
+
+        class _StubTok:
+            eos_token_id = 2
+            pad_token_id = 2
+            unk_token_id = None
+
+            def convert_tokens_to_ids(self, tok):
+                return 2 if tok == "<|im_end|>" else (3 if tok == "<|endoftext|>" else None)
+
+            def __call__(self, text, add_special_tokens=False):
+                return {"input_ids": [4, 5, 6, 7]}
+
+            def decode(self, ids, skip_special_tokens=False):
+                return "<think>ok</think>\nVERDICT: accept"
+
+        pids, cids, texts, _ = train_grpo.generate_group_rollouts(
+            model, _StubTok(), "prompt", group_size=2, max_new_tokens=6
+        )
+        assert pids == [4, 5, 6, 7]
+        assert len(cids) == 2 and all(len(c) > 0 for c in cids)
+        assert model.training is True
+        assert model.config.use_cache is False
+
+        opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=1e-2)
+        s1 = train_grpo.grpo_update_group(model, pids, cids, [0.75, -0.75], beta=0.03)
+        assert math.isfinite(s1["loss"]) and s1["kl"] == pytest.approx(0.0, abs=1e-5)
+        opt.step()
+        opt.zero_grad(set_to_none=True)
+        s2 = train_grpo.grpo_update_group(model, pids, cids, [0.75, -0.75], beta=0.03)
+        assert math.isfinite(s2["loss"]) and s2["kl"] > 0.0
+
 
 # =============================================================================
 # 4. judge_rl/eval_judge.py & judge_rl/judge_rl_colab.ipynb
@@ -583,6 +679,7 @@ class TestEvalAndNotebook:
         assert "+1 vs base" in table_matched
 
     def test_run_signature_invalidates_stale_eval_cache(self, tmp_path):
+        import os
         adapter_dir = tmp_path / "best"
         adapter_dir.mkdir()
         wf = adapter_dir / "adapter_model.safetensors"
@@ -591,6 +688,15 @@ class TestEvalAndNotebook:
             str(adapter_dir), include_literal_note=True, max_new_tokens=1024,
             fill_tokens=192, temperature=0.6, top_p=0.95, top_k=20,
         )
+        # mtime drift across Drive remounts must NOT invalidate signature
+        os.utime(wf, (1700000000, 1700000000))
+        sig1_remount = eval_judge.compute_run_signature(
+            str(adapter_dir), include_literal_note=True, max_new_tokens=1024,
+            fill_tokens=192, temperature=0.6, top_p=0.95, top_k=20,
+        )
+        assert sig1 == sig1_remount
+
+        # Actual weight change MUST invalidate signature
         wf.write_bytes(b"weights_v2_retrained")
         sig2 = eval_judge.compute_run_signature(
             str(adapter_dir), include_literal_note=True, max_new_tokens=1024,

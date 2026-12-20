@@ -79,11 +79,9 @@ def set_seed(seed: int) -> None:
 
 
 def read_jsonl(path: Path) -> list[dict[str, Any]]:
-    return [
-        json.loads(line)
-        for line in Path(path).read_text(encoding="utf-8").splitlines()
-        if line.strip()
-    ]
+    """Read JSONL strictly splitting only on '\\n' (not Unicode \\u2028/\\u2029/\\x85)."""
+    with open(path, encoding="utf-8", newline="\n") as fh:
+        return [json.loads(line) for line in fh if line.strip()]
 
 
 def trim_completion_ids(
@@ -161,17 +159,19 @@ def trim_train_log_to_step(log_path: Path, max_step: int) -> int:
         return 0
     kept = []
     removed = 0
-    for line in log_path.read_text(encoding="utf-8").splitlines():
-        if not line.strip():
-            continue
-        try:
-            row = json.loads(line)
-        except ValueError:
-            continue
-        if int(row.get("step", 0)) <= int(max_step):
-            kept.append(json.dumps(row, ensure_ascii=False))
-        else:
-            removed += 1
+    with open(log_path, encoding="utf-8", newline="\n") as fh:
+        for line in fh:
+            if not line.strip():
+                continue
+            try:
+                row = json.loads(line)
+            except ValueError:
+                removed += 1
+                continue
+            if int(row.get("step", 0)) <= int(max_step):
+                kept.append(json.dumps(row, ensure_ascii=True))
+            else:
+                removed += 1
     if removed:
         log_path.write_text(("\n".join(kept) + "\n") if kept else "", encoding="utf-8")
     return removed
@@ -447,12 +447,20 @@ def load_model_and_lora(args):
                 tokenizer.pad_token = tokenizer.eos_token
             device_map = {"": 0} if torch.cuda.is_available() else None
             print(f"[MODEL] Loading {args.base} in {dtype} ...")
-            base_model = AutoModelForCausalLM.from_pretrained(
-                args.base,
-                torch_dtype=dtype,
-                device_map=device_map,
-                **kw,
-            )
+            try:
+                base_model = AutoModelForCausalLM.from_pretrained(
+                    args.base,
+                    dtype=dtype,
+                    device_map=device_map,
+                    **kw,
+                )
+            except TypeError:
+                base_model = AutoModelForCausalLM.from_pretrained(
+                    args.base,
+                    torch_dtype=dtype,
+                    device_map=device_map,
+                    **kw,
+                )
 
     base_model.config.use_cache = False
     base_model.gradient_checkpointing_enable(
@@ -485,7 +493,7 @@ def generate_group_rollouts(
     prompt_text: str,
     *,
     group_size: int = 4,
-    max_new_tokens: int = 640,
+    max_new_tokens: int = 1024,
     temperature: float = 0.7,
     top_p: float = 0.95,
     top_k: int = 20,
@@ -682,15 +690,35 @@ def evaluate_val(
     }
 
 
+def _rmtree_retry(path: Path, retries: int = 5, delay: float = 0.5) -> None:
+    """Remove a directory tree with short retries (handles Google Drive FUSE lag)."""
+    for attempt in range(retries):
+        if not path.exists():
+            return
+        try:
+            shutil.rmtree(path)
+            return
+        except OSError:
+            if attempt == retries - 1:
+                raise
+            time.sleep(delay * (attempt + 1))
+
+
 def _atomic_swap(tmp_dir: Path, final_dir: Path) -> None:
+    """Swap tmp_dir into final_dir safely across POSIX, Windows, and Google Drive FUSE."""
     old_dir = final_dir.parent / (final_dir.name + ".old")
-    if old_dir.exists():
-        shutil.rmtree(old_dir)
+    _rmtree_retry(old_dir)
     if final_dir.exists():
-        os.replace(final_dir, old_dir)
-    os.replace(tmp_dir, final_dir)
-    if old_dir.exists():
-        shutil.rmtree(old_dir)
+        try:
+            os.replace(final_dir, old_dir)
+        except OSError:
+            _rmtree_retry(final_dir)
+    try:
+        os.replace(tmp_dir, final_dir)
+    except OSError:
+        shutil.copytree(tmp_dir, final_dir, dirs_exist_ok=True)
+        _rmtree_retry(tmp_dir)
+    _rmtree_retry(old_dir)
 
 
 def save_checkpoint(
@@ -747,27 +775,32 @@ def save_checkpoint(
     _atomic_swap(tmp_dir, ckpt_dir)
 
 
-_CKPT_RE = re.compile(r"^ckpt_step_(\d+)$")
+_CKPT_RE = re.compile(r"^ckpt_step_(\d+)(?:\.(tmp|old))?$")
 
 
 def find_latest_checkpoint(resume_path: Path) -> Path | None:
-    """Locate the latest complete checkpoint directory under `resume_path`."""
+    """Locate the latest complete checkpoint directory under `resume_path`
+    (also recovering `.tmp`/`.old` directories if a crash occurred mid-swap)."""
     p = Path(resume_path)
     if not p.exists():
         return None
     if (p / "trainer_state.json").is_file():
         return p
-    found: list[tuple[int, Path]] = []
+    found: list[tuple[int, int, Path]] = []
     for child in p.iterdir():
         if not child.is_dir():
             continue
         m = _CKPT_RE.match(child.name)
         if m and (child / "trainer_state.json").is_file():
-            found.append((int(m.group(1)), child))
+            step_num = int(m.group(1))
+            # Prefer clean ckpt_step_<N> (priority 2) over .tmp (1) over .old (0)
+            suffix = m.group(2)
+            prio = 2 if suffix is None else (1 if suffix == "tmp" else 0)
+            found.append((step_num, prio, child))
     if not found:
         return None
-    found.sort(key=lambda pair: pair[0], reverse=True)
-    return found[0][1]
+    found.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return found[0][2]
 
 
 def load_checkpoint_into(
@@ -1126,7 +1159,7 @@ def train(args) -> dict[str, Any]:
             log_row["eval"] = eval_metrics
 
         with open(log_path, "a", encoding="utf-8") as fh:
-            fh.write(json.dumps(log_row, ensure_ascii=False) + "\n")
+            fh.write(json.dumps(log_row, ensure_ascii=True) + "\n")
 
         status = "SKIP(0-var)" if step_skipped else f"loss={loss_val:+.4f} kl={kl_val:.4f} gn={grad_norm_val:.2f}"
         print(

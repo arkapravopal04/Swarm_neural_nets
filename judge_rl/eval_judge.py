@@ -83,12 +83,22 @@ KIND_ORDER = [
 ]
 
 
-def read_jsonl(path: Path) -> list[dict[str, Any]]:
-    return [
-        json.loads(line)
-        for line in Path(path).read_text(encoding="utf-8").splitlines()
-        if line.strip()
-    ]
+def read_jsonl(path: Path, *, tolerant: bool = False) -> list[dict[str, Any]]:
+    """Read JSONL strictly splitting only on '\\n' (not Unicode \\u2028/\\u2029/\\x85).
+
+    With tolerant=True, skips corrupted/truncated trailing lines from crashed runs.
+    """
+    rows: list[dict[str, Any]] = []
+    with open(path, encoding="utf-8", newline="\n") as fh:
+        for line in fh:
+            if not line.strip():
+                continue
+            try:
+                rows.append(json.loads(line))
+            except ValueError:
+                if not tolerant:
+                    raise
+    return rows
 
 
 def compute_run_signature(
@@ -101,8 +111,11 @@ def compute_run_signature(
     top_p: float,
     top_k: int,
 ) -> str:
-    """Stable fingerprint of adapter weights + decoding settings so resume never
-    silently reuses stale verdicts after retraining or changing settings."""
+    """Stable content-based fingerprint of adapter weights + decoding settings.
+
+    Uses file size + content chunks (never mtime_ns) so remounting Google Drive
+    never falsely invalidates completed rows, while retraining always invalidates.
+    """
     h = hashlib.sha256()
     norm = str(adapter_path or "none").strip()
     if norm.lower() == "none":
@@ -110,15 +123,21 @@ def compute_run_signature(
     else:
         ap = Path(norm)
         h.update(f"adapter={ap.name}\n".encode("utf-8"))
+        for meta_name in ("trainer_state.json", "adapter_config.json"):
+            mf = ap / meta_name
+            if mf.is_file():
+                h.update(mf.read_bytes())
         weight_hashed = False
         for fname in ("adapter_model.safetensors", "adapter_model.bin"):
             wf = ap / fname
             if wf.is_file():
-                # Hash file size + first/last 64KB + mtime_ns (fast and changes on every save)
                 st = wf.stat()
-                h.update(f"{fname}:{st.st_size}:{st.st_mtime_ns}\n".encode("utf-8"))
+                h.update(f"{fname}:{st.st_size}\n".encode("utf-8"))
                 with open(wf, "rb") as fh:
                     h.update(fh.read(65536))
+                    if st.st_size > 131072:
+                        fh.seek(st.st_size // 2)
+                        h.update(fh.read(65536))
                     if st.st_size > 65536:
                         fh.seek(max(0, st.st_size - 65536))
                         h.update(fh.read(65536))
@@ -203,9 +222,14 @@ def load_eval_model(
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token = tokenizer.eos_token
     device_map = {"": 0} if torch.cuda.is_available() else None
-    base_model = AutoModelForCausalLM.from_pretrained(
-        base_model_name, torch_dtype=dtype, device_map=device_map, **kw
-    )
+    try:
+        base_model = AutoModelForCausalLM.from_pretrained(
+            base_model_name, dtype=dtype, device_map=device_map, **kw
+        )
+    except TypeError:
+        base_model = AutoModelForCausalLM.from_pretrained(
+            base_model_name, torch_dtype=dtype, device_map=device_map, **kw
+        )
     if adapter_path.strip().lower() == "none":
         model = base_model
         model.hive_no_adapter = True
@@ -332,7 +356,7 @@ def _run_cases_to_jsonl(
     out_path.parent.mkdir(parents=True, exist_ok=True)
     existing: dict[str, dict[str, Any]] = {}
     if resume and out_path.is_file():
-        prior_rows = read_jsonl(out_path)
+        prior_rows = read_jsonl(out_path, tolerant=True)
         if run_sig is not None:
             matching = [r for r in prior_rows if r.get("run_sig") == run_sig]
             stale = len(prior_rows) - len(matching)
@@ -343,7 +367,7 @@ def _run_cases_to_jsonl(
                     flush=True,
                 )
                 out_path.write_text(
-                    ("\n".join(json.dumps(r, ensure_ascii=False) for r in matching) + "\n")
+                    ("\n".join(json.dumps(r, ensure_ascii=True) for r in matching) + "\n")
                     if matching
                     else "",
                     encoding="utf-8",
@@ -395,7 +419,7 @@ def _run_cases_to_jsonl(
             }
             if run_sig is not None:
                 row["run_sig"] = run_sig
-            fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+            fh.write(json.dumps(row, ensure_ascii=True) + "\n")
             fh.flush()
             existing[c["id"]] = row
             n_done += 1
@@ -699,7 +723,7 @@ RUN_DATA = True
 RUN_TRAIN = True
 RUN_BASE_CONTROL = True   # run matched thinking-ON --adapter none baseline on the 54 cases
 RUN_FIRE_DRILL = True
-USE_GOOGLE_DRIVE = False  # set True on Colab so checkpoints survive runtime disconnects
+USE_GOOGLE_DRIVE = True   # persists outputs in Drive on Colab (automatically ignored on Kaggle)
 
 # OUT is scoped by MODE so switching pilot -> full never silently reuses pilot data/checkpoints.
 if USE_GOOGLE_DRIVE and not IS_KAGGLE:
@@ -770,8 +794,10 @@ val_jsonl = os.path.join(DATA_DIR, 'val.jsonl')
 if not RUN_DATA:
     print('RUN_DATA=False -> skipping data generation.')
 elif os.path.isfile(train_jsonl) and os.path.isfile(val_jsonl):
-    n_tr = sum(1 for l in open(train_jsonl, encoding='utf-8') if l.strip())
-    n_va = sum(1 for l in open(val_jsonl, encoding='utf-8') if l.strip())
+    with open(train_jsonl, encoding='utf-8', newline='\\n') as _f:
+        n_tr = sum(1 for l in _f if l.strip())
+    with open(val_jsonl, encoding='utf-8', newline='\\n') as _f:
+        n_va = sum(1 for l in _f if l.strip())
     print(f'Dataset already exists ({n_tr} train, {n_va} val) -> skipping.')
 else:
     stream_cmd([
@@ -830,7 +856,7 @@ else:
             cases_file = os.path.join(OUT, 'drill_cases_blind.jsonl')
             with open(cases_file, 'w', encoding='utf-8') as f:
                 for row in EMBEDDED_DRILL_CASES:
-                    f.write(json.dumps(row, ensure_ascii=False) + '\\n')
+                    f.write(json.dumps(row, ensure_ascii=True) + '\\n')
             print(f'Wrote {len(EMBEDDED_DRILL_CASES)} embedded blind fire-drill cases -> {cases_file}')
         else:
             candidates = [
@@ -899,7 +925,7 @@ else:
         """# Cell 6: Package <OUT>/best/ + train_log.jsonl + fire_drill_*.jsonl -> judge_rl_out_<MODE>.zip
 import zipfile
 
-ZIP_PATH = os.path.join(BASE_WORK, f'judge_rl_out_{MODE}.zip')
+ZIP_PATH = os.path.join(OUT if (USE_GOOGLE_DRIVE and not IS_KAGGLE) else BASE_WORK, f'judge_rl_out_{MODE}.zip')
 wanted_files = [
     'train_log.jsonl',
     'fire_drill_judge_v1.jsonl',
@@ -950,14 +976,14 @@ def build_colab_notebook(
     answer keys and expect/kind labels never leave the local machine.
     """
     ship = strip_cases_for_remote(embed_cases) if embed_cases else []
-    payload = json.dumps(ship, ensure_ascii=False, indent=1 if ship else None).replace("'''", "' ''")
+    payload = json.dumps(ship, ensure_ascii=True, indent=1 if ship else None).replace("'''", "' ''")
     cells = []
     for cell_type, src in _NB_CELLS:
         rendered = src.replace("__EMBEDDED_CASES__", payload)
         cell: dict[str, Any] = {
             "cell_type": cell_type,
             "metadata": {},
-            "source": rendered.splitlines(keepends=True),
+            "source": [line + "\n" for line in rendered.split("\n")[:-1]] + ([rendered.split("\n")[-1]] if rendered.split("\n")[-1] else []),
         }
         if cell_type == "code":
             cell["execution_count"] = None

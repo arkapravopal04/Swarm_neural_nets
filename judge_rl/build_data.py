@@ -352,13 +352,14 @@ def _hive_bench_fingerprints():
             pass
     p = REPO / "reasoning_benchmark/hive_bench/candidate_only/main_prompts.jsonl"
     if p.is_file():
-        for line in p.read_text(encoding="utf-8").splitlines():
-            if not line.strip():
-                continue
-            row = json.loads(line)
-            txt = re.sub(r"\s+", " ", str(row.get("text") or row.get("prompt") or "")).strip().lower()
-            if len(txt) >= 40:
-                fps.add(hashlib.sha256(txt[:80].encode("utf-8")).hexdigest()[:16])
+        with open(p, encoding="utf-8", newline="\n") as fh:
+            for line in fh:
+                if not line.strip():
+                    continue
+                row = json.loads(line)
+                txt = re.sub(r"\s+", " ", str(row.get("text") or row.get("prompt") or "")).strip().lower()
+                if len(txt) >= 40:
+                    fps.add(hashlib.sha256(txt[:80].encode("utf-8")).hexdigest()[:16])
     return fps
 
 
@@ -478,9 +479,14 @@ def _load_base_qwen():
         else:
             dtype = torch.float32
             device_map = None
-        model = AutoModelForCausalLM.from_pretrained(
-            model_name, torch_dtype=dtype, device_map=device_map
-        )
+        try:
+            model = AutoModelForCausalLM.from_pretrained(
+                model_name, dtype=dtype, device_map=device_map
+            )
+        except TypeError:
+            model = AutoModelForCausalLM.from_pretrained(
+                model_name, torch_dtype=dtype, device_map=device_map
+            )
         model.hive_no_adapter = True
         model.eval()
         return model, tok
@@ -556,7 +562,7 @@ def build_dataset(out_dir, n_problems=400, batch_size=8, max_total=800, max_new_
 
     for name, rows in (("train.jsonl", train), ("val.jsonl", val)):
         (out_path / name).write_text(
-            "\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n",
+            "\n".join(json.dumps(r, ensure_ascii=True) for r in rows) + "\n",
             encoding="utf-8",
         )
     n_think_leaks = sum(1 for r in (train + val) if "<think>" in str(r.get("candidate") or ""))
