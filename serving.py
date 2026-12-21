@@ -289,6 +289,12 @@ def call_fn(
 
         stops = stop_ids(tokenizer)
         pad_id = tokenizer.pad_token_id if getattr(tokenizer, "pad_token_id", None) is not None else tokenizer.eos_token_id
+        prompt_text = render_text(tokenizer, prompt, thinking=thinking, prefill=pre) if thinking else ""
+        prompt_opened_think = (
+            thinking
+            and "<think>" in prompt_text
+            and "</think>" not in prompt_text.rsplit("<think>", 1)[1]
+        )
         inputs = encode(tokenizer, prompt, _model_device(model), prefill=pre, thinking=thinking)
 
         if not thinking:
@@ -335,10 +341,12 @@ def call_fn(
                 raw = raw.replace(sp, "")
 
             if capped and fill_tokens > 0:
-                vis_now = _strip_think_visible(raw)
-                needs_close = ("<think>" in raw and "</think>" not in raw) or not _verdict_check_re.search(vis_now)
+                raw_check = ("<think>\n" + raw) if (prompt_opened_think and "<think>" not in raw) else raw
+                vis_now = _strip_think_visible(raw_check)
+                think_open = ("<think>" in raw or prompt_opened_think) and "</think>" not in raw
+                needs_close = think_open or not _verdict_check_re.search(vis_now)
                 if needs_close:
-                    tail_text = "\n</think>\n\n" if ("<think>" in raw and "</think>" not in raw) else ""
+                    tail_text = "\n</think>\n\n" if think_open else ""
                     seq = out
                     if tail_text:
                         tail_ids = tokenizer(tail_text, return_tensors="pt", add_special_tokens=False)["input_ids"].to(out.device)
@@ -359,6 +367,8 @@ def call_fn(
 
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
+        if prompt_opened_think and "<think>" not in raw:
+            raw = "<think>\n" + raw
         return _strip_think_visible(raw)
     return call
 

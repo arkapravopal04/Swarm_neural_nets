@@ -473,6 +473,7 @@ def main(argv=None):
             metrics["update"] = state["update"]
             state["history"].append(metrics)
             print("  dev:", json.dumps(metrics), flush=True)
+            better = state["best"] is None or checkpoint_key(metrics) > checkpoint_key(state["best"])
             # Persist best/ before last/ so a kill between them never leaves state["best"] ahead of best/ on disk.
             if better:
                 state["best"] = metrics

@@ -259,3 +259,17 @@ def test_run_stamp_normalises_equivalent_spellings(monkeypatch):
         assert bench_runner._run_stamp(24) == a
     monkeypatch.setenv("HIVE_LATENT_STEPS_EXECUTOR", "8")     # any HIVE_LATENT* knob counts
     assert bench_runner._run_stamp(24) != a
+
+
+def test_heal_jsonl_and_done_ids_accept_str_path_and_unicode_line_separators(tmp_path):
+    p = tmp_path / "answers.jsonl"
+    # Non-existent str path must return empty set without AttributeError
+    assert bench_runner._done_ids(str(p)) == set()
+    # ensure_ascii=False writes U+2028 / U+2029 literally inside the JSON string
+    bench_runner._append(p, {"id": "T3-01", "answer": "line1\u2028line2\u2029end"})
+    bench_runner._upsert_jsonl(str(p), {"id": "T3-02", "answer": "ok"})
+    assert bench_runner._done_ids(str(p)) == {"T3-01", "T3-02"}
+    rows = bench_runner._heal_jsonl(str(p))
+    assert [r["id"] for r in rows] == ["T3-01", "T3-02"]
+    assert rows[0]["answer"] == "line1\u2028line2\u2029end"
+

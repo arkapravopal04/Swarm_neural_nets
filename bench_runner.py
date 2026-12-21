@@ -131,10 +131,13 @@ class _Tee:
 
 def _heal_jsonl(path, id_key="id"):
     """Load valid JSONL rows, healing a truncated final line or missing trailing newline."""
+    path = Path(path)
     if not path.exists():
         return []
+    # Iterate lines (not str.splitlines()) so Unicode line separators (\u2028/\u2029)
+    # inside ensure_ascii=False JSON strings are never split mid-object.
     with open(path, encoding="utf-8-sig") as f:
-        raw_lines = f.read().splitlines(keepends=True)
+        raw_lines = list(f)
     kept_lines, rows = [], []
     repaired = False
     for idx, line in enumerate(raw_lines):
@@ -168,6 +171,7 @@ def _done_ids(answers_path):
 
 def _upsert_jsonl(path, row, id_key="id"):
     """Append row, or replace an existing row with the same id (e.g. error retried on resume)."""
+    path = Path(path)
     rows = _heal_jsonl(path, id_key=id_key) if path.exists() else []
     rid = row.get(id_key)
     if any(r.get(id_key) == rid for r in rows):

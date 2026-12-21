@@ -360,3 +360,31 @@ def test_colony_gates_colab_notebook_valid_python_and_oom_guards():
     assert "-jthink" in full_src
     # Allocator env var must be set in an earlier cell than torch is imported
     assert full_src.index("PYTORCH_CUDA_ALLOC_CONF") < full_src.index("shutil, torch")
+
+
+def test_call_fn_thinking_on_preopened_think_prompt_closes_and_strips(monkeypatch):
+    monkeypatch.setenv("HIVE_SERVING", "v2")
+    monkeypatch.setenv("HIVE_JUDGE_THINK", "1")
+
+    class _PreopenTok(_MiniChatTokenizer):
+        def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=True, enable_thinking=False):
+            out = f"<|im_start|>user\n{messages[0]['content']}<|im_end|>\n"
+            if add_generation_prompt:
+                out += "<|im_start|>assistant\n<think>\n" if enable_thinking else serving.EMPTY_THINK_TAIL
+            return self._enc(out) if tokenize else out
+
+    tok = _PreopenTok()
+    model = _RecordingModel(
+        tok,
+        [
+            "still checking arithmetic without emitting opening tag...",  # capped, unclosed
+            "REASONING: Arithmetic is wrong.\nVERDICT: reject<|im_end|>",
+        ],
+    )
+    fn = serving.call_fn(model, tok, max_new_tokens=64, thinking=True, fill_tokens=128)
+    out = fn("Judge this.")
+    assert len(model.calls) == 2
+    assert "\n</think>\n\n" in model.calls[1]["prompt"]
+    assert "still checking" not in out
+    assert out == "REASONING: Arithmetic is wrong.\nVERDICT: reject"
+

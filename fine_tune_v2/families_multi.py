@@ -914,7 +914,7 @@ def expo_plan(rng, p):
         "The {ex} sets up {b} booths in {a} aisles of equal length and rents {ch} chairs at {r} rupees each.",
         "Planning the {ex}: {b} booths across {a} equal aisles, with {ch} rental chairs at {r} rupees each.",
     ]
-    ch_txt = f"cost the {ch} hired chairs at {r} rupees each" if False else f"cost the {chairs} hired chairs at {rent} rupees each"
+    ch_txt = f"cost the {chairs} hired chairs at {rent} rupees each"
     hall_txt = (f"organise the hall by planning the {booths} booths across {aisles} aisles and preparing the print "
                 f"collateral, a hall banner and a printed programme")
     av_txt = "prepare the stage AV briefing"

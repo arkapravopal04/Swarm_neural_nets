@@ -105,7 +105,8 @@ def read_item_log(path):
 def grade_run(run_dir):
     """{item id: score or None}, using the same grader as the gates."""
     problems = hive_grader.load_problems()
-    answers = [json.loads(l) for l in (run_dir / "answers.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
+    with open(run_dir / "answers.jsonl", encoding="utf-8") as f:
+        answers = [json.loads(l) for l in f if l.strip()]
     answers = [a for a in answers if a.get("id") in problems]
     latest = {a["id"]: a for a in answers}
     items = hive_grader.grade_all(problems, list(latest.values()), strict=False,

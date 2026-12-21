@@ -42,7 +42,8 @@ NUM = re.compile(r"-?\d+(?:\.\d+)?")
 
 
 def read_jsonl(path):
-    return [json.loads(l) for l in Path(path).read_text(encoding="utf-8").splitlines() if l.strip()]
+    with open(path, encoding="utf-8") as f:
+        return [json.loads(l) for l in f if l.strip()]
 
 
 def score_of(problem, answer):

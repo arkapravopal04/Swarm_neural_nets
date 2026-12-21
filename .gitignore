@@ -80,3 +80,5 @@ JUDGE_RL_PLAN.txt
 colab_out/
 watch_tower_latent_gate.json
 latent/*audit*.txt
+latent/*.pdf
+latent/LATENT_NEXT_PLAN.txt
