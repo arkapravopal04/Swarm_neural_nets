@@ -315,11 +315,15 @@ def test_checkpoint_selection_uses_exact_match_not_cross_stage_val_loss(monkeypa
     model = _make_tiny_qwen3(seed=4)
     synth = latent_data.make_synthetic_examples(4)
 
-    em_seq = iter([0.95, 0.40, 0.80, 0.50])
+    # Stage 0 skips expensive intermediate EM decode by default (eval_intermediate_em=False);
+    # only the 3 epochs of final stage 1 run eval_gsm8k_latent.
+    em_seq = iter([0.40, 0.80, 0.50])
     vl_seq = iter([0.10, 0.50, 0.45, 0.20])
+    em_calls = []
 
     def fake_eval_gsm8k(model, tok, val_examples, **kw):
         acc = next(em_seq)
+        em_calls.append(acc)
         return {
             "n": len(val_examples),
             "correct": int(round(acc * len(val_examples))),
@@ -350,26 +354,58 @@ def test_checkpoint_selection_uses_exact_match_not_cross_stage_val_loss(monkeypa
         reset_optimizer_each_stage=True,
         log_every=1,
     )
+    assert len(em_calls) == 3  # intermediate stage 0 skipped EM decode; final stage ran 3 epochs
     assert summary["best_stage"] == 1 and summary["best_epoch"] == 2
     assert summary["best_val_exact_match"] == pytest.approx(0.80)
     assert summary["optimizer_resets"] == 2
 
 
-def test_per_stage_resume_mid_arm_continues_cleanly(tmp_path, smoke_tok):
-    """Simulate disconnect after stage 0 and confirm stage 1 resumes cleanly."""
+@pytest.mark.parametrize("use_lora", [False, True])
+def test_per_stage_resume_mid_arm_continues_cleanly(monkeypatch, tmp_path, smoke_tok, use_lora):
+    """Simulate an actual disconnect after stage 0 (when best_ans_loss is None) and confirm stage 1 resumes cleanly."""
     synth = latent_data.make_synthetic_examples(4)
-    m1 = _make_tiny_qwen3(seed=6)
-    # Run stage 0 only, then manually leave resume_state as if interrupted during a 2-stage run
-    out = str(tmp_path / "arm_resume")
+    out = str(tmp_path / f"arm_resume_{'lora' if use_lora else 'full'}")
+
+    def _build_model():
+        m = _make_tiny_qwen3(seed=6)
+        return train_latent.attach_latent_lora(m, r=4, alpha=8, train_norms=True) if use_lora else m
+
+    # First run: crash right as stage 1 starts (after stage 0 wrote resume_latest + resume_state.json)
+    orig_step0 = train_latent.check_first_latent_step_grad
+
+    def _boom_on_stage1(*args, **kwargs):
+        raise KeyboardInterrupt("simulated colab disconnect at stage 1")
+
+    monkeypatch.setattr(train_latent, "check_first_latent_step_grad", _boom_on_stage1)
+    with pytest.raises(KeyboardInterrupt, match="simulated colab disconnect"):
+        train_latent.train_curriculum(
+            _build_model(), smoke_tok, synth[:2], synth[2:], out,
+            stages=(0, 1), epochs_per_stage=(1.0, 1.0), c_latent=2, grad_accum=2,
+            latent_mode="res_proj", loss_mode="mask_format", eval_max_new=4,
+            save_intermediate_stages=False, resume_stages=True, log_every=1,
+        )
+
+    # Verify resume_state.json exists and has best_ans_loss=None (the real pre-final-stage state!)
+    rstate_path = os.path.join(out, "resume_state.json")
+    assert os.path.isfile(rstate_path)
+    with open(rstate_path, encoding="utf-8") as f:
+        rstate = json.load(f)
+    assert rstate["completed_stage_idx"] == 0
+    assert rstate["best_ans_loss"] is None
+
+    # Second run: restore normal execution and resume cleanly from stage 1
+    monkeypatch.setattr(train_latent, "check_first_latent_step_grad", orig_step0)
+    m_resumed = _build_model()
     s_full = train_latent.train_curriculum(
-        m1, smoke_tok, synth[:2], synth[2:], out,
+        m_resumed, smoke_tok, synth[:2], synth[2:], out,
         stages=(0, 1), epochs_per_stage=(1.0, 1.0), c_latent=2, grad_accum=2,
-        latent_mode="rms_match", loss_mode="mask_format", eval_max_new=4,
+        latent_mode="res_proj", loss_mode="mask_format", eval_max_new=4,
         save_intermediate_stages=False, resume_stages=True, log_every=1,
     )
     # Temporary resume artifacts must be cleaned up on normal completion
-    assert not os.path.exists(os.path.join(out, "resume_state.json"))
+    assert not os.path.exists(rstate_path)
     assert not os.path.exists(os.path.join(out, "resume_latest"))
+    assert len(s_full["stage_summaries"]) == 2
     assert s_full["best_stage"] == 1
 
 

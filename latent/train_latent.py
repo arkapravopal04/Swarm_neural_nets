@@ -1257,6 +1257,7 @@ def train_curriculum(
     variable_c: bool = False,
     final_stage_fixed_latent: bool = True,
     eval_each_stage: bool = True,
+    eval_intermediate_em: bool = False,
     eval_max_new: int = 256,
     eval_val_limit: int | None = None,
     check_step0_grad: bool = True,
@@ -1371,16 +1372,17 @@ def train_curriculum(
         if completed_idx + 1 < len(stages):
             print(f"[resume] loading weights from {resume_dir} (continuing at stage index {completed_idx + 1})", flush=True)
             if is_peft:
-                # Reload LoRA weights + norms in-place
+                # Reload LoRA weights + norms in-place via PEFT API (maps adapter keys to .default.)
+                from peft import set_peft_model_state_dict as _set_peft_sd
                 from safetensors.torch import load_file as _load_sf
                 sf_path = os.path.join(resume_dir, "adapter_model.safetensors")
                 bin_path = os.path.join(resume_dir, "adapter_model.bin")
                 if os.path.isfile(sf_path):
                     sd = _load_sf(sf_path, device="cpu")
-                    model.load_state_dict(sd, strict=False)
+                    _set_peft_sd(model, sd)
                 elif os.path.isfile(bin_path):
                     sd = torch.load(bin_path, map_location="cpu", weights_only=True)
-                    model.load_state_dict(sd, strict=False)
+                    _set_peft_sd(model, sd)
                 extra_path = os.path.join(resume_dir, "extra_trainable.pt")
                 if os.path.isfile(extra_path):
                     extra_sd = torch.load(extra_path, map_location="cpu", weights_only=True)
@@ -1393,12 +1395,15 @@ def train_curriculum(
                 reloaded, _, _ = load_latent_checkpoint(resume_dir, dtype=next(model.parameters()).dtype)
                 model.load_state_dict(reloaded.state_dict())
                 del reloaded
+                gc.collect()
             loaded_rp = kv.load_res_proj(resume_dir, device=dev, dtype=torch.float32)
             if res_proj is not None and loaded_rp is not None:
                 res_proj.load_state_dict(loaded_rp.state_dict())
             start_stage_idx = completed_idx + 1
-            best_em = float(rstate.get("best_em", -1.0))
-            best_ans_loss = float(rstate.get("best_ans_loss", float("inf")))
+            _raw_best_em = rstate.get("best_em")
+            best_em = -1.0 if _raw_best_em is None else float(_raw_best_em)
+            _raw_best_ans = rstate.get("best_ans_loss")
+            best_ans_loss = float("inf") if _raw_best_ans is None else float(_raw_best_ans)
             best_val_loss = rstate.get("best_val_loss")
             best_stage = rstate.get("best_stage")
             best_epoch = rstate.get("best_epoch")
@@ -1465,7 +1470,7 @@ def train_curriculum(
         em_n = 0
         eval_mode_type = "no_cot_direct" if direct_no_cot else ("text_cot" if cur_stage == 0 else "latent")
         eval_n_lat = 0 if (direct_no_cot or cur_stage == 0) else (cur_stage * c_latent)
-        if eval_each_stage and val_for_eval:
+        if eval_each_stage and val_for_eval and (is_final_stage or eval_intermediate_em):
             # Intermediate latent stages (1..3) still write remaining text inside <think>,
             # so only close </think> before decoding on the final stage (or direct_no_cot).
             close_before = direct_no_cot or is_final_stage
