@@ -617,3 +617,188 @@ def test_latent_next_colab_notebook_valid_json_ast_and_safety():
     assert "latent/run_track_c.py" in joined
     assert "--n-dev" in joined and "--n-test" in joined
     assert "reasoning_benchmark" not in joined
+
+
+@pytest.mark.parametrize("latent_mode", ["raw", "rms_match", "res_proj", "soft_proj"])
+@pytest.mark.parametrize("stage", [0, 2])
+@pytest.mark.parametrize("loss_mode", ["mask_format", "upweight_ans"])
+def test_coconut_loss_batch_exact_forward_and_backward_parity(smoke_tok, latent_mode, stage, loss_mode):
+    """Batched coconut_loss_batch with varying prefix & target lengths matches single-item loss & grads."""
+    # Construct 4 examples with distinctly different prefix AND target lengths so both left- and right-padding fire
+    base_examples = [
+        {"id": "v0", "question": "Q1?", "steps": ["a = 1", "b = 2", "c = 3"], "answer": "3"},
+        {"id": "v1", "question": "A much longer question with extra words here to force left padding?", "steps": ["step one is long", "step two", "step three extra"], "answer": "42"},
+        {"id": "v2", "question": "Mid length question?", "steps": ["x = 5", "y = 6", "z = 7", "w = 8"], "answer": "100"},
+        {"id": "v3", "question": "Short?", "steps": ["s1", "s2"], "answer": "9"},
+    ]
+    ex_stages = [
+        latent_data.format_stage_example(ex, stage=stage, c_latent=2)
+        for ex in base_examples
+    ]
+    # Verify test genuinely exercises unequal prefix lengths and target lengths
+    p_lens = {len(smoke_tok.encode(e["prefix"], add_special_tokens=False)) for e in ex_stages}
+    t_lens = {len(smoke_tok.encode(e["target"], add_special_tokens=False)) for e in ex_stages}
+    assert len(p_lens) >= 3 and len(t_lens) >= 2
+
+    m_single = _make_tiny_qwen3(seed=11)
+    m_batch = _make_tiny_qwen3(seed=11)
+    rp_single = kv.LatentResProj(hidden_size=32, init_scale=1e-2) if latent_mode == "res_proj" else None
+    rp_batch = kv.LatentResProj(hidden_size=32, init_scale=1e-2) if latent_mode == "res_proj" else None
+    if rp_single is not None:
+        rp_batch.load_state_dict(rp_single.state_dict())
+
+    # 1. Single-item reference pass
+    m_single.zero_grad(set_to_none=True)
+    if rp_single is not None:
+        rp_single.zero_grad(set_to_none=True)
+    ref_metrics = []
+    ref_total = 0.0
+    for ex_s in ex_stages:
+        loss_i, m_i = train_latent.coconut_loss(
+            m_single, smoke_tok, ex_s,
+            latent_mode=latent_mode, res_proj=rp_single,
+            loss_mode=loss_mode, answer_weight=4.0, return_metrics=True,
+        )
+        (loss_i / len(ex_stages)).backward()
+        ref_metrics.append(m_i)
+        ref_total += float(loss_i.detach().item())
+
+    # 2. Batched pass
+    m_batch.zero_grad(set_to_none=True)
+    if rp_batch is not None:
+        rp_batch.zero_grad(set_to_none=True)
+    loss_sum, b_metrics, n_ov = train_latent.coconut_loss_batch(
+        m_batch, smoke_tok, ex_stages,
+        latent_mode=latent_mode, res_proj=rp_batch,
+        loss_mode=loss_mode, answer_weight=4.0,
+    )
+    assert n_ov == 0 and loss_sum is not None
+    (loss_sum / len(ex_stages)).backward()
+
+    # Forward per-item loss & norm parity
+    assert float(loss_sum.detach().item()) == pytest.approx(ref_total, abs=1e-4, rel=1e-4)
+    for rm, bm in zip(ref_metrics, b_metrics):
+        assert bm["valid"] is True
+        assert bm["loss_total"] == pytest.approx(rm["loss_total"], abs=1e-4, rel=1e-4)
+        assert bm["loss_answer"] == pytest.approx(rm["loss_answer"], abs=1e-4, rel=1e-4)
+        assert bm["h_norm_min"] == pytest.approx(rm["h_norm_min"], abs=1e-4, rel=1e-4)
+        assert bm["h_norm_max"] == pytest.approx(rm["h_norm_max"], abs=1e-4, rel=1e-4)
+        assert bm["e_norm_min"] == pytest.approx(rm["e_norm_min"], abs=1e-4, rel=1e-4)
+        assert bm["e_norm_max"] == pytest.approx(rm["e_norm_max"], abs=1e-4, rel=1e-4)
+
+    # Backward gradient parity across every parameter
+    for (n1, p1), (n2, p2) in zip(m_single.named_parameters(), m_batch.named_parameters()):
+        assert n1 == n2
+        if p1.grad is None:
+            assert p2.grad is None
+        else:
+            assert p2.grad is not None
+            max_diff = float((p1.grad - p2.grad).abs().max().item())
+            assert max_diff < 1e-4, f"grad mismatch on {n1}: max_diff={max_diff}"
+    if rp_single is not None:
+        for (n1, p1), (n2, p2) in zip(rp_single.named_parameters(), rp_batch.named_parameters()):
+            if p1.grad is None:
+                assert p2.grad is None
+            else:
+                assert p2.grad is not None
+                max_diff = float((p1.grad - p2.grad).abs().max().item())
+                assert max_diff < 1e-4, f"res_proj grad mismatch on {n1}: max_diff={max_diff}"
+
+
+def test_coconut_loss_batch_lora_parity(smoke_tok):
+    """Batched coconut_loss_batch matches single-item coconut_loss under PEFT LoRA + trainable norms."""
+    base_examples = [
+        {"id": "l0", "question": "Q1?", "steps": ["a = 1", "b = 2", "c = 3"], "answer": "3"},
+        {"id": "l1", "question": "Longer prompt for LoRA left padding check?", "steps": ["s1 long", "s2", "s3"], "answer": "42"},
+        {"id": "l2", "question": "Short?", "steps": ["x = 5", "y = 6"], "answer": "11"},
+    ]
+    ex_stages = [latent_data.format_stage_example(ex, stage=2, c_latent=2) for ex in base_examples]
+
+    torch.manual_seed(17)
+    m_single = train_latent.attach_latent_lora(_make_tiny_qwen3(seed=17), r=4, alpha=8, dropout=0.0, train_norms=True)
+    torch.manual_seed(17)
+    m_batch = train_latent.attach_latent_lora(_make_tiny_qwen3(seed=17), r=4, alpha=8, dropout=0.0, train_norms=True)
+
+    m_single.zero_grad(set_to_none=True)
+    ref_total = 0.0
+    for ex_s in ex_stages:
+        loss_i = train_latent.coconut_loss(m_single, smoke_tok, ex_s, latent_mode="rms_match", loss_mode="mask_format")
+        (loss_i / len(ex_stages)).backward()
+        ref_total += float(loss_i.detach().item())
+
+    m_batch.zero_grad(set_to_none=True)
+    loss_sum, m_list, n_ov = train_latent.coconut_loss_batch(
+        m_batch, smoke_tok, ex_stages, latent_mode="rms_match", loss_mode="mask_format"
+    )
+    assert n_ov == 0 and loss_sum is not None and all(m["valid"] for m in m_list)
+    (loss_sum / len(ex_stages)).backward()
+
+    assert float(loss_sum.detach().item()) == pytest.approx(ref_total, abs=1e-4, rel=1e-4)
+    checked = 0
+    for (n1, p1), (n2, p2) in zip(m_single.named_parameters(), m_batch.named_parameters()):
+        if not p1.requires_grad:
+            continue
+        assert p1.grad is not None and p2.grad is not None
+        max_diff = float((p1.grad - p2.grad).abs().max().item())
+        assert max_diff < 1e-4, f"LoRA grad mismatch on {n1}: max_diff={max_diff}"
+        checked += 1
+    assert checked > 0
+
+
+def test_train_curriculum_micro_batch_parity_and_oom_halving(monkeypatch, tmp_path, smoke_tok):
+    """micro_batch_size=4 matches micro_batch_size=1 weights AND cleanly halves on OOM without losing items."""
+    base_examples = [
+        {"id": "t0", "question": "Q1?", "steps": ["a = 1", "b = 2", "c = 3"], "answer": "3"},
+        {"id": "t1", "question": "Longer question here for left padding?", "steps": ["s1 long", "s2"], "answer": "7"},
+        {"id": "t2", "question": "Mid question?", "steps": ["x = 4", "y = 5", "z = 6"], "answer": "15"},
+        {"id": "t3", "question": "Short?", "steps": ["p = 1", "q = 2"], "answer": "3"},
+    ]
+    val_examples = base_examples[:2]
+
+    # Reference: micro_batch_size=1
+    m_ref = _make_tiny_qwen3(seed=19)
+    train_latent.train_curriculum(
+        m_ref, smoke_tok, base_examples, val_examples, str(tmp_path / "ref_bs1"),
+        stages=(0, 1), epochs_per_stage=(1.0, 1.0), c_latent=2, grad_accum=4,
+        micro_batch_size=1, latent_mode="rms_match", loss_mode="mask_format",
+        eval_max_new=4, save_intermediate_stages=False, resume_stages=False, seed=7,
+    )
+
+    # Batched + injected OOM on batch size > 2 -> must auto-halve 4 -> 2, retry cleanly, 0 skipped_oom!
+    m_oom = _make_tiny_qwen3(seed=19)
+    orig_batch = train_latent.coconut_loss_batch
+    oom_triggers = {"count": 0}
+
+    def _flaky_batch(*args, **kwargs):
+        sub = args[2]
+        if len(sub) > 2:
+            oom_triggers["count"] += 1
+            raise torch.cuda.OutOfMemoryError("synthetic OOM at bs>2")
+        return orig_batch(*args, **kwargs)
+
+    monkeypatch.setattr(train_latent, "coconut_loss_batch", _flaky_batch)
+    summary_oom = train_latent.train_curriculum(
+        m_oom, smoke_tok, base_examples, val_examples, str(tmp_path / "oom_bs4"),
+        stages=(0, 1), epochs_per_stage=(1.0, 1.0), c_latent=2, grad_accum=4,
+        micro_batch_size=4, latent_mode="rms_match", loss_mode="mask_format",
+        eval_max_new=4, save_intermediate_stages=False, resume_stages=False, seed=7,
+    )
+    assert oom_triggers["count"] == 1  # triggered once, immediately halved to 2 for rest of run
+    assert summary_oom["skipped_oom"] == 0
+    for (n1, p1), (n2, p2) in zip(m_ref.named_parameters(), m_oom.named_parameters()):
+        max_diff = float((p1 - p2).abs().max().item())
+        assert max_diff < 1e-4, f"weight drift after OOM-halved micro-batching on {n1}: {max_diff}"
+
+    # Verify _eval_val_losses batched == unbatched
+    ev1 = train_latent._eval_val_losses(
+        m_ref, smoke_tok, base_examples, stage=1, c_latent=2,
+        latent_mode="rms_match", res_proj=None, loss_mode="mask_format",
+        answer_weight=4.0, tau=1.0, max_tokens=512, eval_batch_size=1,
+    )
+    ev4 = train_latent._eval_val_losses(
+        m_ref, smoke_tok, base_examples, stage=1, c_latent=2,
+        latent_mode="rms_match", res_proj=None, loss_mode="mask_format",
+        answer_weight=4.0, tau=1.0, max_tokens=512, eval_batch_size=4,
+    )
+    assert ev4["val_loss"] == pytest.approx(ev1["val_loss"], abs=1e-5)
+    assert ev4["val_loss_answer"] == pytest.approx(ev1["val_loss_answer"], abs=1e-5)

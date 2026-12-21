@@ -173,6 +173,128 @@ def _tokenize_target_spans(tok, ex_stage: dict) -> tuple[list[int], int, int, in
     return t_ids, r_end, f_end, a_end, stop_end
 
 
+def _prepare_stage_tokens(
+    tok,
+    ex_stage: dict,
+    *,
+    max_tokens: int,
+    skip_overlong: bool,
+):
+    """Tokenize one formatted curriculum example, applying max_tokens policy."""
+    p_ids = tok.encode(ex_stage["prefix"], add_special_tokens=False)
+    t_ids, r_end, f_end, a_end, stop_end = _tokenize_target_spans(tok, ex_stage)
+    n_latent = int(ex_stage["n_latent"])
+
+    if len(p_ids) + n_latent + len(t_ids) > max_tokens:
+        if skip_overlong:
+            return None
+        avail_t = max_tokens - len(p_ids) - n_latent
+        if avail_t < 1:
+            keep_p = max(1, max_tokens - n_latent - 1)
+            p_ids = p_ids[-keep_p:]
+            avail_t = 1
+        t_ids = t_ids[:avail_t]
+        r_end = min(r_end, len(t_ids))
+        f_end = min(f_end, len(t_ids))
+        a_end = min(a_end, len(t_ids))
+        stop_end = min(stop_end, len(t_ids))
+
+    return p_ids, t_ids, r_end, f_end, a_end, stop_end, n_latent
+
+
+def _pad_token_id(tok) -> int:
+    pad_id = getattr(tok, "pad_token_id", None)
+    if pad_id is None:
+        pad_id = getattr(tok, "eos_token_id", None)
+    return 0 if pad_id is None else int(pad_id)
+
+
+def _item_loss_and_metrics(
+    per_tok: torch.Tensor,
+    logits_fp32: torch.Tensor,
+    r_end: int,
+    f_end: int,
+    a_end: int,
+    stop_end: int,
+    *,
+    loss_mode: str,
+    answer_weight: float,
+    n_latent: int,
+    h_min: float,
+    h_max: float,
+    e_min: float,
+    e_max: float,
+    step0_e=None,
+) -> tuple[torch.Tensor, dict]:
+    """Compute per-item masked/upweighted loss and diagnostics from per-token CE."""
+    lt = int(per_tok.shape[0])
+    nonfinite_logits = int((~torch.isfinite(logits_fp32)).sum().item())
+
+    n_reason = r_end
+    n_fmt = max(0, f_end - r_end)
+    n_ans = max(0, a_end - f_end)
+    n_stop = max(0, stop_end - a_end)
+    n_trail = max(0, lt - stop_end)
+
+    loss_reasoning = float(per_tok[:r_end].detach().mean().item()) if n_reason > 0 else None
+    loss_format = float(per_tok[r_end:f_end].detach().mean().item()) if n_fmt > 0 else None
+    loss_answer = float(per_tok[f_end:a_end].detach().mean().item()) if n_ans > 0 else None
+    loss_stop = float(per_tok[a_end:stop_end].detach().mean().item()) if n_stop > 0 else None
+
+    if loss_mode == "standard":
+        loss = per_tok.mean()
+    elif loss_mode == "mask_format":
+        weights = torch.ones(lt, dtype=torch.float32, device=per_tok.device)
+        if f_end > r_end:
+            weights[r_end:f_end] = 0.0
+        if lt > stop_end:
+            weights[stop_end:] = 0.0  # trailing template \n after <|im_end|> (never generated)
+        w_sum = weights.sum()
+        if float(w_sum.detach().item()) > 0.0:
+            loss = (per_tok * weights).sum() / w_sum
+        else:
+            loss = per_tok.mean()
+    else:  # "upweight_ans"
+        weights = torch.ones(lt, dtype=torch.float32, device=per_tok.device)
+        if f_end > r_end:
+            weights[r_end:f_end] = 0.0
+        if n_ans > 0:
+            weights[f_end:a_end] = float(answer_weight)
+        # Keep <|im_end|> supervised at weight 1.0 (not 4x!), mask trailing \n at 0.0
+        if lt > stop_end:
+            weights[stop_end:] = 0.0
+        w_sum = weights.sum()
+        if float(w_sum.detach().item()) > 0.0:
+            loss = (per_tok * weights).sum() / w_sum
+        else:
+            loss = per_tok.mean()
+
+    if nonfinite_logits > 0 and torch.isfinite(loss):
+        loss = loss + torch.tensor(float("nan"), device=loss.device, dtype=loss.dtype)
+
+    loss_val = float(loss.detach().item()) if torch.isfinite(loss) else float("nan")
+    metrics = {
+        "loss_total": loss_val,
+        "loss_reasoning": loss_reasoning,
+        "loss_format": loss_format,
+        "loss_answer": loss_answer,
+        "loss_stop": loss_stop,
+        "n_reasoning_tokens": n_reason,
+        "n_format_tokens": n_fmt,
+        "n_answer_tokens": n_ans,
+        "n_stop_tokens": n_stop,
+        "n_trailing_tokens": n_trail,
+        "n_latent": n_latent,
+        "h_norm_min": h_min,
+        "h_norm_max": h_max,
+        "e_norm_min": e_min,
+        "e_norm_max": e_max,
+        "nonfinite_logits": nonfinite_logits,
+        "step0_e": step0_e,
+    }
+    return loss, metrics
+
+
 def coconut_loss(
     model,
     tok,
@@ -200,27 +322,14 @@ def coconut_loss(
     if loss_mode not in VALID_LOSS_MODES:
         raise ValueError(f"unknown loss_mode={loss_mode!r}; expected one of {VALID_LOSS_MODES}")
 
+    prep = _prepare_stage_tokens(tok, ex_stage, max_tokens=max_tokens, skip_overlong=skip_overlong)
+    if prep is None:
+        return (None, None) if return_metrics else None
+    p_ids, t_ids, r_end, f_end, a_end, stop_end, n_latent = prep
+
     dev = kv._device(model)
     E = kv._embed_weight(model)
     backbone = _get_backbone(model)
-
-    p_ids = tok.encode(ex_stage["prefix"], add_special_tokens=False)
-    t_ids, r_end, f_end, a_end, stop_end = _tokenize_target_spans(tok, ex_stage)
-    n_latent = int(ex_stage["n_latent"])
-
-    if len(p_ids) + n_latent + len(t_ids) > max_tokens:
-        if skip_overlong:
-            return (None, None) if return_metrics else None
-        avail_t = max_tokens - len(p_ids) - n_latent
-        if avail_t < 1:
-            keep_p = max(1, max_tokens - n_latent - 1)
-            p_ids = p_ids[-keep_p:]
-            avail_t = 1
-        t_ids = t_ids[:avail_t]
-        r_end = min(r_end, len(t_ids))
-        f_end = min(f_end, len(t_ids))
-        a_end = min(a_end, len(t_ids))
-        stop_end = min(stop_end, len(t_ids))
 
     prefix_ids = torch.tensor([p_ids], dtype=torch.long, device=dev)
     target_ids = torch.tensor([t_ids], dtype=torch.long, device=dev)
@@ -231,8 +340,8 @@ def coconut_loss(
     if eff_rms_e is None and latent_mode in ("rms_match", "res_proj") and n_latent > 0:
         eff_rms_e = kv._embed_rms(E)
 
-    h_norms: list[float] = []
-    e_norms: list[float] = []
+    h_norm_tensors: list[torch.Tensor] = []
+    e_norm_tensors: list[torch.Tensor] = []
     step0_e = None
 
     if backbone is not None:
@@ -248,7 +357,7 @@ def coconut_loss(
         cur_pos = lp
 
         for step_i in range(n_latent):
-            h_norms.append(float(h.detach().float().norm().item()))
+            h_norm_tensors.append(h.detach().float().norm())
             e = kv.project_latent(
                 h,
                 E,
@@ -260,7 +369,7 @@ def coconut_loss(
             if capture_step0_e and step_i == 0 and e.requires_grad:
                 e.retain_grad()
                 step0_e = e
-            e_norms.append(float(e.detach().float().norm().item()))
+            e_norm_tensors.append(e.detach().float().norm())
             out = backbone(
                 inputs_embeds=e,
                 past_key_values=past,
@@ -271,7 +380,7 @@ def coconut_loss(
             h = out.last_hidden_state[:, -1:, :]
             cur_pos += 1
         if n_latent > 0:
-            h_norms.append(float(h.detach().float().norm().item()))
+            h_norm_tensors.append(h.detach().float().norm())
 
         out_emb = model.get_output_embeddings()
         W_lm = kv._lm_head_weight(model)
@@ -280,12 +389,22 @@ def coconut_loss(
 
         # Note: never enable HF gradient_checkpointing here because Qwen3DecoderLayer
         # silently sets past_key_values=None when gradient_checkpointing is active.
-        target_out = model(
-            input_ids=target_ids,
-            past_key_values=past,
-            use_cache=False,
-            position_ids=torch.arange(cur_pos, cur_pos + lt, device=dev)[None],
-        )
+        if lt > 1:
+            target_out = backbone(
+                input_ids=target_ids[:, :-1],
+                past_key_values=past,
+                use_cache=False,
+                position_ids=torch.arange(cur_pos, cur_pos + lt - 1, device=dev)[None],
+            )
+            rest_logits = F.linear(
+                target_out.last_hidden_state.to(device=W_lm.device, dtype=W_lm.dtype),
+                W_lm,
+                b_lm,
+            )
+            all_logits = torch.cat([first_logit, rest_logits], dim=1)
+        else:
+            target_out = None
+            all_logits = first_logit
     else:
         out = model(
             input_ids=prefix_ids,
@@ -300,7 +419,7 @@ def coconut_loss(
         cur_pos = lp
 
         for step_i in range(n_latent):
-            h_norms.append(float(h.detach().float().norm().item()))
+            h_norm_tensors.append(h.detach().float().norm())
             e = kv.project_latent(
                 h,
                 E,
@@ -312,7 +431,7 @@ def coconut_loss(
             if capture_step0_e and step_i == 0 and e.requires_grad:
                 e.retain_grad()
                 step0_e = e
-            e_norms.append(float(e.detach().float().norm().item()))
+            e_norm_tensors.append(e.detach().float().norm())
             out = model(
                 inputs_embeds=e,
                 past_key_values=past,
@@ -327,7 +446,7 @@ def coconut_loss(
                 first_logit = out.logits[:, -1:, :]
             cur_pos += 1
         if n_latent > 0:
-            h_norms.append(float(h.detach().float().norm().item()))
+            h_norm_tensors.append(h.detach().float().norm())
 
         target_out = model(
             input_ids=target_ids,
@@ -335,79 +454,333 @@ def coconut_loss(
             use_cache=False,
             position_ids=torch.arange(cur_pos, cur_pos + lt, device=dev)[None],
         )
+        all_logits = torch.cat([first_logit, target_out.logits[:, :-1, :]], dim=1)
 
-    all_logits = torch.cat([first_logit, target_out.logits[:, :-1, :]], dim=1)
     logits_fp32 = all_logits[0].float()
-    tgt = target_ids[0]
-    nonfinite_logits = int((~torch.isfinite(logits_fp32)).sum().item())
+    per_tok = F.cross_entropy(logits_fp32, target_ids[0], reduction="none")
 
-    per_tok = F.cross_entropy(logits_fp32, tgt, reduction="none")
-    n_reason = r_end
-    n_fmt = max(0, f_end - r_end)
-    n_ans = max(0, a_end - f_end)
-    n_stop = max(0, stop_end - a_end)
-    n_trail = max(0, lt - stop_end)
+    if h_norm_tensors:
+        hs = torch.stack(h_norm_tensors)
+        h_min, h_max = float(hs.amin().item()), float(hs.amax().item())
+    else:
+        h_min, h_max = 0.0, 0.0
+    if e_norm_tensors:
+        es = torch.stack(e_norm_tensors)
+        e_min, e_max = float(es.amin().item()), float(es.amax().item())
+    else:
+        e_min, e_max = 0.0, 0.0
 
-    loss_reasoning = float(per_tok[:r_end].detach().mean().item()) if n_reason > 0 else None
-    loss_format = float(per_tok[r_end:f_end].detach().mean().item()) if n_fmt > 0 else None
-    loss_answer = float(per_tok[f_end:a_end].detach().mean().item()) if n_ans > 0 else None
-    loss_stop = float(per_tok[a_end:stop_end].detach().mean().item()) if n_stop > 0 else None
-
-    if loss_mode == "standard":
-        loss = per_tok.mean()
-    elif loss_mode == "mask_format":
-        labels = tgt.clone()
-        if f_end > r_end:
-            labels[r_end:f_end] = -100
-        if lt > stop_end:
-            labels[stop_end:] = -100  # trailing template \n after <|im_end|> (never generated)
-        if (labels != -100).any():
-            loss = F.cross_entropy(logits_fp32, labels, ignore_index=-100)
-        else:
-            loss = per_tok.mean()
-    else:  # "upweight_ans"
-        weights = torch.ones(lt, dtype=torch.float32, device=logits_fp32.device)
-        if f_end > r_end:
-            weights[r_end:f_end] = 0.0
-        if n_ans > 0:
-            weights[f_end:a_end] = float(answer_weight)
-        # Keep <|im_end|> supervised at weight 1.0 (not 4x!), mask trailing \n at 0.0
-        if lt > stop_end:
-            weights[stop_end:] = 0.0
-        w_sum = weights.sum()
-        if float(w_sum.detach().item()) > 0.0:
-            loss = (per_tok * weights).sum() / w_sum
-        else:
-            loss = per_tok.mean()
-
-    if nonfinite_logits > 0 and torch.isfinite(loss):
-        loss = loss + torch.tensor(float("nan"), device=loss.device, dtype=loss.dtype)
+    loss, metrics = _item_loss_and_metrics(
+        per_tok,
+        logits_fp32,
+        r_end,
+        f_end,
+        a_end,
+        stop_end,
+        loss_mode=loss_mode,
+        answer_weight=answer_weight,
+        n_latent=n_latent,
+        h_min=h_min,
+        h_max=h_max,
+        e_min=e_min,
+        e_max=e_max,
+        step0_e=step0_e,
+    )
 
     del past, out, target_out, all_logits, logits_fp32, per_tok
 
     if not return_metrics:
         return loss
-
-    metrics = {
-        "loss_total": float(loss.detach().item()) if torch.isfinite(loss) else float("nan"),
-        "loss_reasoning": loss_reasoning,
-        "loss_format": loss_format,
-        "loss_answer": loss_answer,
-        "loss_stop": loss_stop,
-        "n_reasoning_tokens": n_reason,
-        "n_format_tokens": n_fmt,
-        "n_answer_tokens": n_ans,
-        "n_stop_tokens": n_stop,
-        "n_trailing_tokens": n_trail,
-        "n_latent": n_latent,
-        "h_norm_min": min(h_norms) if h_norms else 0.0,
-        "h_norm_max": max(h_norms) if h_norms else 0.0,
-        "e_norm_min": min(e_norms) if e_norms else 0.0,
-        "e_norm_max": max(e_norms) if e_norms else 0.0,
-        "nonfinite_logits": nonfinite_logits,
-        "step0_e": step0_e,
-    }
     return loss, metrics
+
+
+def coconut_loss_batch(
+    model,
+    tok,
+    ex_stages: list[dict],
+    *,
+    latent_mode: str = "rms_match",
+    res_proj=None,
+    rms_e: float | None = None,
+    loss_mode: str = "standard",
+    answer_weight: float = 4.0,
+    tau: float = 1.0,
+    max_tokens: int = 512,
+    skip_overlong: bool = False,
+) -> tuple[torch.Tensor | None, list[dict], int]:
+    """Batched Coconut curriculum loss with exact per-item gradient parity to `coconut_loss`.
+
+    All items in `ex_stages` must share the same `n_latent`. Prefixes are left-padded so
+    every item's last real prefix token sits at index `-1`, with exact RoPE `position_ids`
+    (`0..lp_b-1`, then `lp_b..lp_b+n_latent-1`, then `lp_b+n_latent..`) and padding masked
+    out via `attention_mask`. Returns `(valid_loss_sum, per_item_metrics, n_overlong)`,
+    where `valid_loss_sum` is the sum of per-item mean losses over finite items only.
+    """
+    if latent_mode not in VALID_LATENT_MODES:
+        raise ValueError(f"unknown latent_mode={latent_mode!r}; expected one of {VALID_LATENT_MODES}")
+    if loss_mode not in VALID_LOSS_MODES:
+        raise ValueError(f"unknown loss_mode={loss_mode!r}; expected one of {VALID_LOSS_MODES}")
+
+    prepared = []
+    n_overlong = 0
+    for ex_stage in ex_stages:
+        prep = _prepare_stage_tokens(tok, ex_stage, max_tokens=max_tokens, skip_overlong=skip_overlong)
+        if prep is None:
+            n_overlong += 1
+        else:
+            prepared.append(prep)
+
+    if not prepared:
+        return None, [], n_overlong
+
+    n_latents = {p[6] for p in prepared}
+    if len(n_latents) != 1:
+        raise ValueError(f"coconut_loss_batch requires uniform n_latent per batch, got {sorted(n_latents)}")
+    n_latent = prepared[0][6]
+    B = len(prepared)
+
+    if B == 1:
+        # Zero-padding single-item fast path (keeps exact parity & avoids mask overhead)
+        loss, m = coconut_loss(
+            model,
+            tok,
+            ex_stages[0] if n_overlong == 0 else next(
+                ex for ex in ex_stages
+                if _prepare_stage_tokens(tok, ex, max_tokens=max_tokens, skip_overlong=skip_overlong) is not None
+            ),
+            latent_mode=latent_mode,
+            res_proj=res_proj,
+            rms_e=rms_e,
+            loss_mode=loss_mode,
+            answer_weight=answer_weight,
+            tau=tau,
+            max_tokens=max_tokens,
+            skip_overlong=skip_overlong,
+            return_metrics=True,
+        )
+        if loss is None:
+            return None, [], n_overlong
+        valid = bool(torch.isfinite(loss) and m["nonfinite_logits"] == 0)
+        m["valid"] = valid
+        return (loss if valid else None), [m], n_overlong
+
+    dev = kv._device(model)
+    E = kv._embed_weight(model)
+    backbone = _get_backbone(model)
+    pad_id = _pad_token_id(tok)
+
+    lp_list = [len(p[0]) for p in prepared]
+    lt_list = [len(p[1]) for p in prepared]
+    max_lp = max(lp_list)
+    max_lt = max(lt_list)
+    has_left_pad = any(lp != max_lp for lp in lp_list)
+    has_right_pad = any(lt != max_lt for lt in lt_list)
+
+    prefix_ids = torch.full((B, max_lp), pad_id, dtype=torch.long)
+    prefix_mask = torch.zeros((B, max_lp), dtype=torch.long)
+    prefix_pos = torch.zeros((B, max_lp), dtype=torch.long)
+    target_ids = torch.full((B, max_lt), pad_id, dtype=torch.long)
+    target_mask = torch.zeros((B, max_lt), dtype=torch.long)
+
+    for b, (p_ids, t_ids, *_rest) in enumerate(prepared):
+        lp = len(p_ids)
+        lt = len(t_ids)
+        pad_l = max_lp - lp
+        prefix_ids[b, pad_l:] = torch.tensor(p_ids, dtype=torch.long)
+        prefix_mask[b, pad_l:] = 1
+        prefix_pos[b, pad_l:] = torch.arange(lp, dtype=torch.long)
+        target_ids[b, :lt] = torch.tensor(t_ids, dtype=torch.long)
+        target_mask[b, :lt] = 1
+
+    prefix_ids = prefix_ids.to(dev, non_blocking=True)
+    prefix_mask = prefix_mask.to(dev, non_blocking=True)
+    prefix_pos = prefix_pos.to(dev, non_blocking=True)
+    target_ids = target_ids.to(dev, non_blocking=True)
+    target_mask = target_mask.to(dev, non_blocking=True)
+    lp_tensor = torch.tensor(lp_list, dtype=torch.long, device=dev)
+
+    eff_rms_e = rms_e
+    if eff_rms_e is None and latent_mode in ("rms_match", "res_proj") and n_latent > 0:
+        eff_rms_e = kv._embed_rms(E)
+
+    # Pre-build prefix+latent mask once (sliced in-place per step with zero allocations)
+    full_lat_mask = (
+        torch.cat([prefix_mask, torch.ones((B, n_latent), dtype=torch.long, device=dev)], dim=1)
+        if (has_left_pad or has_right_pad)
+        else None
+    )
+    step_pos_base = lp_tensor[:, None]
+
+    h_norm_tensors: list[torch.Tensor] = []
+    e_norm_tensors: list[torch.Tensor] = []
+
+    if backbone is not None:
+        out = backbone(
+            input_ids=prefix_ids,
+            attention_mask=(prefix_mask if has_left_pad else None),
+            position_ids=prefix_pos,
+            use_cache=True,
+        )
+        past = out.past_key_values
+        h = out.last_hidden_state[:, -1:, :]
+
+        for step_i in range(n_latent):
+            h_norm_tensors.append(h.detach().float().norm(dim=-1).squeeze(-1))
+            e = kv.project_latent(
+                h,
+                E,
+                mode=latent_mode,
+                rms_e=eff_rms_e,
+                tau=tau,
+                res_proj=res_proj,
+            )
+            e_norm_tensors.append(e.detach().float().norm(dim=-1).squeeze(-1))
+            out = backbone(
+                inputs_embeds=e,
+                past_key_values=past,
+                attention_mask=(full_lat_mask[:, : max_lp + step_i + 1] if has_left_pad else None),
+                position_ids=step_pos_base + step_i,
+                use_cache=True,
+            )
+            past = out.past_key_values
+            h = out.last_hidden_state[:, -1:, :]
+        if n_latent > 0:
+            h_norm_tensors.append(h.detach().float().norm(dim=-1).squeeze(-1))
+
+        out_emb = model.get_output_embeddings()
+        W_lm = kv._lm_head_weight(model)
+        b_lm = getattr(out_emb, "bias", None) if out_emb is not None else None
+        first_logit = F.linear(h.to(device=W_lm.device, dtype=W_lm.dtype), W_lm, b_lm)
+
+        if max_lt > 1:
+            tgt_in = target_ids[:, :-1]
+            tgt_pos = (lp_tensor + n_latent)[:, None] + torch.arange(max_lt - 1, device=dev)[None, :]
+            tgt_attn_mask = (
+                torch.cat([full_lat_mask, target_mask[:, :-1]], dim=1)
+                if (has_left_pad or has_right_pad)
+                else None
+            )
+            target_out = backbone(
+                input_ids=tgt_in,
+                past_key_values=past,
+                attention_mask=tgt_attn_mask,
+                position_ids=tgt_pos,
+                use_cache=False,
+            )
+            rest_logits = F.linear(
+                target_out.last_hidden_state.to(device=W_lm.device, dtype=W_lm.dtype),
+                W_lm,
+                b_lm,
+            )
+            all_logits = torch.cat([first_logit, rest_logits], dim=1)
+        else:
+            target_out = None
+            all_logits = first_logit
+    else:
+        out = model(
+            input_ids=prefix_ids,
+            attention_mask=(prefix_mask if has_left_pad else None),
+            position_ids=prefix_pos,
+            use_cache=True,
+            output_hidden_states=True,
+            logits_to_keep=1,
+        )
+        past = out.past_key_values
+        h = out.hidden_states[-1][:, -1:, :]
+        first_logit = out.logits[:, -1:, :]
+
+        for step_i in range(n_latent):
+            h_norm_tensors.append(h.detach().float().norm(dim=-1).squeeze(-1))
+            e = kv.project_latent(
+                h,
+                E,
+                mode=latent_mode,
+                rms_e=eff_rms_e,
+                tau=tau,
+                res_proj=res_proj,
+            )
+            e_norm_tensors.append(e.detach().float().norm(dim=-1).squeeze(-1))
+            out = model(
+                inputs_embeds=e,
+                past_key_values=past,
+                attention_mask=(full_lat_mask[:, : max_lp + step_i + 1] if has_left_pad else None),
+                position_ids=step_pos_base + step_i,
+                use_cache=True,
+                output_hidden_states=True,
+                logits_to_keep=1,
+            )
+            past = out.past_key_values
+            h = out.hidden_states[-1][:, -1:, :]
+            if step_i == n_latent - 1:
+                first_logit = out.logits[:, -1:, :]
+        if n_latent > 0:
+            h_norm_tensors.append(h.detach().float().norm(dim=-1).squeeze(-1))
+
+        tgt_pos = (lp_tensor + n_latent)[:, None] + torch.arange(max_lt, device=dev)[None, :]
+        tgt_attn_mask = (
+            torch.cat([full_lat_mask, target_mask], dim=1)
+            if (has_left_pad or has_right_pad)
+            else None
+        )
+        target_out = model(
+            input_ids=target_ids,
+            past_key_values=past,
+            attention_mask=tgt_attn_mask,
+            position_ids=tgt_pos,
+            use_cache=False,
+        )
+        all_logits = torch.cat([first_logit, target_out.logits[:, :-1, :]], dim=1)
+
+    logits_fp32 = all_logits.float()
+    per_tok_all = F.cross_entropy(
+        logits_fp32.reshape(-1, logits_fp32.shape[-1]),
+        target_ids.reshape(-1),
+        reduction="none",
+    ).reshape(B, max_lt)
+
+    if h_norm_tensors:
+        hs = torch.stack(h_norm_tensors, dim=0)  # [n_latent+1, B]
+        h_mins = hs.amin(dim=0).tolist()
+        h_maxs = hs.amax(dim=0).tolist()
+    else:
+        h_mins = [0.0] * B
+        h_maxs = [0.0] * B
+    if e_norm_tensors:
+        es = torch.stack(e_norm_tensors, dim=0)  # [n_latent, B]
+        e_mins = es.amin(dim=0).tolist()
+        e_maxs = es.amax(dim=0).tolist()
+    else:
+        e_mins = [0.0] * B
+        e_maxs = [0.0] * B
+
+    valid_losses: list[torch.Tensor] = []
+    metrics_list: list[dict] = []
+    for b, (_p_ids, t_ids, r_end, f_end, a_end, stop_end, _nl) in enumerate(prepared):
+        lt = len(t_ids)
+        loss_b, m_b = _item_loss_and_metrics(
+            per_tok_all[b, :lt],
+            logits_fp32[b, :lt],
+            r_end,
+            f_end,
+            a_end,
+            stop_end,
+            loss_mode=loss_mode,
+            answer_weight=answer_weight,
+            n_latent=n_latent,
+            h_min=float(h_mins[b]),
+            h_max=float(h_maxs[b]),
+            e_min=float(e_mins[b]),
+            e_max=float(e_maxs[b]),
+        )
+        valid_b = bool(torch.isfinite(loss_b) and m_b["nonfinite_logits"] == 0)
+        m_b["valid"] = valid_b
+        metrics_list.append(m_b)
+        if valid_b:
+            valid_losses.append(loss_b)
+
+    del past, out, target_out, all_logits, logits_fp32, per_tok_all
+    total_valid_loss = torch.stack(valid_losses).sum() if valid_losses else None
+    return total_valid_loss, metrics_list, n_overlong
 
 
 def check_first_latent_step_grad(
@@ -746,6 +1119,34 @@ def _make_stage_optimizer_and_scheduler(
     return optimizer, scheduler
 
 
+def _resolve_micro_batch_size(micro_batch_size: int | str, grad_accum: int, dev: torch.device) -> int:
+    """Choose micro-batch size cleanly by GPU VRAM (never exceeds grad_accum; CPU stays 1)."""
+    cap = max(1, int(grad_accum))
+    if isinstance(micro_batch_size, bool):
+        return cap if micro_batch_size else 1
+    if isinstance(micro_batch_size, int):
+        return max(1, min(int(micro_batch_size), cap))
+    s = str(micro_batch_size).strip().lower()
+    if s != "auto":
+        return max(1, min(int(s), cap))
+    if torch.cuda.is_available() and dev.type == "cuda":
+        props = torch.cuda.get_device_properties(dev)
+        vram_gb = float(getattr(props, "total_memory", 0)) / (1024 ** 3)
+        if vram_gb >= 20.0:
+            return min(cap, 8)
+        if vram_gb >= 12.0:
+            return min(cap, 4)
+    return 1
+
+
+def _group_by_n_latent(ex_stages: list[dict]) -> list[list[dict]]:
+    groups: dict[int, list[dict]] = {}
+    for ex_s in ex_stages:
+        nl = int(ex_s["n_latent"])
+        groups.setdefault(nl, []).append(ex_s)
+    return list(groups.values())
+
+
 def _eval_val_losses(
     model,
     tok,
@@ -764,8 +1165,9 @@ def _eval_val_losses(
     final_all_latent: bool = False,
     fixed_n_latent: int | None = None,
     amp_dtype: torch.dtype | None = None,
+    eval_batch_size: int | str = "auto",
 ) -> dict:
-    """Compute validation total, reasoning, and pure-answer CE losses separately."""
+    """Compute validation total, reasoning, and pure-answer CE losses separately (batched on CUDA)."""
     if not val_examples:
         return {
             "val_loss": None,
@@ -782,6 +1184,7 @@ def _eval_val_losses(
     dev = kv._device(model)
     use_amp = amp_dtype in (torch.float16, torch.bfloat16) and torch.cuda.is_available() and dev.type == "cuda"
     amp_ctx = (lambda: torch.amp.autocast("cuda", dtype=amp_dtype)) if use_amp else contextlib.nullcontext
+    bs = _resolve_micro_batch_size(eval_batch_size, 8, dev)
 
     tot_sum = 0.0
     tot_n = 0
@@ -793,44 +1196,64 @@ def _eval_val_losses(
     E = kv._embed_weight(model)
     rms_e = kv._embed_rms(E) if latent_mode in ("rms_match", "res_proj") else None
 
+    formatted = [
+        latent_data.format_stage_example(
+            ex,
+            stage=stage,
+            c_latent=c_latent,
+            direct_no_cot=direct_no_cot,
+            variable_c=variable_c,
+            final_all_latent=final_all_latent,
+            fixed_n_latent=fixed_n_latent,
+        )
+        for ex in val_examples
+    ]
+
     try:
         with torch.no_grad():
-            for ex in val_examples:
-                ex_stage = latent_data.format_stage_example(
-                    ex,
-                    stage=stage,
-                    c_latent=c_latent,
-                    direct_no_cot=direct_no_cot,
-                    variable_c=variable_c,
-                    final_all_latent=final_all_latent,
-                    fixed_n_latent=fixed_n_latent,
-                )
-                with amp_ctx():
-                    loss, m = coconut_loss(
-                        model,
-                        tok,
-                        ex_stage,
-                        latent_mode=latent_mode,
-                        res_proj=res_proj,
-                        rms_e=rms_e,
-                        loss_mode=loss_mode,
-                        answer_weight=answer_weight,
-                        tau=tau,
-                        max_tokens=max_tokens,
-                        return_metrics=True,
-                    )
-                if not torch.isfinite(loss) or m["nonfinite_logits"] > 0:
-                    nonfinite += 1
-                else:
-                    tot_sum += float(loss.detach().item())
-                    tot_n += 1
-                    if m["loss_reasoning"] is not None and math.isfinite(m["loss_reasoning"]):
-                        rea_sum += m["loss_reasoning"]
-                        rea_n += 1
-                    if m["loss_answer"] is not None and math.isfinite(m["loss_answer"]):
-                        ans_sum += m["loss_answer"]
-                        ans_n += 1
-                del loss
+            for grp in _group_by_n_latent(formatted):
+                pos = 0
+                while pos < len(grp):
+                    cur_bs = min(bs, len(grp) - pos)
+                    sub = grp[pos : pos + cur_bs]
+                    try:
+                        with amp_ctx():
+                            loss_sum, m_list, _ = coconut_loss_batch(
+                                model,
+                                tok,
+                                sub,
+                                latent_mode=latent_mode,
+                                res_proj=res_proj,
+                                rms_e=rms_e,
+                                loss_mode=loss_mode,
+                                answer_weight=answer_weight,
+                                tau=tau,
+                                max_tokens=max_tokens,
+                                skip_overlong=False,
+                            )
+                        del loss_sum
+                        for m in m_list:
+                            if not m["valid"]:
+                                nonfinite += 1
+                            else:
+                                tot_sum += m["loss_total"]
+                                tot_n += 1
+                                if m["loss_reasoning"] is not None and math.isfinite(m["loss_reasoning"]):
+                                    rea_sum += m["loss_reasoning"]
+                                    rea_n += 1
+                                if m["loss_answer"] is not None and math.isfinite(m["loss_answer"]):
+                                    ans_sum += m["loss_answer"]
+                                    ans_n += 1
+                        pos += cur_bs
+                    except torch.cuda.OutOfMemoryError:
+                        gc.collect()
+                        if torch.cuda.is_available():
+                            torch.cuda.empty_cache()
+                        if cur_bs > 1:
+                            bs = max(1, cur_bs // 2)
+                        else:
+                            nonfinite += 1
+                            pos += 1
     finally:
         if was_training:
             model.train()
@@ -1241,6 +1664,7 @@ def train_curriculum(
     lr: float = 1e-4,
     weight_decay: float = 0.01,
     grad_accum: int = 8,
+    micro_batch_size: int | str = "auto",
     tau: float = 1.0,
     max_tokens: int = 512,
     epochs_per_stage=None,
@@ -1438,6 +1862,12 @@ def train_curriculum(
 
     t_start = time.perf_counter()
     dtype_str = _model_dtype_str(model)
+    active_micro_batch = _resolve_micro_batch_size(micro_batch_size, grad_accum, dev)
+    if active_micro_batch > 1:
+        print(
+            f"[train_curriculum] micro_batch_size={active_micro_batch} (effective batch={grad_accum})",
+            flush=True,
+        )
 
     def _amp_ctx():
         if use_cuda_amp:
@@ -1597,12 +2027,6 @@ def train_curriculum(
             for ep_opt_idx in range(ep_n_opt):
                 chunk = ep_items[ep_opt_idx * grad_accum : (ep_opt_idx + 1) * grad_accum]
                 k_len = len(chunk)
-                chunk_loss_sum = 0.0
-                chunk_rea_sum = 0.0
-                chunk_rea_n = 0
-                chunk_ans_sum = 0.0
-                chunk_ans_n = 0
-                chunk_h_mins, chunk_h_maxs, chunk_e_mins, chunk_e_maxs = [], [], [], []
 
                 E = kv._embed_weight(model)
                 step_rms_e = (
@@ -1611,7 +2035,8 @@ def train_curriculum(
                     else None
                 )
 
-                valid_micro = 0
+                # Format all items in the chunk deterministically before grouping by n_latent
+                chunk_formatted: list[dict] = []
                 for ex in chunk:
                     is_replay = (
                         not direct_no_cot
@@ -1628,82 +2053,130 @@ def train_curriculum(
                         ex_final_all = use_fixed_final
                         ex_fixed_n = fixed_n
 
-                    ex_stage = latent_data.format_stage_example(
-                        ex,
-                        stage=ex_s,
-                        c_latent=c_latent,
-                        direct_no_cot=direct_no_cot,
-                        variable_c=variable_c,
-                        final_all_latent=ex_final_all,
-                        fixed_n_latent=ex_fixed_n,
-                    )
-                    try:
-                        with _amp_ctx():
-                            loss, m = coconut_loss(
-                                model,
-                                tok,
-                                ex_stage,
-                                latent_mode=latent_mode,
-                                res_proj=res_proj,
-                                rms_e=step_rms_e,
-                                loss_mode=loss_mode,
-                                answer_weight=answer_weight,
-                                tau=tau,
-                                max_tokens=max_tokens,
-                                skip_overlong=True,
-                                return_metrics=True,
-                            )
-                        if loss is None:
-                            skipped_overlong += 1
-                            continue
-                        total_nonfinite_logits += int(m["nonfinite_logits"])
-                        if not torch.isfinite(loss) or m["nonfinite_logits"] > 0:
-                            skipped_nonfinite += 1
-                            print(
-                                f"[stage {s} | step {stage_opt_done + 1}] WARNING: non-finite loss/logits "
-                                f"(nonfinite_logits={m['nonfinite_logits']}, total skipped_nonfinite={skipped_nonfinite})",
-                                flush=True,
-                            )
-                            del loss
-                            continue
-
-                        chunk_loss_sum += float(loss.detach().item())
-                        if m["loss_reasoning"] is not None and math.isfinite(m["loss_reasoning"]):
-                            chunk_rea_sum += m["loss_reasoning"]
-                            chunk_rea_n += 1
-                        if m["loss_answer"] is not None and math.isfinite(m["loss_answer"]):
-                            chunk_ans_sum += m["loss_answer"]
-                            chunk_ans_n += 1
-                        if m["n_latent"] > 0:
-                            chunk_h_mins.append(m["h_norm_min"])
-                            chunk_h_maxs.append(m["h_norm_max"])
-                            chunk_e_mins.append(m["e_norm_min"])
-                            chunk_e_maxs.append(m["e_norm_max"])
-
-                        valid_micro += 1
-                        scaled_loss = loss / float(k_len)
-                        if scaler is not None:
-                            scaler.scale(scaled_loss).backward()
-                        else:
-                            scaled_loss.backward()
-                        del loss, scaled_loss
-                    except torch.cuda.OutOfMemoryError:
-                        skipped_oom += 1
-                        stage_oom_skips += 1
-                        print(
-                            f"[stage {s} | step {stage_opt_done + 1}] WARNING: CUDA OOM on micro-step "
-                            f"(stage_oom={stage_oom_skips}/{max_oom_skips_per_stage}, total={skipped_oom}), clearing cache",
-                            flush=True,
+                    chunk_formatted.append(
+                        latent_data.format_stage_example(
+                            ex,
+                            stage=ex_s,
+                            c_latent=c_latent,
+                            direct_no_cot=direct_no_cot,
+                            variable_c=variable_c,
+                            final_all_latent=ex_final_all,
+                            fixed_n_latent=ex_fixed_n,
                         )
-                        gc.collect()
-                        if torch.cuda.is_available():
-                            torch.cuda.empty_cache()
-                        if stage_oom_skips > max_oom_skips_per_stage:
-                            raise RuntimeError(
-                                f"Aborting stage {s}: exceeded max_oom_skips_per_stage={max_oom_skips_per_stage}. "
-                                "Reduce max_tokens or enable 8-bit AdamW."
-                            )
-                        continue
+                    )
+
+                grouped_chunks = (
+                    _group_by_n_latent(chunk_formatted)
+                    if active_micro_batch > 1
+                    else [[ex_f] for ex_f in chunk_formatted]
+                )
+
+                while True:
+                    chunk_loss_sum = 0.0
+                    chunk_rea_sum = 0.0
+                    chunk_rea_n = 0
+                    chunk_ans_sum = 0.0
+                    chunk_ans_n = 0
+                    chunk_h_mins, chunk_h_maxs, chunk_e_mins, chunk_e_maxs = [], [], [], []
+                    chunk_overlong = 0
+                    chunk_nonfinite = 0
+                    chunk_nf_logits = 0
+                    valid_micro = 0
+                    retry_smaller = False
+
+                    for grp in grouped_chunks:
+                        g_pos = 0
+                        while g_pos < len(grp):
+                            cur_bs = min(active_micro_batch, len(grp) - g_pos)
+                            sub = grp[g_pos : g_pos + cur_bs]
+                            try:
+                                with _amp_ctx():
+                                    loss_sum, m_list, n_ov = coconut_loss_batch(
+                                        model,
+                                        tok,
+                                        sub,
+                                        latent_mode=latent_mode,
+                                        res_proj=res_proj,
+                                        rms_e=step_rms_e,
+                                        loss_mode=loss_mode,
+                                        answer_weight=answer_weight,
+                                        tau=tau,
+                                        max_tokens=max_tokens,
+                                        skip_overlong=True,
+                                    )
+                                chunk_overlong += n_ov
+                                for m in m_list:
+                                    chunk_nf_logits += int(m["nonfinite_logits"])
+                                    if not m["valid"]:
+                                        chunk_nonfinite += 1
+                                        print(
+                                            f"[stage {s} | step {stage_opt_done + 1}] WARNING: non-finite loss/logits "
+                                            f"(nonfinite_logits={m['nonfinite_logits']}, total skipped_nonfinite={skipped_nonfinite + chunk_nonfinite})",
+                                            flush=True,
+                                        )
+                                        continue
+                                    chunk_loss_sum += m["loss_total"]
+                                    if m["loss_reasoning"] is not None and math.isfinite(m["loss_reasoning"]):
+                                        chunk_rea_sum += m["loss_reasoning"]
+                                        chunk_rea_n += 1
+                                    if m["loss_answer"] is not None and math.isfinite(m["loss_answer"]):
+                                        chunk_ans_sum += m["loss_answer"]
+                                        chunk_ans_n += 1
+                                    if m["n_latent"] > 0:
+                                        chunk_h_mins.append(m["h_norm_min"])
+                                        chunk_h_maxs.append(m["h_norm_max"])
+                                        chunk_e_mins.append(m["e_norm_min"])
+                                        chunk_e_maxs.append(m["e_norm_max"])
+                                    valid_micro += 1
+
+                                if loss_sum is not None:
+                                    scaled_loss = loss_sum / float(k_len)
+                                    if scaler is not None:
+                                        scaler.scale(scaled_loss).backward()
+                                    else:
+                                        scaled_loss.backward()
+                                    del loss_sum, scaled_loss
+                                g_pos += cur_bs
+                            except torch.cuda.OutOfMemoryError:
+                                gc.collect()
+                                if torch.cuda.is_available():
+                                    torch.cuda.empty_cache()
+                                if active_micro_batch > 1:
+                                    prev_bs = active_micro_batch
+                                    active_micro_batch = max(1, active_micro_batch // 2)
+                                    optimizer.zero_grad(set_to_none=True)
+                                    print(
+                                        f"[stage {s} | step {stage_opt_done + 1}] WARNING: CUDA OOM at micro_batch={prev_bs} "
+                                        f"-> reducing micro_batch_size to {active_micro_batch} and retrying step cleanly",
+                                        flush=True,
+                                    )
+                                    grouped_chunks = (
+                                        _group_by_n_latent(chunk_formatted)
+                                        if active_micro_batch > 1
+                                        else [[ex_f] for ex_f in chunk_formatted]
+                                    )
+                                    retry_smaller = True
+                                    break
+                                skipped_oom += 1
+                                stage_oom_skips += 1
+                                print(
+                                    f"[stage {s} | step {stage_opt_done + 1}] WARNING: CUDA OOM on micro-step "
+                                    f"(stage_oom={stage_oom_skips}/{max_oom_skips_per_stage}, total={skipped_oom}), clearing cache",
+                                    flush=True,
+                                )
+                                if stage_oom_skips > max_oom_skips_per_stage:
+                                    raise RuntimeError(
+                                        f"Aborting stage {s}: exceeded max_oom_skips_per_stage={max_oom_skips_per_stage}. "
+                                        "Reduce max_tokens or enable 8-bit AdamW."
+                                    )
+                                g_pos += cur_bs
+                        if retry_smaller:
+                            break
+                    if not retry_smaller:
+                        skipped_overlong += chunk_overlong
+                        skipped_nonfinite += chunk_nonfinite
+                        total_nonfinite_logits += chunk_nf_logits
+                        break
 
                 if scaler is not None and valid_micro > 0:
                     scaler.unscale_(optimizer)
