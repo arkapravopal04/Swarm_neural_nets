@@ -5,6 +5,7 @@ A's whole memory), and last / writer / reader cuts of A's memory. Run 2's arms
 (default_arms): reader cuts with and without neighbour pooling, at 128 and 256.
 See README.md, "Value test" and "Run 1 → run 2".
 """
+import hashlib
 import json
 import os
 import random
@@ -125,6 +126,50 @@ def default_arms():
             m("reader_256_p2", "reader", 256, 2), m("last_256", "last", 256)]
 
 
+def obf_arms():
+    """Track B: Exact paper Orthogonal BackFill (OBF, span_energy=1.0) vs matched drop selectors.
+
+    On Qwen3-4B (head_dim=128), exact OBF Eqs. (2)-(7) has a non-empty orthogonal complement
+    strictly when budget B < 128 (96, 64, 32 orth dims at B=32, 64, 96). At B=128, exact OBF's
+    retained span fills R^128, so we compare selector granularities (reader_128, l_drop_128,
+    h_drop_128) cleanly without attributing selector gains to OBF backfill.
+    Pooling is strictly OFF and SINKS=4 are always kept untouched.
+    """
+    r_arm = lambda name, n: dict(name=name, kind="mem", sel="reader", n=n, restamp=True, pool=0)
+    o_arm = lambda name, n, gran, rank: dict(
+        name=name, kind="mem", sel="obf", n=n, restamp=True, pool=0,
+        granularity=gran, pca_rank=rank, span_energy=1.0,
+    )
+    return [
+        dict(name="mem_full", kind="mem", sel=None),
+        # 32-slot budget (paper default, 96 orth dims)
+        r_arm("reader_32", 32),
+        o_arm("g_obf_32", 32, "global", 4),
+        o_arm("l_drop_32", 32, "layer", 0),
+        o_arm("l_obf_32", 32, "layer", 4),
+        o_arm("h_drop_32", 32, "head", 0),
+        o_arm("h_obf_32", 32, "head", 2),
+        # 64-slot budget (paper max sweep, 64 orth dims)
+        r_arm("reader_64", 64),
+        o_arm("g_obf_64", 64, "global", 4),
+        o_arm("l_drop_64", 64, "layer", 0),
+        o_arm("l_obf_64", 64, "layer", 4),
+        o_arm("h_drop_64", 64, "head", 0),
+        o_arm("h_obf_64", 64, "head", 2),
+        # 96-slot budget (exact OBF, 32 orth dims)
+        r_arm("reader_96", 96),
+        o_arm("g_obf_96", 96, "global", 4),
+        o_arm("l_drop_96", 96, "layer", 0),
+        o_arm("l_obf_96", 96, "layer", 4),
+        o_arm("h_drop_96", 96, "head", 0),
+        o_arm("h_obf_96", 96, "head", 2),
+        # 128-slot budget (selector granularity vs r26 reader_128=0.67; no fake OBF at B>=d)
+        r_arm("reader_128", 128),
+        o_arm("l_drop_128", 128, "layer", 0),
+        o_arm("h_drop_128", 128, "head", 0),
+    ]
+
+
 A_HEAD = "<|im_start|>user\nWork through the calculations for this design review.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
 NUM = re.compile(r"-?\d[\d,]*(?:\.\d+)?|-?\.\d+")
 
@@ -147,6 +192,37 @@ def is_correct(reply, value):
 
 # ---------------------------------------------------------------- the run
 
+def _value_stamp(model, arms, pairs):
+    p_param = next(model.parameters())
+    cfg = getattr(model, "config", None)
+    pair_hash = hashlib.sha256(
+        json.dumps([(p["id"], p["value"]) for p in pairs], sort_keys=True).encode("utf-8")
+    ).hexdigest()[:12]
+    return {
+        "model_name": str(getattr(cfg, "_name_or_path", type(model).__name__)),
+        "hidden_size": int(getattr(cfg, "hidden_size", 0)),
+        "head_dim": int(getattr(cfg, "head_dim", 0)),
+        "dtype": str(p_param.dtype),
+        "n_pairs": len(pairs),
+        "pair_hash": pair_hash,
+        "arms": arms,
+    }
+
+
+def _check_value_stamp(out_dir, stamp, resuming: bool):
+    stamp_path = os.path.join(out_dir, "value_stamp.json")
+    if os.path.isfile(stamp_path):
+        with open(stamp_path, encoding="utf-8") as f:
+            old = json.load(f)
+        if resuming and old != stamp:
+            raise RuntimeError(
+                f"{out_dir} holds value_test rows from a different config/dtype/model; "
+                "use a fresh out_dir instead of mixing stale rows."
+            )
+    with open(stamp_path, "w", encoding="utf-8") as f:
+        json.dump(stamp, f, indent=2, sort_keys=True)
+
+
 def run_value_test(model, tok, out_dir, arms=None, pairs=None):
     import torch
     import kv
@@ -162,6 +238,7 @@ def run_value_test(model, tok, out_dir, arms=None, pairs=None):
     if os.path.exists(path):
         with open(path, encoding="utf-8") as f:
             rows = [json.loads(line) for line in f if line.strip()]
+    _check_value_stamp(out_dir, _value_stamp(model, arms, pairs), resuming=bool(rows))
     done = {(r["id"], r["arm"]) for r in rows}
     ctx = model.disable_adapter() if hasattr(model, "disable_adapter") else nullcontext()
 
@@ -170,10 +247,12 @@ def run_value_test(model, tok, out_dir, arms=None, pairs=None):
             todo = [a for a in arms if (p["id"], a["name"]) not in done]
             if not todo:
                 continue
-            a_mem = writer = reader = None
+            a_mem = writer = reader = reader_head = None
             b_mem_ids = enc(b_turn(p["question"]))
             for arm in todo:
                 t0 = time.time()
+                compress_s = 0.0
+                obf_st = None
                 if arm["kind"] == "text":
                     notes = p["a_text"][-400:] if arm["name"] == "note400" else p["a_text"]
                     ids = enc(b_turn("Notes from earlier:\n" + notes + "\n\n" + p["question"]))
@@ -186,25 +265,59 @@ def run_value_test(model, tok, out_dir, arms=None, pairs=None):
                     mem = a_mem
                     if arm["sel"] is not None:
                         lo = kv.SINKS
-                        if arm["sel"] == "last":
+                        if arm["sel"] == "obf":
+                            if reader_head is None:
+                                reader, reader_head = kv.reader_scores_detailed(model, a_mem, b_mem_ids)
+                            tc0 = time.perf_counter()
+                            mem, obf_st = kv.keep_obf(
+                                a_mem,
+                                reader_head,
+                                arm["n"],
+                                model=model,
+                                lo=lo,
+                                granularity=arm.get("granularity", "layer"),
+                                pca_rank=arm.get("pca_rank"),
+                                restamp_slots=arm.get("restamp", True),
+                                svd_method=arm.get("svd_method", "gram_eigh"),
+                                span_energy=arm.get("span_energy", 1.0),
+                                return_stats=True,
+                            )
+                            compress_s = time.perf_counter() - tc0
+                        elif arm["sel"] == "last":
+                            tc0 = time.perf_counter()
                             idx = kv.pick_last(a_mem, arm["n"], lo=lo)
+                            mem = kv.keep(a_mem, idx)
+                            if arm["restamp"]:
+                                mem = kv.restamp(model, mem, start=0)
+                            compress_s = time.perf_counter() - tc0
                         else:
                             if arm["sel"] == "reader" and reader is None:
-                                reader = kv.reader_scores(model, a_mem, b_mem_ids)
+                                reader, reader_head = kv.reader_scores_detailed(model, a_mem, b_mem_ids)
+                            tc0 = time.perf_counter()
                             s = writer if arm["sel"] == "writer" else reader
                             idx = kv.pick_top(s, arm["n"], lo=lo, pool=arm.get("pool", 0))
-                        mem = kv.keep(a_mem, idx)
-                        if arm["restamp"]:
-                            mem = kv.restamp(model, mem, start=0)
+                            mem = kv.keep(a_mem, idx)
+                            if arm["restamp"]:
+                                mem = kv.restamp(model, mem, start=0)
+                            compress_s = time.perf_counter() - tc0
                     kept, a_slots = mem.slots, a_mem.slots
                     new, _ = kv.decode(model, mem, b_mem_ids, 16, stop)
+                    if mem is not a_mem:
+                        del mem
                 reply = tok.decode(new, skip_special_tokens=True)
                 row = dict(id=p["id"], arm=arm["name"], name=p["name"], placement=p["placement"],
                            value=p["value"], reply=reply, correct=is_correct(reply, p["value"]),
-                           kept_slots=kept, a_slots=a_slots, seconds=round(time.time() - t0, 3))
+                           kept_slots=kept, a_slots=a_slots,
+                           compress_seconds=round(compress_s, 4),
+                           applied_heads=(obf_st["applied_heads"] if obf_st else 0),
+                           mean_ivn=(round(obf_st["mean_ivn"], 4) if obf_st else 0.0),
+                           seconds=round(time.time() - t0, 3))
                 out.write(json.dumps(row) + "\n")
                 out.flush()
                 rows.append(row)
+            del a_mem, writer, reader, reader_head, b_mem_ids
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
 
     return summarize(rows, arms, pairs)
 
@@ -214,7 +327,7 @@ def summarize(rows, arms, pairs):
     if arms is None:  # every arm present in the rows, in first-seen order
         arms = [dict(name=a) for a in dict.fromkeys(r["arm"] for r in rows)]
     summary = {}
-    print(f"{'arm':<16}{'all':>7}{'early':>7}{'middle':>8}{'late':>7}{'kept':>8}{'n':>5}")
+    print(f"{'arm':<16}{'all':>7}{'early':>7}{'middle':>8}{'late':>7}{'kept':>8}{'comp_ms':>9}{'n':>5}")
     for arm in arms:
         rs = [r for r in rows if r["arm"] == arm["name"] and r["id"] in ids]
         if not rs:
@@ -223,9 +336,16 @@ def summarize(rows, arms, pairs):
         by = {pl: acc([r for r in rs if r["placement"] == pl]) for pl in PLACEMENTS}
         ks = [r["kept_slots"] for r in rs if r["kept_slots"] is not None]
         kept = sum(ks) / len(ks) if ks else None
-        summary[arm["name"]] = dict(acc=acc(rs), **by, kept=kept, n=len(rs))
+        cs = [r["compress_seconds"] * 1000.0 for r in rs if r.get("compress_seconds") is not None]
+        comp_ms = (sum(cs) / len(cs)) if cs else None
+        summary[arm["name"]] = dict(
+            acc=acc(rs), **by, kept=kept,
+            compress_ms=(round(comp_ms, 2) if comp_ms is not None else None),
+            n=len(rs),
+        )
         print(f"{arm['name']:<16}{acc(rs):>7.2f}{by['early']:>7.2f}{by['middle']:>8.2f}{by['late']:>7.2f}"
-              f"{(f'{kept:.0f}' if kept is not None else '-'):>8}{len(rs):>5}")
+              f"{(f'{kept:.0f}' if kept is not None else '-'):>8}"
+              f"{(f'{comp_ms:.1f}' if comp_ms is not None else '-'):>9}{len(rs):>5}")
     return summary
 
 

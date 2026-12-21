@@ -292,6 +292,8 @@ def _stamp_value(key, raw):
     v = v.lower()
     if key == "HIVE_LATENT":
         return v or "off"
+    if key == "HIVE_LATENT_KV_COMPRESS":
+        return "" if v in ("", "drop") else v
     if key == "HIVE_DTYPE":
         if v == "auto":   # record what main.load_model resolves it to
             try:

@@ -13,6 +13,19 @@ import os
 from typing import Any
 
 
+VALID_KV_COMPRESS_MODES = ("drop", "drop_layer", "drop_head", "obf", "obf_layer", "obf_head")
+
+
+def get_kv_compress_mode() -> str:
+    """Return validated HIVE_LATENT_KV_COMPRESS mode ('drop', 'drop_layer', 'drop_head', 'obf', 'obf_layer', 'obf_head')."""
+    mode = os.environ.get("HIVE_LATENT_KV_COMPRESS", "drop").strip().lower() or "drop"
+    if mode not in VALID_KV_COMPRESS_MODES:
+        raise ValueError(
+            f"Invalid HIVE_LATENT_KV_COMPRESS={mode!r}; expected one of {VALID_KV_COMPRESS_MODES}"
+        )
+    return mode
+
+
 def recommended_hot_gpu_slots() -> int:
     """Return recommended hot GPU slot watermark from env or CUDA device VRAM."""
     raw = os.environ.get("HIVE_LATENT_HOT_GPU_SLOTS")
@@ -222,28 +235,51 @@ class LatentMemoryPool:
         *,
         effective_cap: int,
         pool_window: int,
+        compress_mode: str = "drop",
     ):
-        """Compress `child_mem` using reader attention scores with tiered OOM recovery."""
+        """Compress `child_mem` using reader attention scores (drop or OBF) with tiered OOM recovery."""
         import torch
 
         bridge = _bridge()
         kv = bridge._kv()
         keep_body = max(0, effective_cap - kv.SINKS)
+        use_detailed = compress_mode != "drop"
+        gran_map = {
+            "drop_layer": ("layer", 0),
+            "drop_head": ("head", 0),
+            "obf": ("global", None),
+            "obf_layer": ("layer", None),
+            "obf_head": ("head", None),
+        }
+        obf_gran, obf_rank = gran_map.get(compress_mode, ("global", None))
+
+        def _score_and_keep(r_tensor):
+            if not use_detailed:
+                with torch.no_grad(), bridge._adapter_off_ctx(model):
+                    scores = kv.reader_scores(model, child_mem, r_tensor)
+                idx = kv.pick_top(scores, keep_body, lo=kv.SINKS, pool=pool_window)
+                return kv.keep(child_mem, idx)
+            # Detailed/OBF path: pooling strictly OFF, SINKS=4 untouched, restamp per-layer/head contiguously.
+            with torch.no_grad(), bridge._adapter_off_ctx(model):
+                _, head_s = kv.reader_scores_detailed(model, child_mem, r_tensor)
+            return kv.keep_obf(
+                child_mem,
+                head_s,
+                keep_body,
+                model=model,
+                lo=kv.SINKS,
+                granularity=obf_gran,
+                pca_rank=obf_rank,
+                restamp_slots=(obf_gran != "global"),
+            )
 
         oom1 = False
-        scores = None
-        idx = None
         try:
-            with torch.no_grad(), bridge._adapter_off_ctx(model):
-                scores = kv.reader_scores(model, child_mem, reader_tensor)
-            idx = kv.pick_top(scores, keep_body, lo=kv.SINKS, pool=pool_window)
-            return kv.keep(child_mem, idx)
+            return _score_and_keep(reader_tensor)
         except torch.cuda.OutOfMemoryError:
             oom1 = True
 
         if oom1:
-            scores = None
-            idx = None
             gc.collect()
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
@@ -252,15 +288,8 @@ class LatentMemoryPool:
                 self.oom_retries += 1
                 retry_reader = reader_tensor[:, -64:]
                 try:
-                    with torch.no_grad(), bridge._adapter_off_ctx(model):
-                        scores = kv.reader_scores(model, child_mem, retry_reader)
-                    idx = kv.pick_top(
-                        scores, keep_body, lo=kv.SINKS, pool=pool_window
-                    )
-                    return kv.keep(child_mem, idx)
+                    return _score_and_keep(retry_reader)
                 except torch.cuda.OutOfMemoryError:
-                    scores = None
-                    idx = None
                     gc.collect()
                     if torch.cuda.is_available():
                         torch.cuda.empty_cache()
@@ -276,7 +305,8 @@ class LatentMemoryPool:
         reader_ids,
         *,
         max_slots_per_child: int = 256,
-        pool_window: int = 2,
+        pool_window: int = 0,
+        compress_mode: str | None = None,
     ):
         """Restore, optionally compress, and join stored Memories for `task_ids`."""
         seen: set[str] = set()
@@ -300,6 +330,12 @@ class LatentMemoryPool:
             max(kv.SINKS + 1, self.max_total_slots // max(n_children, 1)),
         )
 
+        eff_compress_mode = get_kv_compress_mode() if compress_mode is None else compress_mode
+        if eff_compress_mode not in VALID_KV_COMPRESS_MODES:
+            raise ValueError(
+                f"Invalid compress_mode={eff_compress_mode!r}; expected one of {VALID_KV_COMPRESS_MODES}"
+            )
+
         children_mems = []
         child_mem = None
         try:
@@ -320,6 +356,7 @@ class LatentMemoryPool:
                             reader_tensor,
                             effective_cap=effective_cap,
                             pool_window=pool_window,
+                            compress_mode=eff_compress_mode,
                         )
                     bridge.AgentMemoryBridge.free(child_mem, empty_cache=False)
                     child_mem = compressed

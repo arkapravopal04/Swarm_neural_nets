@@ -1903,7 +1903,7 @@ Your next action:"""
             Bridge.free(self.latent_mem)
             self.latent_mem = trimmed
         joined = self.latent_pool.get_joined(
-            self.model, task_ids, reader_ids, max_slots_per_child=256
+            self.model, task_ids, reader_ids, max_slots_per_child=256, pool_window=0
         )
         if joined is None:
             return None

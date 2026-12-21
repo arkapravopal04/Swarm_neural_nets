@@ -5,10 +5,12 @@ from the rest of the repo. Batch size 1 everywhere.
 """
 
 import math
+import os
 import re
 from dataclasses import dataclass
 
 import torch
+import torch.nn as nn
 import torch.nn.functional as F
 
 try:
@@ -274,9 +276,100 @@ def _apply_top_p(sorted_probs: torch.Tensor, top_p: float) -> torch.Tensor:
     return masked / masked.sum(dim=-1, keepdim=True).clamp_min(1e-12)
 
 
+class LatentResProj(nn.Module):
+    """Small trainable residual bridge: returns W_proj(x) added onto rms_match(h).
+
+    Initialized near zero so at step 0 `rms_match(h) + res_proj(rms_match(h))`
+    stays safely on the input embedding norm shell while learning an output->input
+    rotation without any vocabulary softmax bottleneck.
+    """
+
+    def __init__(self, hidden_size: int, bottleneck: int | None = None, init_scale: float = 1e-3):
+        super().__init__()
+        self.hidden_size = int(hidden_size)
+        self.bottleneck = None if bottleneck is None else int(bottleneck)
+        self.init_scale = float(init_scale)
+        if self.bottleneck is None:
+            self.proj = nn.Linear(self.hidden_size, self.hidden_size, bias=False)
+            self.down = None
+            self.up = None
+            if self.init_scale == 0.0:
+                nn.init.zeros_(self.proj.weight)
+            else:
+                nn.init.normal_(
+                    self.proj.weight,
+                    mean=0.0,
+                    std=self.init_scale / math.sqrt(max(1, self.hidden_size)),
+                )
+        else:
+            if self.bottleneck < 1:
+                raise ValueError(f"bottleneck must be >= 1, got {self.bottleneck}")
+            self.proj = None
+            self.down = nn.Linear(self.hidden_size, self.bottleneck, bias=False)
+            self.up = nn.Linear(self.bottleneck, self.hidden_size, bias=False)
+            nn.init.normal_(
+                self.down.weight,
+                mean=0.0,
+                std=1.0 / math.sqrt(max(1, self.hidden_size)),
+            )
+            if self.init_scale == 0.0:
+                nn.init.zeros_(self.up.weight)
+            else:
+                nn.init.normal_(
+                    self.up.weight,
+                    mean=0.0,
+                    std=self.init_scale / math.sqrt(max(1, self.bottleneck)),
+                )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        w = self.proj.weight if self.proj is not None else self.down.weight
+        x_in = x.to(device=w.device, dtype=w.dtype)
+        if self.proj is not None:
+            out = self.proj(x_in)
+        else:
+            out = self.up(F.silu(self.down(x_in)))
+        return out.to(device=x.device, dtype=x.dtype)
+
+
+def save_res_proj(res_proj: LatentResProj, directory: str) -> str:
+    """Save LatentResProj config and weights to `<directory>/res_proj.pt`."""
+    os.makedirs(directory, exist_ok=True)
+    path = os.path.join(directory, "res_proj.pt")
+    payload = {
+        "hidden_size": res_proj.hidden_size,
+        "bottleneck": res_proj.bottleneck,
+        "init_scale": res_proj.init_scale,
+        "state_dict": {k: v.detach().cpu() for k, v in res_proj.state_dict().items()},
+    }
+    torch.save(payload, path)
+    return path
+
+
+def load_res_proj(directory: str, *, device=None, dtype=None) -> LatentResProj | None:
+    """Load `<directory>/res_proj.pt` if present, else return None."""
+    path = os.path.join(directory, "res_proj.pt")
+    if not os.path.isfile(path):
+        return None
+    payload = torch.load(path, map_location="cpu", weights_only=True)
+    mod = LatentResProj(
+        hidden_size=int(payload["hidden_size"]),
+        bottleneck=payload.get("bottleneck"),
+        init_scale=float(payload.get("init_scale", 1e-3)),
+    )
+    mod.load_state_dict(payload["state_dict"])
+    if device is not None or dtype is not None:
+        mod = mod.to(device=device, dtype=dtype)
+    return mod
+
+
 def project_latent(h, E, mode="rms_match", *, rms_e=None, tau=1.0, wa=None,
-                   top_k=None, top_p=1.0) -> torch.Tensor:
-    """Projects hidden state h [..., D] into input embedding space matching E [V, D]."""
+                   res_proj=None, top_k=None, top_p=1.0) -> torch.Tensor:
+    """Projects hidden state h [..., D] into input embedding space matching E [V, D].
+
+    Preserves autograd gradients through `h` (and `res_proj` when `mode='res_proj'`),
+    while keeping `rms_e` strictly detached so gradients never flow through `E` for
+    norm-matching modes.
+    """
     if mode == "raw":
         return h.to(device=E.device, dtype=E.dtype)
     if mode == "soft_proj":
@@ -296,11 +389,21 @@ def project_latent(h, E, mode="rms_match", *, rms_e=None, tau=1.0, wa=None,
         probs = logits.softmax(dim=-1)
         return torch.matmul(probs.to(E.dtype), E)
     hf = h.to(E.device).float()
-    if mode == "rms_match":
+    if mode in ("rms_match", "res_proj"):
         rms_h = hf.pow(2).mean(dim=-1, keepdim=True).sqrt().clamp_min(1e-6)
         if rms_e is None:
-            rms_e = _embed_rms(E)
-        return (hf * (rms_e / rms_h)).to(E.dtype)
+            rms_e_val = _embed_rms(E)
+        elif isinstance(rms_e, torch.Tensor):
+            rms_e_val = rms_e.detach().to(device=hf.device, dtype=torch.float32)
+        else:
+            rms_e_val = float(rms_e)
+        base = hf * (rms_e_val / rms_h)
+        if mode == "rms_match":
+            return base.to(E.dtype)
+        if res_proj is None:
+            raise ValueError("res_proj module/callable required for mode='res_proj'")
+        delta = res_proj(base).to(device=base.device, dtype=torch.float32)
+        return (base + delta).to(E.dtype)
     if mode == "wa":
         if wa is None:
             raise ValueError("wa matrix required for mode='wa'")
@@ -310,16 +413,33 @@ def project_latent(h, E, mode="rms_match", *, rms_e=None, tau=1.0, wa=None,
 
 @torch.no_grad()
 def think_latent(model, mem, init_hidden, steps, mode="rms_match", *,
-                 inplace=False, tau=1.0, wa=None, logit_lens_k=0,
+                 inplace=False, tau=1.0, wa=None, res_proj=None, logit_lens_k=0,
                  top_k=None, top_p=1.0, stop_cos=None, min_steps=4,
-                 return_last_h=False, compute_entropy: bool = False):
-    """Runs `steps` continuous latent thinking steps on top of `mem`."""
+                 return_last_h=False, compute_entropy: bool = False,
+                 ablate: str = "none", ablate_seed: int = 0,
+                 override_latents: list[torch.Tensor] | None = None,
+                 capture_latents: bool = False):
+    """Runs `steps` continuous latent thinking steps on top of `mem`.
+
+    `ablate` / `override_latents` control eval-time sanity ablation:
+      - "none": normal latent feedback (unless `override_latents` is supplied)
+      - "zero": replace each latent input embedding with zeros (same slots/positions)
+      - "shuffle": deterministically permute hidden channels of each latent input
+      - `override_latents`: list of precomputed in-distribution latent embeddings from
+        a different question (`cross_item` donor control, same manifold/norm, wrong item)
+    """
     if mem is None or init_hidden is None:
         raise ValueError("think_latent requires non-None mem and init_hidden")
+    if ablate not in ("none", "zero", "shuffle"):
+        raise ValueError(f"unknown ablate mode: {ablate!r}; expected 'none', 'zero', or 'shuffle'")
+    if override_latents is not None and len(override_latents) < steps:
+        raise ValueError(
+            f"override_latents length ({len(override_latents)}) < requested steps ({steps})"
+        )
     if not inplace:
         mem = mem.clone()
     E = _embed_weight(model)
-    rms_e = _embed_rms(E) if mode == "rms_match" else None
+    rms_e = _embed_rms(E) if mode in ("rms_match", "res_proj") else None
     if mode == "wa":
         if wa is None:
             wa, _ = compute_wa(model)
@@ -328,13 +448,26 @@ def think_latent(model, mem, init_hidden, steps, mode="rms_match", *,
     h = init_hidden
     finite = bool(torch.isfinite(h).all())
     h_norms, e_norms, logit_lens_tensors, logit_lens_entropy = [], [], [], []
+    captured: list[torch.Tensor] = []
     steps_executed = 0
+    nonfinite_logits = 0
     for step in range(steps):
         if not finite:
             break
         h_prev = h
-        e = project_latent(h, E, mode=mode, rms_e=rms_e, tau=tau, wa=wa,
-                           top_k=top_k, top_p=top_p)
+        if override_latents is not None:
+            e = override_latents[step].to(device=E.device, dtype=E.dtype)
+        else:
+            e = project_latent(h, E, mode=mode, rms_e=rms_e, tau=tau, wa=wa,
+                               res_proj=res_proj, top_k=top_k, top_p=top_p)
+            if ablate == "zero":
+                e = torch.zeros_like(e)
+            elif ablate == "shuffle":
+                gen = torch.Generator(device="cpu").manual_seed(int(ablate_seed) + step)
+                perm = torch.randperm(e.shape[-1], generator=gen).to(e.device)
+                e = e[..., perm]
+        if capture_latents:
+            captured.append(e.detach().float().cpu().clone())
         if not torch.isfinite(e).all():
             finite = False
             break
@@ -343,6 +476,10 @@ def think_latent(model, mem, init_hidden, steps, mode="rms_match", *,
                                 return_hidden=True)
         steps_executed += 1
         e_norms.append(float(e.float().norm()))
+        if lg is not None and not torch.isfinite(lg).all():
+            nonfinite_logits += 1
+            finite = False
+            break
         if not torch.isfinite(h).all():
             finite = False
             break
@@ -367,16 +504,21 @@ def think_latent(model, mem, init_hidden, steps, mode="rms_match", *,
 
     stats = {
         "mode": mode,
+        "ablate": "cross_item" if (override_latents is not None and ablate == "none") else ablate,
         "steps": steps,
         "steps_executed": steps_executed,
         "finite": finite,
+        "nonfinite_logits": nonfinite_logits,
         "h_norm_min": min(h_norms) if h_norms else 0.0,
         "h_norm_max": max(h_norms) if h_norms else 0.0,
         "h_norm_last": h_norms[-1] if h_norms else 0.0,
+        "e_norm_min": min(e_norms) if e_norms else 0.0,
         "e_norm_mean": (sum(e_norms) / len(e_norms)) if e_norms else 0.0,
         "e_norm_max": max(e_norms) if e_norms else 0.0,
         "logit_lens": logit_lens_list,
     }
+    if capture_latents:
+        stats["captured_latents"] = captured
     if logit_lens_k > 0:
         stats["logit_lens_entropy"] = logit_lens_entropy
     if return_last_h:
@@ -537,6 +679,432 @@ def reader_scores(model, mem, b_ids):
     """B's ids over a clone of mem; returns B's attention onto mem's slots."""
     ext, _, q = run(model, b_ids, mem, logits=None, capture_q=True)
     return scores(ext, q, upto=mem.slots)
+
+
+@torch.no_grad()
+def scores_per_head(mem, q, upto=None) -> torch.Tensor:
+    """Attention mass per (layer, kv_head, slot), -> [n_layers, H_kv, upto] fp32 on CPU.
+
+    Exact Eq. (1) of OBF (arXiv:2604.13349) summed across query heads sharing each
+    KV head and across all captured query positions.
+    """
+    layers = cache_layers(mem.cache)
+    upto = mem.slots if upto is None else upto
+    per_layer = []
+    for (k, _), ql in zip(layers, q):
+        K = k[0, :, :upto].float()                               # [H_kv, S, D]
+        H_kv, S, D = K.shape
+        H_q, L = ql.shape[1], ql.shape[2]
+        g = H_q // H_kv
+        Q = ql[0].to(K.device).reshape(H_kv, g * L, D)
+        att = Q @ K.transpose(1, 2) / math.sqrt(D)               # [H_kv, g*L, S]
+        q_slot = torch.arange(mem.slots - L, mem.slots, device=K.device).repeat(g)
+        att = att.masked_fill(torch.arange(S, device=K.device)[None, :] > q_slot[:, None], float("-inf"))
+        s = att.softmax(-1).sum(dim=1)                           # [H_kv, S]
+        per_layer.append(s.cpu())
+    return torch.stack(per_layer, dim=0)                         # [n_layers, H_kv, S]
+
+
+@torch.no_grad()
+def reader_scores_detailed(model, mem, b_ids) -> tuple[torch.Tensor, torch.Tensor]:
+    """Single forward pass returning both global [S] and per-head [L, H_kv, S] reader scores."""
+    ext, _, q = run(model, b_ids, mem, logits=None, capture_q=True)
+    head_s = scores_per_head(ext, q, upto=mem.slots)             # [L, H_kv, S]
+    layer_sum = head_s.sum(dim=1)                                # [L, S]
+    layer_norm = layer_sum / layer_sum.sum(dim=-1, keepdim=True).clamp_min(1e-12)
+    global_s = layer_norm.mean(dim=0)                            # [S]
+    return global_s, head_s
+
+
+# --- Orthogonal BackFill (OBF, arXiv:2604.13349) ------------------------------
+
+def _obf_retained_basis(v_keep: torch.Tensor, *, pca_rank: int, span_energy: float, eps: float) -> torch.Tensor:
+    """Compute orthonormal basis Q [d, r] for the retained value span in fp32.
+
+    For B < d (matching OBF Eq. 2), uses reduced QR on V_keep^T (dropping only
+    numerically zero columns if rank-deficient). When B >= d (e.g. budget >= head_dim),
+    exact QR would fill all of R^d and zero out the residual R; when `span_energy < 1.0`,
+    we instead protect the dominant singular subspace explaining `span_energy` of V_keep's
+    energy (capped at `d - max(pca_rank, 1)`), preserving orthogonality to the strong
+    retained signal while keeping orthogonal dimensions available for residual backfill.
+    """
+    B, d = v_keep.shape
+    if B == 0 or d == 0:
+        return torch.empty((d, 0), dtype=torch.float32, device=v_keep.device)
+    if B < d:
+        Q, R_qr = torch.linalg.qr(v_keep.T, mode="reduced")      # Q: [d, B], R_qr: [B, B]
+        diag_abs = R_qr.diagonal().abs()
+        max_diag = float(diag_abs.max().item()) if diag_abs.numel() else 0.0
+        if max_diag <= eps:
+            return torch.empty((d, 0), dtype=torch.float32, device=v_keep.device)
+        keep_cols = diag_abs > (1e-6 * max_diag)
+        if keep_cols.all():
+            return Q
+        return Q[:, keep_cols]
+
+    # B >= d: full-rank V_keep would span all of R^d.
+    if span_energy >= 1.0:
+        return torch.eye(d, dtype=torch.float32, device=v_keep.device)
+    v_norm = float(v_keep.norm().item())
+    if v_norm <= eps:
+        return torch.empty((d, 0), dtype=torch.float32, device=v_keep.device)
+    vu = v_keep / v_norm
+    G = vu.T @ vu
+    G = 0.5 * (G + G.T)
+    evals, evecs = torch.linalg.eigh(G)                          # ascending
+    evals = evals.clamp_min(0.0)
+    desc_vals = torch.flip(evals, dims=[0])
+    total = float(desc_vals.sum().item())
+    if total <= eps:
+        return torch.empty((d, 0), dtype=torch.float32, device=v_keep.device)
+    cum = torch.cumsum(desc_vals, dim=0) / total
+    hit = torch.nonzero(cum >= float(span_energy), as_tuple=False)
+    r_energy = int(hit[0].item()) + 1 if hit.numel() else d
+    max_r = max(1, d - max(int(pca_rank), 1))
+    r = max(1, min(r_energy, max_r))
+    return evecs[:, -r:]
+
+
+def _obf_top_k_right_singular(
+    R: torch.Tensor,
+    a_del: torch.Tensor,
+    k: int,
+    *,
+    svd_method: str = "gram_eigh",
+    n_iter: int = 3,
+    eps: float = 1e-12,
+) -> torch.Tensor:
+    """Return top-k orthonormal right singular vectors C [k', d] of residual R [N, d]."""
+    N, d = R.shape
+    k = min(int(k), N, d)
+    if k <= 0:
+        return torch.empty((0, d), dtype=torch.float32, device=R.device)
+    r_norm = float(R.norm().item())
+    if r_norm <= eps or not math.isfinite(r_norm):
+        return torch.empty((0, d), dtype=torch.float32, device=R.device)
+    Ru = R / r_norm
+
+    if svd_method == "exact_svd":
+        _, svals, Vh = torch.linalg.svd(Ru, full_matrices=False)
+        valid = svals[:k] > 1e-7
+        return Vh[:k][valid]
+
+    G = Ru.T @ Ru                                                # [d, d], trace = 1
+    G = 0.5 * (G + G.T)
+    if svd_method == "gram_eigh":
+        evals, evecs = torch.linalg.eigh(G)                      # ascending
+        top_vals = evals[-k:]
+        top_vecs = evecs[:, -k:]
+        valid = top_vals > 1e-12
+        return top_vecs[:, valid].T                              # [k', d]
+
+    if svd_method == "subspace_iter":
+        # Appendix H of arXiv:2604.13349: deterministic init + thin QR power iteration on G.
+        row_scores = a_del.clamp_min(0.0) * Ru.norm(dim=-1)
+        top_rows = torch.topk(row_scores, k=min(k, N)).indices
+        C0 = Ru[top_rows]                                        # [k, d]
+        Q0, R0 = torch.linalg.qr(C0.T, mode="reduced")           # [d, k]
+        # Guard degenerate init rows by completing with deterministic basis vectors if needed
+        diag_ok = R0.diagonal().abs() > 1e-7
+        if not diag_ok.all():
+            eye_k = torch.eye(d, dtype=torch.float32, device=R.device)[:, :k]
+            Q0, _ = torch.linalg.qr(C0.T + 1e-4 * eye_k, mode="reduced")
+        C = Q0.T                                                 # [k, d]
+        for _ in range(max(1, int(n_iter))):
+            Z = (C @ G).T                                        # [d, k]
+            Q_it, _ = torch.linalg.qr(Z, mode="reduced")
+            C = Q_it.T
+        return C
+
+    raise ValueError(f"unknown svd_method: {svd_method!r}")
+
+
+def _obf_residual_delta(
+    v_keep: torch.Tensor,
+    v_del: torch.Tensor,
+    a_keep: torch.Tensor,
+    a_del: torch.Tensor,
+    *,
+    pca_rank: int = 4,
+    svd_method: str = "gram_eigh",
+    n_iter: int = 3,
+    span_energy: float = 1.0,
+    eps: float = 1e-12,
+) -> tuple[torch.Tensor, dict]:
+    """Compute OBF uniform value injection vector delta [d] in fp32 (Eqs. 2-6)."""
+    d = v_keep.shape[-1]
+    zero = torch.zeros(d, dtype=torch.float32, device=v_keep.device)
+    if pca_rank <= 0 or v_del.shape[0] == 0 or v_keep.shape[0] == 0:
+        return zero, {"applied": False, "ivn": 0.0, "demand_ratio": 0.0, "rcr": 0.0}
+
+    sum_a_del = float(a_del.sum().item())
+    sum_a_keep = float(a_keep.sum().item())
+    if sum_a_del <= eps or not (math.isfinite(sum_a_del) and math.isfinite(sum_a_keep)):
+        return zero, {"applied": False, "ivn": 0.0, "demand_ratio": 0.0, "rcr": 0.0}
+
+    Q = _obf_retained_basis(v_keep, pca_rank=pca_rank, span_energy=span_energy, eps=eps)
+    if Q.shape[1] > 0:
+        R = v_del - (v_del @ Q) @ Q.T                            # Eq. (3)
+    else:
+        R = v_del
+
+    vdel_sq = float(v_del.pow(2).sum().item())
+    r_sq = float(R.pow(2).sum().item())
+    rcr = r_sq / (vdel_sq + eps)
+    if r_sq <= eps * eps or not math.isfinite(r_sq):
+        return zero, {"applied": False, "ivn": 0.0, "demand_ratio": 0.0, "rcr": rcr}
+
+    C = _obf_top_k_right_singular(R, a_del, pca_rank, svd_method=svd_method, n_iter=n_iter, eps=eps)
+    if C.shape[0] == 0:
+        return zero, {"applied": False, "ivn": 0.0, "demand_ratio": 0.0, "rcr": rcr}
+
+    w = a_del / (sum_a_del + eps)                                # Eq. (4)
+    r_bar = (w[:, None] * R).sum(dim=0)                          # [d]
+    Delta = (r_bar @ C.T) @ C                                    # Eq. (5)
+    alpha = sum_a_del / (sum_a_keep + eps)                       # Eq. (6)
+    delta = alpha * Delta
+
+    if not torch.isfinite(delta).all():
+        return zero, {"applied": False, "ivn": 0.0, "demand_ratio": alpha, "rcr": rcr, "nonfinite": True}
+    return delta, {
+        "applied": True,
+        "ivn": float(delta.norm().item()),
+        "demand_ratio": alpha,
+        "rcr": rcr,
+    }
+
+
+@torch.no_grad()
+def keep_obf(
+    mem,
+    scores_in,
+    n: int,
+    *,
+    model=None,
+    lo: int | None = None,
+    granularity: str = "global",
+    pca_rank: int | None = None,
+    restamp_slots: bool = False,
+    svd_method: str = "gram_eigh",
+    n_iter: int = 3,
+    span_energy: float = 1.0,
+    eps: float = 1e-12,
+    return_stats: bool = False,
+):
+    """Attention-based KV retention with Orthogonal BackFill (OBF, arXiv:2604.13349).
+
+    Non-negotiable invariants preserved:
+      - Always keeps `SINKS` (default 4) initial slots completely untouched (no backfill
+        injected into sinks, sinks excluded from P_keep / P_del).
+      - Pooling is strictly OFF (top-n raw attention mass only).
+      - Never mutates caller's `mem`.
+      - Keys are unchanged except optional fp32 RoPE re-rotation (`restamp_slots=True`).
+      - When `granularity` is `"layer"` or `"head"`, `restamp_slots=True` (with `model`)
+        re-rotates each layer/head's kept keys contiguously to `0..M-1` so `Memory.pos`
+        remains a clean 1D tensor compatible with `join`, `join_many`, and `decode`.
+    """
+    if granularity not in ("global", "layer", "head"):
+        raise ValueError(f"unknown granularity: {granularity!r}; expected 'global', 'layer', or 'head'")
+
+    S = mem.slots
+    lo_eff = min(SINKS if lo is None else int(lo), S)
+    n_keep = max(0, int(n))
+    layers = cache_layers(mem.cache)
+    n_layers = len(layers)
+
+    if pca_rank is None:
+        pca_rank = 2 if granularity == "head" else 4
+    pca_rank = int(pca_rank)
+
+    # Normalize scores_in to both [S] global and [L, H_kv, S] per-head tensors on CPU fp32.
+    s_t = scores_in.detach().float().cpu()
+    if s_t.ndim == 1:
+        if granularity != "global":
+            raise ValueError(
+                f"granularity={granularity!r} requires 3D per-head scores [L, H_kv, S] "
+                "(from kv.reader_scores_detailed)"
+            )
+        if s_t.shape[0] != S:
+            raise ValueError(f"scores length {s_t.shape[0]} != mem.slots {S}")
+        h_kv = int(layers[0][0].shape[1]) if layers else 1
+        head_s = s_t[None, None, :].expand(n_layers, h_kv, S)
+        global_s = s_t
+    elif s_t.ndim == 3:
+        if s_t.shape[0] != n_layers or s_t.shape[2] != S:
+            raise ValueError(
+                f"per-head scores shape {tuple(s_t.shape)} incompatible with "
+                f"n_layers={n_layers}, slots={S}"
+            )
+        head_s = s_t
+        layer_sum = head_s.sum(dim=1)
+        layer_norm = layer_sum / layer_sum.sum(dim=-1, keepdim=True).clamp_min(1e-12)
+        global_s = layer_norm.mean(dim=0)
+    else:
+        raise ValueError(f"scores_in must be 1D [S] or 3D [L, H_kv, S], got shape {tuple(s_t.shape)}")
+
+    eligible = S - lo_eff
+    if eligible <= 0 or n_keep >= eligible:
+        # Nothing evicted: return unmutated clone (optionally restamped).
+        out_mem = restamp(model, mem, start=0) if (restamp_slots and model is not None) else mem.clone()
+        empty_stats = {
+            "granularity": granularity,
+            "pca_rank": pca_rank,
+            "evicted": 0,
+            "applied_heads": 0,
+            "total_heads": n_layers * (int(layers[0][0].shape[1]) if layers else 0),
+            "mean_ivn": 0.0,
+            "mean_demand_ratio": 0.0,
+            "mean_rcr": 0.0,
+        }
+        return (out_mem, empty_stats) if return_stats else out_mem
+
+    if restamp_slots and model is None:
+        raise ValueError("model is required when restamp_slots=True")
+    inv_freq = _rotary(model)[0] if restamp_slots else None
+
+    sinks_idx = torch.arange(lo_eff, dtype=torch.long)
+    all_elig = torch.arange(lo_eff, S, dtype=torch.long)
+    M = lo_eff + n_keep
+    new_pos_cpu = torch.arange(0, M, dtype=torch.long)
+    mem_pos_cpu = mem.pos.detach().cpu().long()
+
+    def _select_pair(score_1d: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        sub = score_1d[lo_eff:]
+        top_rel = torch.topk(sub, k=n_keep).indices
+        keep_body = torch.sort(top_rel + lo_eff).values
+        mask = torch.ones(eligible, dtype=torch.bool)
+        mask[top_rel] = False
+        del_body = all_elig[mask]
+        return keep_body, del_body
+
+    global_keep_body = global_del_body = None
+    if granularity == "global":
+        global_keep_body, global_del_body = _select_pair(global_s)
+
+    pairs = []
+    ivns, demand_ratios, rcrs = [], [], []
+    applied_heads = 0
+    total_heads = 0
+
+    for l_idx, (k, v) in enumerate(layers):
+        dev = k.device
+        k_dtype, v_dtype = k.dtype, v.dtype
+        H_kv = int(k.shape[1])
+        total_heads += H_kv
+
+        layer_keep_body = layer_del_body = None
+        if granularity == "layer":
+            layer_keep_body, layer_del_body = _select_pair(head_s[l_idx].sum(dim=0))
+
+        k_out = torch.empty((1, H_kv, M, k.shape[-1]), dtype=k_dtype, device=dev)
+        v_out = torch.empty((1, H_kv, M, v.shape[-1]), dtype=v_dtype, device=dev)
+
+        for h_idx in range(H_kv):
+            if granularity == "global":
+                keep_body, del_body = global_keep_body, global_del_body
+            elif granularity == "layer":
+                keep_body, del_body = layer_keep_body, layer_del_body
+            else:
+                keep_body, del_body = _select_pair(head_s[l_idx, h_idx])
+
+            full_idx = torch.cat([sinks_idx, keep_body], dim=0)
+            full_idx_dev = full_idx.to(dev)
+            k_h = k[0, h_idx].index_select(0, full_idx_dev)      # [M, D]
+            v_h = v[0, h_idx].index_select(0, full_idx_dev).clone()
+
+            if restamp_slots:
+                delta_pos = (new_pos_cpu - mem_pos_cpu[full_idx]).to(dev)
+                k_h = _rope(k_h.float(), delta_pos, inv_freq).to(k_dtype)
+
+            if pca_rank > 0 and del_body.numel() > 0 and keep_body.numel() > 0:
+                v_keep_f = v_h[lo_eff:].float()                  # [B, D]
+                v_del_f = v[0, h_idx].index_select(0, del_body.to(dev)).float()
+                a_h = head_s[l_idx, h_idx]
+                a_keep_f = a_h[keep_body].to(dev)
+                a_del_f = a_h[del_body].to(dev)
+                delta_v, st = _obf_residual_delta(
+                    v_keep_f,
+                    v_del_f,
+                    a_keep_f,
+                    a_del_f,
+                    pca_rank=pca_rank,
+                    svd_method=svd_method,
+                    n_iter=n_iter,
+                    span_energy=span_energy,
+                    eps=eps,
+                )
+                if st["applied"]:
+                    applied_heads += 1
+                    ivns.append(st["ivn"])
+                    demand_ratios.append(st["demand_ratio"])
+                    rcrs.append(st["rcr"])
+                    # Eq. (7): inject delta uniformly into non-sink retained values ONLY.
+                    v_h[lo_eff:] = (v_keep_f + delta_v[None, :]).to(v_dtype)
+
+            k_out[0, h_idx] = k_h
+            v_out[0, h_idx] = v_h
+
+        pairs.append((k_out, v_out))
+
+    pos_dev = mem.pos.device
+    if restamp_slots:
+        out_pos = new_pos_cpu.to(pos_dev)
+        out_next_pos = M
+    elif granularity == "global":
+        full_global_idx = torch.cat([sinks_idx, global_keep_body], dim=0).to(pos_dev)
+        out_pos = mem.pos[full_global_idx].clone()
+        out_next_pos = mem.next_pos
+    else:
+        # Un-restamped per-layer/head selection keeps original RoPE angles and advances
+        # downstream queries from mem.next_pos (strictly beyond every retained position).
+        out_pos = new_pos_cpu.to(pos_dev)
+        out_next_pos = mem.next_pos
+
+    out_mem = Memory(build_cache(pairs), out_pos, out_next_pos)
+    stats = {
+        "granularity": granularity,
+        "pca_rank": pca_rank,
+        "evicted": int(eligible - n_keep),
+        "applied_heads": applied_heads,
+        "total_heads": total_heads,
+        "mean_ivn": (sum(ivns) / len(ivns)) if ivns else 0.0,
+        "mean_demand_ratio": (sum(demand_ratios) / len(demand_ratios)) if demand_ratios else 0.0,
+        "mean_rcr": (sum(rcrs) / len(rcrs)) if rcrs else 0.0,
+    }
+    return (out_mem, stats) if return_stats else out_mem
+
+
+@torch.no_grad()
+def compress_obf(
+    model,
+    mem,
+    b_ids,
+    n: int,
+    *,
+    granularity: str = "layer",
+    pca_rank: int | None = None,
+    restamp_slots: bool = True,
+    svd_method: str = "gram_eigh",
+    n_iter: int = 3,
+    span_energy: float = 1.0,
+    return_stats: bool = False,
+):
+    """One-shot reader-guided Orthogonal BackFill compression on a Memory."""
+    _, head_s = reader_scores_detailed(model, mem, b_ids)
+    return keep_obf(
+        mem,
+        head_s,
+        n,
+        model=model,
+        lo=SINKS,
+        granularity=granularity,
+        pca_rank=pca_rank,
+        restamp_slots=restamp_slots,
+        svd_method=svd_method,
+        n_iter=n_iter,
+        span_energy=span_energy,
+        return_stats=return_stats,
+    )
 
 
 # --- decoding -----------------------------------------------------------------
