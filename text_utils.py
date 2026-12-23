@@ -971,6 +971,116 @@ def first_clause(text, max_chars: int = 120):
 _SENTENCE_END_RE = re.compile(r'[.!?]["\'\)\]]*')
 _SENTENCE_END_AT_END_RE = re.compile(r'[.!?]["\'\)\]]*$')
 
+# Words that make two otherwise equal questions different ones: each group maps
+# a meaning to the words for it.
+_CONTRASTS = tuple({k: frozenset(v.split()) for k, v in g.items()} for g in (
+    {"low": "minimum min minimal minimise minimize minimising minimizing smallest least lowest cheapest fewest shortest",
+     "high": "maximum max maximal maximise maximize maximising maximizing largest greatest most highest dearest longest"},
+    {"first": "first earliest initial", "last": "last latest final"},
+    {"before": "before", "after": "after"},
+    {"up": "increase increases gain rise", "down": "decrease decreases loss fall"},
+    {"upper": "upper top", "lower": "lower bottom"},
+    {"in": "inbound incoming import", "out": "outbound outgoing export"},
+    {"mean": "mean average expected expectation", "median": "median", "mode": "mode",
+     "variance": "variance", "deviation": "deviation"},
+    {"revenue": "revenue income", "cost": "cost costs expense expenses", "profit": "profit margin"},
+    {m: m for m in "january february march april june july august september october november december".split()},
+    {d: d for d in "monday tuesday wednesday thursday friday saturday sunday".split()},
+    {c: c for c in "north south east west".split()},
+    {m: m for m in "breakfast lunch dinner".split()},
+))
+_NEGATION_RE = re.compile(r"\b(?:not|never|without|except|excluding|cannot)\b|n't\b", re.IGNORECASE)
+_NAME_TOKEN_RE = re.compile(r"[A-Za-z]+[-_]?\d[\w-]*|\d+[A-Za-z]\w*|(?<![\w'\u2019])[A-Za-z](?![\w'\u2019])")
+
+
+def _names_in(text) -> set:
+    """What a question is about by name: single letters ("record X", "find p"),
+    codes ("T3", "R-12") and capitalised words inside a sentence ("Bus 4 to
+    Delhi"). The words "a" and "I" are not names; neither is an "A" that opens
+    a sentence."""
+    out = {m.group(1).lower() for m in re.finditer(r"(?<=[a-z,;] )([A-Z][a-z]{2,})\b", text)}
+    for m in _NAME_TOKEN_RE.finditer(text):
+        token, before = m.group(0), text[:m.start()].rstrip()
+        if token in ("a", "I") or (token == "A" and (not before or before[-1] in ".!?:")):
+            continue
+        out.add(token)
+    return out
+
+
+def asks_differ(a, b, strict=True):
+    """Why two task descriptions ask for different things, or None when nothing
+    here tells them apart. A sentence embedding hardly sees one changed number,
+    letter or "minimum"/"maximum" ("cutoff 12" / "cutoff 14" score 0.97), so a
+    similarity score may link two tasks only when this finds nothing.
+
+    strict: any figure or name in one and not the other counts. Otherwise each
+    side must have one the other lacks -- for texts already known to be about
+    the same work, where one may just say more."""
+    a, b = str(a or ""), str(b or "")
+
+    def clash(x, y):
+        return x != y if strict else bool(x - y and y - x)
+    if clash(set(figure_values(a)), set(figure_values(b))):
+        return "different figures"
+    # A capitalised word the other text also has in lower case is no name.
+    low_a, low_b = a.lower(), b.lower()
+    names_a = {n for n in _names_in(a) if len(n) < 3 or n.lower() not in low_b}
+    names_b = {n for n in _names_in(b) if len(n) < 3 or n.lower() not in low_a}
+    if clash(names_a, names_b):
+        return "different names or labels"
+    if bool(_NEGATION_RE.search(a)) != bool(_NEGATION_RE.search(b)):
+        return "one is negated"
+    words_a, words_b = set(re.findall(r"[a-z]+", low_a)), set(re.findall(r"[a-z]+", low_b))
+    for group in _CONTRASTS:
+        means_a = {k for k, ws in group.items() if words_a & ws}
+        means_b = {k for k, ws in group.items() if words_b & ws}
+        if means_a and means_b and (means_a != means_b if strict else not means_a & means_b):
+            return f"{'/'.join(sorted(means_a))} against {'/'.join(sorted(means_b))}"
+    return None
+
+
+_REDO_WORDS = frozenset("redo retry rerun repeat again once more please try attempt second another time now "
+                        "the this that a sub task subtask step part correctly carefully properly".split())
+
+
+def redo_key(text) -> str:
+    """The words of a task without the ones that only say "do it again", so
+    "Find p. Redo the subtask." is the question "Find p"."""
+    words = re.findall(r"[a-z0-9.]*[a-z0-9]", str(text or "").lower())
+    return " ".join(w for w in words if w not in _REDO_WORDS)
+
+
+# A stated answer ("Answer: C", "the final answer is 9.5 kg").
+_STATED_ANSWER_RE = re.compile(r"\banswer\s*(?:is\b|:|=)\s*(.+)$", re.IGNORECASE | re.DOTALL)
+_SHORT_ANSWER_RE = re.compile(
+    r"^[\s*`$(\[]*(?:(?:option\s+)?[A-Ha-h](?=[\s`$]*$|[\s`$]*[.,;:)*(])|yes\b|no\b|true\b|false\b|[^\s]*\d)", re.IGNORECASE)
+
+
+def states_short_answer(sentence) -> bool:
+    """True when `sentence` ends on a complete short answer: a label, then an
+    option letter, a yes/no or a figure, in at most 5 words, and not stopped
+    mid-expression ("Answer: 12 +")."""
+    m = _STATED_ANSWER_RE.search(str(sentence or "").strip())
+    if not m:
+        return False
+    value = m.group(1).strip()
+    value = value.removesuffix("**").rstrip("`$ ")   # markdown around the answer
+    return (bool(value) and bool(_SHORT_ANSWER_RE.match(value)) and len(value.split()) <= 5
+            and value[-1] not in "+-*/=,:;(["
+            and value.split()[-1].lower() not in ("an", "the", "of", "and", "or", "to", "is", "times", "plus", "minus", "per"))
+
+
+def trim_report(text, max_sentences: int = 3, max_words: int = 60):
+    """trim_to_sentences for a REPORT, never losing the stated answer. The
+    trim keeps the FIRST sentences; a model that works first and answers last
+    had "The answer is C." cut off before the judge read it."""
+    trimmed = trim_to_sentences(text, max_sentences=max_sentences, max_words=max_words, marker=False)
+    stated = [s.strip() for s in split_sentences(str(text or "").strip()) if states_short_answer(s)]
+    if stated and stated[-1] not in trimmed:
+        trimmed = f"{trimmed} {stated[-1]}".strip()
+    return trimmed
+
+
 def drop_incomplete_tail(text):
     """
     Drops a trailing partial sentence, keeping everything up to and
@@ -1027,6 +1137,9 @@ def drop_incomplete_tail(text):
     if last_end is None or last_end == len(stripped):
         return text
     tail_after = stripped[last_end:]
+    # "...every rule. Answer: C" is a finished answer without its full stop.
+    if states_short_answer(tail_after):
+        return text
     if "\n" in tail_after:
         last_line = tail_after.rsplit("\n", 1)[-1].strip()
         if last_line and len(last_line) <= 60 and not last_line.endswith((":", ",", ";", "(", "-")):

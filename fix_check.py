@@ -1,0 +1,228 @@
+"""
+fix_check.py -- did the H-1 to H-13 fixes land in a real run?
+
+fix_check_kaggle.ipynb gives one prompt to three colonies:
+    normal     the prompt as it is
+    repeat     the same prompt and seed: must be the same run (H-3)
+    refuse     every report of one subtask is refused on purpose, because a
+               healthy run never reaches the retry and give-up code
+and prints one line per fix: PASS (it came up and held), FAIL, or NOT SEEN
+(it never came up; only the CPU tests cover it). It only watches: the one thing
+it changes is the judge's verdict on that one subtask.
+"""
+import json
+from contextlib import contextmanager
+from pathlib import Path
+
+import bench_runner
+from text_utils import redo_key
+
+RUNS = ("normal", "repeat", "refuse")
+ITEM_ID = "prompt"            # one id, so every run gets the same seed (bench_runner.item_seed)
+REFUSAL = "This answer was checked against the request and it is wrong. Work it out again."
+
+
+class Watch:
+    """What one run did, collected while it runs."""
+
+    def __init__(self):
+        self.orch, self.prompts, self.texts = None, [], {}
+        self.left_running, self.stopped_with_open_work = [], 0
+        self.wrong_labels, self.number_labels = [], 0
+        self.refused_task, self.refusals = None, 0
+
+    def attach(self, orch, refuse=False):
+        self.orch = orch
+        abandon, resolve = orch._abandon_task, orch._resolve_batch_dependencies
+
+        def watched_abandon(task_id, *a, **k):
+            had_open = self._open_below(task_id)
+            out = abandon(task_id, *a, **k)
+            self.stopped_with_open_work += bool(had_open)
+            self.left_running += [(task_id, t) for t in self._open_below(task_id)]
+            return out
+
+        def watched_resolve(prepared, label_to_id, *a, **k):
+            labels = [str(sub.get("label") or "").strip() for sub, _, _ in prepared]
+            for label, (_, _, task_id) in zip(labels, prepared):
+                if label and labels.count(label) == 1:
+                    self.number_labels += label.isdigit()
+                    if label_to_id.get(label) != task_id:
+                        self.wrong_labels.append(label)
+            return resolve(prepared, label_to_id, *a, **k)
+        orch._abandon_task, orch._resolve_batch_dependencies = watched_abandon, watched_resolve
+        if refuse:
+            decide = orch.judge.decide
+
+            def watched_decide(*a, **k):
+                agent = k["agent"] if "agent" in k else a[0]
+                task_id = getattr(agent, "task_id", None)
+                if (self.refused_task is None and task_id not in (None, orch.root_task_id)
+                        and agent.role != "decomposer"):
+                    self.refused_task = task_id
+                    print(f"  [fix-check] every report of {task_id} is refused on purpose from here on.")
+                if task_id is not None and task_id == self.refused_task:
+                    self.refusals += 1
+                    return {"verdict": "execute", "reason": REFUSAL, "tier": 3}
+                return decide(*a, **k)
+            orch.judge.decide = watched_decide
+        return orch
+
+    def _open_below(self, task_id):
+        tasks, inside, found = self.orch.task_graph.tasks, {task_id}, []
+        for node in tasks.values():          # parents are added before children
+            if node.parent_task_id in inside and node.task_id != task_id:
+                inside.add(node.task_id)
+                if node.status in (0, 1):
+                    found.append(node.task_id)
+        return found
+
+    @contextmanager
+    def record_prompts(self):
+        """Keep every prompt the agents are given, in order."""
+        from agent_node import Agent
+        saved = {name: getattr(Agent, name) for name in ("_build_prompt", "_build_thinking_seed")}
+
+        def recorder(build):
+            def recorded(agent, *a, **k):
+                text = build(agent, *a, **k)
+                self.prompts.append(str(text))
+                self.texts.setdefault(agent.task_id, set()).add(agent.task)
+                return text
+            return recorded
+        for name, build in saved.items():
+            setattr(Agent, name, recorder(build))
+        try:
+            yield
+        finally:
+            for name, build in saved.items():
+                setattr(Agent, name, build)
+
+
+def run_one(name, prompt, make_colony, out, seed=24):
+    """Run `prompt` once. Returns {name, row, answer, watch}."""
+    folder = Path(out) / name
+    if (folder / "answers.jsonl").exists():
+        raise RuntimeError(f"{folder} already has an answer: use a new folder")
+    watch = Watch()
+    with watch.record_prompts():
+        row = bench_runner.run_bench(lambda: watch.attach(make_colony(), refuse=name == "refuse"),
+                                     [{"id": ITEM_ID, "text": prompt}], folder, seed=seed)[0]
+    answers = folder / "answers.jsonl"
+    answer = json.loads(answers.read_text(encoding="utf-8").splitlines()[0])["answer"] if answers.exists() else None
+    (folder / "prompts.jsonl").write_text(
+        "".join(json.dumps(p, ensure_ascii=False) + "\n" for p in watch.prompts), encoding="utf-8")
+    return {"name": name, "row": row, "answer": answer, "watch": watch}
+
+
+def _reasked(orch):
+    """Questions started again after they were tried and given up on."""
+    tasks, plan, found = orch.task_graph.tasks, getattr(orch, "spawn_plan_of", {}), []
+    order = {tid: i for i, tid in enumerate(tasks)}
+    skip = getattr(orch, "_NOT_TRIED_REASONS", ())
+    for old in orch.abandoned_tasks:
+        if old not in tasks or orch.abandon_reasons.get(old) in skip:
+            continue
+        for new in tasks.values():
+            if (new.parent_task_id == tasks[old].parent_task_id and order[new.task_id] > order[old]
+                    and plan.get(new.task_id, order[new.task_id]) != plan.get(old, order[old])
+                    and redo_key(new.description) == redo_key(tasks[old].description)):
+                found.append(new.description[:60])
+    return found
+
+
+def _judge_one(run):
+    """{fix: (status, what was seen)} for one run."""
+    orch, watch, row = run["watch"].orch, run["watch"], run["row"]
+    tasks, counts = orch.task_graph.tasks, orch.colony.verdict_counts
+    given_up = {tasks[t].description for t in orch.abandoned_tasks if t in tasks}
+    finished = {t.description for t in tasks.values() if t.status == 2}
+    respawns = {t: n for t, n in orch.respawn_counts.items() if n}
+    out = {}
+
+    def put(fix, bad, seen, text):
+        out[fix] = ("FAIL" if bad else "PASS" if seen else "NOT SEEN", text)
+
+    crossed = counts.get("cache_hit_served_cross_task", 0)
+    put("H-1", crossed, respawns, f"{crossed} answers taken from another task")
+    shown = [d for d in given_up - finished for p in watch.prompts if f'- From completed step "{d}"' in p]
+    withheld = counts.get("dependency_failed_withheld", 0)
+    put("H-2", shown, withheld, f"{len(shown)} given-up results shown as fact, {withheld} withheld")
+    most = max(respawns.values(), default=0) + 1
+    put("H-5", most > 2, respawns, f"at most {most} agents on one task")
+    reworded = [t for t, texts in watch.texts.items() if len(texts) > 1]
+    put("H-6", reworded, respawns, f"{len(reworded)} tasks reworded on retry")
+    again, refused = _reasked(orch), counts.get("spawn_refused_given_up", 0)
+    put("H-7", again, refused, f"{len(again)} given-up questions started again, {refused} refused")
+    put("H-8", watch.left_running, watch.stopped_with_open_work,
+        f"{len(watch.left_running)} subtasks left running under a stopped task")
+    put("H-9", watch.wrong_labels, watch.number_labels,
+        f"{len(watch.wrong_labels)} wrong labels, {watch.number_labels} numeric labels")
+    n = counts.get("spawn_dedup_different_question", 0)
+    put("H-10", False, n, f"{n} close pairs kept apart")
+    batches = {}
+    for t in tasks.values():
+        batches.setdefault((t.parent_task_id, getattr(orch, "spawn_plan_of", {}).get(t.task_id)), []).append(
+            redo_key(t.description))
+    twice = sum(len(b) - len(set(b)) for (_, plan), b in batches.items() if plan is not None)
+    n = counts.get("spawn_dedup_same_batch", 0)
+    put("H-11", twice, n, f"{twice} subtasks run twice in a batch, {n} repeats dropped")
+    circular = 0
+    for t in tasks.values():
+        above, seen = t.parent_task_id, set()
+        while above in tasks and above not in seen:
+            circular += above in t.dependencies
+            seen.add(above)
+            above = tasks[above].parent_task_id
+    n = counts.get("dependency_on_waiting_task_dropped", 0)
+    put("H-12", circular, n, f"{circular} subtasks waiting for their own parent, {n} dropped")
+    cost = row.get("usage") or {}
+    silent = [k for k, v in cost.items() if k != "tool" and v["calls"] and not v["tokens_out"]]
+    share = 100 * sum(v["seconds"] for v in cost.values()) / max(row["seconds"], 0.1)
+    put("H-13", not cost or silent, cost,
+        f"{share:.0f}% of the run's time accounted for" + (f"; no tokens for {', '.join(silent)}" if silent else ""))
+    return out
+
+
+def compare(first, second):
+    """H-3: the two runs were given the same prompts and gave the same answer."""
+    a, b = first["watch"].prompts, second["watch"].prompts
+    if a == b and first["answer"] == second["answer"]:
+        return "PASS", f"same answer and the same {len(a)} prompts"
+    at = next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b)))
+    late = sum(r["row"].get("tool_timeouts") or 0 for r in (first, second))
+    return "FAIL", (f"runs part at prompt {at + 1} of {len(a)}/{len(b)}"
+                    + (f"; {late} tool timeouts, which a seed does not fix" if late else ""))
+
+
+def report(runs, expected=()):
+    """The table, as text. `expected`: figures a right answer contains."""
+    runs = {r["name"]: r for r in runs}
+    lines, table = [], {}
+    for name, run in runs.items():
+        row, text = run["row"], str(run["answer"]).replace(",", "")
+        got = [e for e in expected if str(e).replace(",", "") in text]
+        lines.append(f"{name:<8} {row['status']:<6} {row['seconds'] / 60:5.1f} min | given up {row['abandoned']} | "
+                     f"respawns {row['respawns']} | judge yes/no {row['tier3_accept']}/{row['tier3_reject']} | "
+                     f"agents left {row['live_agents_at_end']}"
+                     + (f" | {len(got)}/{len(expected)} expected figures" if expected else "")
+                     + (f" | {row['error']}" if row["error"] else ""))
+        if run["watch"].orch is None or run["watch"].orch.root_task_id is None:
+            continue
+        for fix, (status, seen) in _judge_one(run).items():
+            table.setdefault(fix, []).append((status, name, seen))
+    if "refuse" in runs and not runs["refuse"]["watch"].refusals:
+        lines.append("refuse:  no subtask was ever judged, so nothing was refused: the retry fixes were not tested")
+    if "normal" in runs and "repeat" in runs:
+        status, seen = compare(runs["normal"], runs["repeat"])
+        if "error" in (runs["normal"]["row"]["status"], runs["repeat"]["row"]["status"]):
+            status, seen = "FAIL", "a run ended in an error"
+        table["H-3"] = [(status, "repeat", seen)]
+    table["H-4"] = [("NOT SEEN", "-", "the thinker is off here; CPU tests only")]
+    lines.append("")
+    rank = ("FAIL", "PASS", "NOT SEEN")
+    for fix in sorted(table, key=lambda f: int(f[2:])):
+        status, name, seen = min(table[fix], key=lambda r: rank.index(r[0]))
+        lines.append(f"{fix:<5} {status:<9} {name:<7} {seen}")
+    lines += ["", "PASS: came up and held. NOT SEEN: never came up in these runs (CPU tests cover it)."]
+    return "\n".join(lines)

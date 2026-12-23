@@ -17,11 +17,13 @@ Agreement is a stopping signal, not verification: the runs share a prompt
 and are sampled at T=0.6, so their mistakes are correlated.
 """
 import math
+import os
 import re
 import time
 
 import hive_grader
 import serving
+import usage
 from text_utils import sanitize_thought_text
 
 INSTRUCTION = (
@@ -246,9 +248,18 @@ def decide(runs, choice_item):
         "answer_line": f"ANSWER: {lines[agreed_run]}" if agreed_run is not None else None,
         "fallback_line": f"ANSWER: {lines[fallback_run]}" if fallback_run is not None else None,
         "fallback_run": fallback_run,
+        # A number or an option letter, not prose: only these replace the
+        # colony's answer (Orchestrator._ship).
+        "fallback_scorable": fallback_run is not None and votes[fallback_run] is not None,
         "plan": plan, "plan_source": plan_source,
         "answers": lines,
     }
+
+
+def ship_fallback():
+    """HIVE_THINK_FALLBACK (default on): the thinker's own answer ships when
+    its runs did not settle, and the colony's is only recorded."""
+    return os.environ.get("HIVE_THINK_FALLBACK", "1").strip().lower() not in ("0", "false", "off", "no")
 
 
 class Thinker:
@@ -310,6 +321,7 @@ class Thinker:
                     for sp in ("<|im_end|>", "<|endoftext|>"):
                         text = text.replace(sp, "")
                     runs.append({"text": text, "capped": capped, "tokens": total_tokens})
+                usage.tokens(ids.shape[1], sum(r["tokens"] for r in runs))
         finally:
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()

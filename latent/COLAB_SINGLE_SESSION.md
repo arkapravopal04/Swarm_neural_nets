@@ -40,9 +40,12 @@ drive.mount("/content/drive")
 !pip install -q transformers peft accelerate sentence-transformers pytest
 ```
 
-> **Fresh clone note**: `reasoning_benchmark/` is gitignored, so a fresh clone has **no prompts, fixtures or grading keys**. Copy it from Drive before the dry run, e.g.
+> **Fresh clone note**: `reasoning_benchmark/` is gitignored, so a fresh clone has **no prompts or fixtures**. Copy **only the prompts and the main fixtures**, never the whole folder: it also holds the answer keys and the sealed hold-out, and model-written code runs on this machine. The runner refuses to start on Colab if it finds them.
 > ```python
-> !cp -r /content/drive/MyDrive/hive_private/reasoning_benchmark /content/Swarm_neural_nets/
+> SRC, DST = '/content/drive/MyDrive/hive_private/reasoning_benchmark', '/content/Swarm_neural_nets/reasoning_benchmark'
+> !mkdir -p {DST}/candidate_only {DST}/fixtures
+> !cp {SRC}/candidate_only/main_prompts.jsonl {SRC}/candidate_only/tier0_prompts.jsonl {SRC}/candidate_only/asset_manifest.json {DST}/candidate_only/
+> !cp -r {SRC}/fixtures/main {DST}/fixtures/
 > ```
 
 ## Step 2: Dry-Run Pre-Flight Check (Cell 2 — takes ~10 seconds, no GPU load)
@@ -50,7 +53,7 @@ drive.mount("/content/drive")
 Verifies `bench_splits.json`, `main_prompts.jsonl`, every planned fixture, the adapter folder, the grading keys, and that each stage folder can be resumed (no config mismatch) before loading the model. It exits **1** if anything is wrong, and the real run refuses to start for the same problems:
 
 ```bash
-!python latent/colab_runner.py \
+!python latent/colab_runner.py --grade-locally \
   --run single_session \
   --adapter /content/drive/MyDrive/hive_adapters/v2.1-lora-full-lr0.0002-s0/best \
   --out-dir /content/drive/MyDrive/hive_out/single_session_v2_1 \
@@ -58,7 +61,7 @@ Verifies `bench_splits.json`, `main_prompts.jsonl`, every planned fixture, the a
   --dry-run
 ```
 
-> **Grader keys note**: `G2` and `G6` **fail closed** if private grading keys (`reasoning_benchmark/` keys used by `hive_grader.load_problems()`) are missing. Make sure your private keys are available in `reasoning_benchmark/` in Colab if you want `G2` to grade in-session and gate `G6`. If you keep keys strictly local on your laptop, run with `--grade-locally`: the preflight accepts the missing keys, `G1`/`G5` still fail fast, `G2` and `G6` finish inference on Colab (their in-session verdict fails closed), and you grade locally:
+> **Grading is local.** The answer keys stay on your laptop, so pass `--grade-locally` to every command here. `G1`/`G5` still fail fast. `G2` and `G6` finish inference on Colab (their in-session verdict fails closed, because nothing can grade them there), and you grade on your laptop:
 > ```bash
 > python colony_gates.py latent_ab --arm <drive>/g6/full --base <drive>/g6/off
 > ```
@@ -66,7 +69,7 @@ Verifies `bench_splits.json`, `main_prompts.jsonl`, every planned fixture, the a
 ## Step 3: Launch the Single-Session Run (Cell 3)
 
 ```bash
-!python latent/colab_runner.py \
+!python latent/colab_runner.py --grade-locally \
   --run single_session \
   --adapter /content/drive/MyDrive/hive_adapters/v2.1-lora-full-lr0.0002-s0/best \
   --out-dir /content/drive/MyDrive/hive_out/single_session_v2_1 \

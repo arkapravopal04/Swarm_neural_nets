@@ -491,7 +491,8 @@ def test_g6_orchestrator_deadlock_executor_root_and_second_batch_k(monkeypatch):
     orch.task_graph.add_task(TaskNode(task_id="t-stuck", description="stuck", agent_id="a-stuck", status=1))
     stuck_node = AgentNode(agent_id="a-stuck", role="executor", status="running",
                            parent_id="p", task="stuck", task_id="t-stuck")
-    stuck_node.last_active = time.time() - 999.0
+    orch.tick_count = 50
+    stuck_node.last_active = 1
     orch.colony.register_agent(stuck_node)
     orch.handle_deadlock()
     events = orch.messenger.drain()

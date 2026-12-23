@@ -25,11 +25,13 @@ EMBEDDING_DIM = 384
 
 SUCCESS_CACHE_THRESHOLD = 0.45
 # An accepted entry written by a DIFFERENT task must clear this instead.
-# Serving one completes this task with another task's answer, and at 0.45
-# (0.65-0.67 in practice) that was a related topic, not the same subtask.
+# None = never served. Serving one completes this task with another task's
+# answer, unjudged, and no similarity score makes that safe: "record X" vs
+# "record Y" scores 0.92 and "minimise the variance" vs "minimise the return"
+# 0.99, so 0.85 closed subtasks with a sibling's answer (g6 T3-11, T3-06).
 # Same-task entries keep SUCCESS_CACHE_THRESHOLD: their description is the
 # query itself.
-CROSS_TASK_SUCCESS_CACHE_THRESHOLD = 0.85
+CROSS_TASK_SUCCESS_CACHE_THRESHOLD: Optional[float] = None
 
 # Judging outcome recorded on every success-cache entry. Only ACCEPTED is
 # servable; anything else -- including an entry with no outcome at all --
@@ -140,15 +142,16 @@ class MemoryStore:
     def get_success_cache(self, task_description: str,
                           threshold: float = SUCCESS_CACHE_THRESHOLD,
                           task_id: Optional[str] = None,
-                          cross_task_threshold: float = CROSS_TASK_SUCCESS_CACHE_THRESHOLD,
+                          cross_task_threshold: Optional[float] = CROSS_TASK_SUCCESS_CACHE_THRESHOLD,
                           ) -> SuccessLookup:
         """Query the session success index atomically for matches at or above threshold."""
         # Every neighbour at/above the threshold is read, not just the top
         # one: a task's own failure scores ~1.0 against itself and would
         # otherwise shadow an accepted entry behind it. Same embedding, same
         # score, same threshold -- only how many neighbours are read.
-        # With task_id given, an accepted entry from another task is only
-        # servable at/above cross_task_threshold (see its constant).
+        # An accepted entry from another task, or for an unnamed one, is only
+        # servable at/above cross_task_threshold, and never when that is None
+        # (see its constant).
         lookup = SuccessLookup()
         for h in self.query(task_description, "success", top_k=None):
             score = h["score"]
@@ -158,8 +161,9 @@ class MemoryStore:
                 break
             meta = h["metadata"]
             if meta.get("outcome") == OUTCOME_ACCEPTED:
-                cross_task = task_id is not None and meta.get("task_id") != task_id
-                if cross_task and score < cross_task_threshold:
+                # No task_id: the donor cannot be shown to be the same task.
+                cross_task = task_id is None or meta.get("task_id") != task_id
+                if cross_task and (cross_task_threshold is None or score < cross_task_threshold):
                     lookup.cross_task_below_threshold += 1
                     lookup.cross_task_blocked.append((round(score, 3), meta.get("task_id")))
                     continue

@@ -1,4 +1,4 @@
-# Local training scratch (the published adapter lives in adapter/, data in fine_tune/).
+# Local training scratch (the serving adapter's config lives in adapter/, data in fine_tune/).
 # fine_tuning.py is the committed v2 training script (TRAINING_SPEC.md section 11).
 fine_tuned_params_v1/
 
@@ -58,6 +58,13 @@ hive_energy_trace.jsonl
 hive_memory/
 hive_answer.txt
 
+# Downloaded Kaggle results: fix_check_kaggle.ipynb and the colony gates
+# (browsers add " (1)" to a second download)
+/fix_check/
+/fix_check*.zip
+/gates/
+/gates*.zip
+
 # Judge logging + fire drill: outputs hold benchmark questions, model answers
 # and grades against the private keys -- kept local like probe_results/.
 # The scripts (cache_logger/*.py) are committed; the drill notebook is
@@ -65,8 +72,8 @@ hive_answer.txt
 cache_logger/out/
 cache_logger/drill/
 cache_logger/*.jsonl
-# Labelling doc carries questions, answer keys and their working
-docs/judge_suspects_labels.docx
+# Personal notes; the labelling doc carries questions, answer keys and working
+docs/
 
 # Word / Office lock files
 ~$*

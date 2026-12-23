@@ -199,7 +199,7 @@ def test_a3_deadlock_recovery_skips_abandoned_root_and_unsticks_cycles():
 
     # Active root with stale awaiting gate, then cyclic blocked pending task
     t_root.status = 1
-    orch.colony.get_agent("ag_root").last_active = time.time()
+    orch.colony.get_agent("ag_root").last_active = orch.tick_count
     orch.colony.get_agent("ag_root").awaiting = "children"
     orch.live_agents["ag_root"].awaiting = "children"
     orch.handle_deadlock()
@@ -301,15 +301,16 @@ def test_a8_watchdog_sets_fail_reason_and_unblock_refreshes_last_active():
     orch = _make_orch(budget=1000)
     orch.root_task_id = "root_0"
     t, ag, _ = _register_task_and_agent(orch, "root_0", "ag_root", role="executor", status=1)
-    ag.last_active = time.time() - 999.0
+    orch.tick_count = 50
+    ag.last_active = 1
     orch.handle_deadlock()
     assert ag.fail_reason and "Deadlock watchdog" in ag.fail_reason
 
     # _refresh_unblocked_agents updates last_active
-    ag.last_active = 1.0
+    ag.last_active = 1
     t_dep = TaskNode(task_id="d", description="dep", status=1, agent_id="ag_root")
     orch._refresh_unblocked_agents([t_dep])
-    assert ag.last_active > 1000.0
+    assert ag.last_active == 50
 
 
 # ------------------------------------------------------------------ A9, A11, A20, A24

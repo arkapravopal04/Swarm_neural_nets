@@ -276,15 +276,17 @@ def test_a_gated_sibling_gets_its_prerequisite_result_when_it_unblocks():
     assert orch.colony.verdict_counts["dependency_context_threaded"] == 1
 
 
-def test_an_abandoned_prerequisite_is_threaded_scrubbed_with_its_marker():
+def test_an_abandoned_prerequisite_is_named_as_failed_without_its_value():
     orch = _orchestrator()
     sibling = _gated_sibling(orch)
     orch.last_partial_result["t-1"] = ANSWER + " Exactly five. Done."
     orch._abandon_task("t-1", "p", "a1", 3)
 
     assert orch.task_graph.tasks["t-2"].status == 1
-    assert "[ABANDONED" in sibling.ghost_context and ANSWER in sibling.ghost_context
-    assert "Exactly five" not in sibling.ghost_context
+    assert "FAILED and have no accepted result" in sibling.ghost_context
+    assert "list the waste types" in sibling.ghost_context      # which step it was
+    assert ANSWER not in sibling.ghost_context
+    assert "USE THESE EXACT VALUES" not in sibling.ghost_context
 
 
 def test_a_sibling_that_already_ran_keeps_its_prompt():
@@ -298,10 +300,8 @@ def test_a_sibling_that_already_ran_keeps_its_prompt():
 def test_dependency_injection_scrubs_a_result_that_bypassed_promotion():
     orch = _orchestrator()
     task = orch.task_graph.tasks["t-1"]
-    task.status = 3
-    task.result = ("[ABANDONED after 3 attempt(s) -- attempt cap.]\n"
-                   "Best partial output produced before abandonment:\n"
-                   + ANSWER + " Exactly five. Done.")
+    task.status = 2
+    task.result = ANSWER + " Exactly five. Done."
 
     context = orch._build_dependency_context(["t-1"])
     assert ANSWER in context
@@ -352,10 +352,11 @@ def test_a_gated_sibling_gets_the_prerequisite_without_its_deploy_log():
     assert "COMPLETED" not in sibling.ghost_context and "Go." not in sibling.ghost_context
 
 
-def test_injection_cuts_a_deploy_log_off_an_abandoned_partial():
+def test_injection_cuts_a_deploy_log_off_a_result_that_bypassed_promotion():
     orch = _orchestrator()
-    orch.last_partial_result["t-1"] = ANSWER + DEPLOY
-    orch._abandon_task("t-1", "p", "a1", 3)
+    task = orch.task_graph.tasks["t-1"]
+    task.status = 2
+    task.result = ANSWER + DEPLOY
     context = orch._build_dependency_context(["t-1"])
     assert ANSWER in context and "COMPLETED" not in context
     assert orch.colony.verdict_counts["result_scrubbed_at_dependency_injection"] == 1

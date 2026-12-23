@@ -2191,6 +2191,11 @@ def train_curriculum(
                 else:
                     if valid_micro > 0:
                         skipped_nonfinite += 1
+                        if scaler is not None:
+                            # The step is skipped, but the scaler must still
+                            # close it: update() lowers the scale after an
+                            # overflow, and without it the next unscale_() raises.
+                            scaler.update()
                     consecutive_nonfinite += 1
                     print(
                         f"[stage {s} | step {stage_opt_done + 1}] WARNING: skipping optimizer.step "

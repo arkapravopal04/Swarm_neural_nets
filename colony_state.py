@@ -3,7 +3,6 @@ general tree with hashing ids
 '''
 
 from dataclasses import dataclass, field 
-import time
 
 from text_utils import dedupe_and_cap as _dedupe_and_cap  # PATCH 55
 
@@ -17,7 +16,8 @@ class AgentNode:
     children: list = field(default_factory=list)
     energy_spent: int = 0
     ghost_context: dict = None
-    last_active: float = field(default_factory=time.time)
+    # Orchestrator._now(): the heartbeat this agent was last ticked on.
+    last_active: int = 0
     fail_reason: str = None
     think_cycle: int = 0
     warning_count: int = 0
@@ -40,6 +40,9 @@ class AgentNode:
     # constraints paraphrase it, and a paraphrase can lose or bend a figure
     # ("12 plots" -> "12 gardens", 9,000 -> 9,067); the request cannot.
     request_text: str | None = None
+    # The user's words for the part of the request this task belongs to, set
+    # on a retry or a re-plan (Orchestrator.request_part_notes).
+    request_part: str | None = None
     # THINK_FIRST.md P3. The thinker's best PLAN, on every agent when the
     # colony runs after a thinker that did not settle the request.
     shared_plan: str | None = None

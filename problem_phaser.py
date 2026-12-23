@@ -1,6 +1,7 @@
 import re
 import torch
 import serving
+import usage
 import numpy as np
 from text_utils import (
     asks_for_software,
@@ -411,6 +412,7 @@ Output:"""
                     stop_strings=self.STOP_STRINGS, tokenizer=self.tokeniser,
                     **self._penalties(),
                 )
+                usage.tokens(prompt_length, len(outputs[0]) - prompt_length)
                 return self.tokeniser.decode(outputs[0][prompt_length:], skip_special_tokens=True).strip()
 
             goal_sentence, self.goal_fidelity_record = self._faithful_goal(
@@ -561,6 +563,7 @@ Output:"""
                 stop_strings=self.STOP_STRINGS, tokenizer=self.tokeniser,
                 **self._penalties(),
             )
+            usage.tokens(prompt_length, len(outputs[0]) - prompt_length)
             context_sentence = self.tokeniser.decode(outputs[0][prompt_length:], skip_special_tokens=True).strip()
             context_sentence = self._strip_stop_strings(self._sanitize_generation(context_sentence))
 
@@ -628,6 +631,7 @@ Output:
                     stop_strings=self.STOP_STRINGS, tokenizer=self.tokeniser,
                     **self._penalties(),
                 )
+                usage.tokens(prompt_length, len(outputs[0]) - prompt_length)
                 req_output = self.tokeniser.decode(outputs[0][prompt_length:], skip_special_tokens=True).strip()
                 req_output = self._sanitize_generation(req_output, allow_blank_lines=True)
                 # Requirements reach every agent's "Constraints you must
@@ -765,6 +769,7 @@ Output:"""
                 stop_strings=self.STOP_STRINGS, tokenizer=self.tokeniser,
                 **self._penalties(),
             )
+            usage.tokens(prompt_length, len(outputs[0]) - prompt_length)
             domain_str = self.tokeniser.decode(outputs[0][prompt_length:], skip_special_tokens=True).strip()
             
             domain_str = re.sub(r'[`"\'*]', '', domain_str).strip()

@@ -42,6 +42,7 @@ from peft import PeftModel
 
 import latent_bridge
 import serving
+import usage
 
 from colony_state import ColonyState
 from task_graph import TaskGraph
@@ -217,6 +218,7 @@ def build_llm_call_fn(model, tokeniser, max_new_tokens: int = 300):
                 pad_token_id=tokeniser.eos_token_id,
             )
         input_len = inputs["input_ids"].shape[1]
+        usage.tokens(input_len, len(out[0]) - input_len)
         return tokeniser.decode(out[0][input_len:], skip_special_tokens=True).strip()
     return llm_call_fn
 
@@ -286,7 +288,9 @@ def load_model(adapter_path=None):
     base_model = AutoModelForCausalLM.from_pretrained(
         MODEL_NAME,
         torch_dtype=load_dtype,
-        device_map="auto",
+        # HIVE_ONE_GPU=1 (gate_worker.py): the whole model on the one visible
+        # card, or an out-of-memory error; "auto" would quietly put layers on the CPU.
+        device_map={"": 0} if os.environ.get("HIVE_ONE_GPU", "").strip() == "1" else "auto",
         **rev
     )
 
@@ -349,7 +353,7 @@ def build_call_fns(model, tokeniser):
 
 def build_orchestrator() -> Orchestrator:
     latent_mode = latent_bridge.get_latent_mode()
-    if latent_mode == "off":
+    if latent_mode in ("off", "nothink"):
         print(f"[latent] HIVE_LATENT={latent_mode}")
     else:
         latent_steps = latent_bridge.get_latent_steps()

@@ -63,6 +63,9 @@ def _make_agent():
     )
     messenger = _FakeMessenger()
     agent = Agent(tokeniser=None, model=None, message=messenger, node=node)
+    # The scripts here are stand-ins ("print(x)"): the pre-run check would send
+    # them back before the guards under test. It has its own tests.
+    agent.static_code_rejects = agent.MAX_STATIC_CODE_REJECTS
     return agent, messenger
 
 

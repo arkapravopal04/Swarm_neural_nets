@@ -240,7 +240,8 @@ def test_run_code_output_overflow_stdout():
     result = ToolRegistry.run_code(code, timeout=10)
     assert result["status"] == "error"
     assert result["reason"] == "output_overflow"
-    assert "stdout=" in result["message"]
+    # Which stream, not how many bytes: that count changes with every run.
+    assert "(stdout)" in result["message"]
 
 
 def test_run_code_output_overflow_stderr():
@@ -249,7 +250,7 @@ def test_run_code_output_overflow_stderr():
     result = ToolRegistry.run_code(code, timeout=10)
     assert result["status"] == "error"
     assert result["reason"] == "output_overflow"
-    assert "stderr=" in result["message"]
+    assert "(stderr)" in result["message"]
 
 
 def test_run_code_output_overflow_respects_monkeypatched_cap(monkeypatch):

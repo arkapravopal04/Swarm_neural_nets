@@ -1,7 +1,7 @@
 """
 PATCH 78: the synthesis may not change the root's settled answer.
 PATCH 79: a short answer under the drift floor is critiqued, not executed.
-PATCH 80: a subtask re-issued under a new task_id inherits its attempts.
+PATCH 80 was replaced: see H-7 in test_h5_h13_root_causes.py.
 PATCH 81: a printout that echoes a typed-in figure is flagged to the critique.
 """
 import os
@@ -11,7 +11,7 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from colony_state import AgentNode, ColonyState
+from colony_state import ColonyState
 from event_queue import Messenger
 from judge import Judge, typed_literal_note, DRIFT_FLOOR_SHORT_WORDS
 from orchestrator import Orchestrator
@@ -131,108 +131,6 @@ def test_warn_band_unchanged_on_first_report():
     assert v["verdict"] == "warn" and j.critiques == 0
 
 
-# ------------------------------------------------------------ PATCH 80
-
-class _Mem:
-    def write(self, *a, **k):
-        return 1
-
-    def get_success_cache(self, description, task_id=None):
-        return None
-
-
-def _orch():
-    return Orchestrator(ColonyState(initial_budget=100, goal_embedding=None),
-                        TaskGraph(), Messenger(), memory_store=_Mem())
-
-
-LONG = ("Compute a filtered latest-revision view with cutoff sequence 12. "
-        "This is explicitly required before the totals.")
-SHORT_TEXT = "Compute a filtered latest-revision view with cutoff sequence 12."
-
-
-def _wire(orch, spawned, abandoned):
-    def anchor(node, why):   # PATCH 63 rewrites the retry to the request's words
-        node.description = SHORT_TEXT
-    orch._anchor_task_to_request = anchor
-    orch._abandon_task = (lambda task_id, parent_id, agent_id, attempts, **kw:
-                          abandoned.append((task_id, attempts)))
-    orch.spawn_agent = lambda **kw: spawned.append(kw) or "agent_x"
-
-
-def _fail(orch, task_id, n):
-    for i in range(n):
-        aid = f"{task_id}_a{i}"
-        orch.colony.register_agent(AgentNode(agent_id=aid, role="executor", status="running",
-                                             parent_id=None, task="t", fail_reason="wrong"))
-        orch._kill_and_respawn(agent_id=aid, task_id=task_id, role="executor", parent_id=None)
-
-
-def test_reissued_copy_after_anchoring_inherits_attempts():
-    # g6 T4-09: the first copy was created with the long text, anchored to the
-    # request's words on its first retry, abandoned; the re-plan copy arrived
-    # with the short text and started again at zero.
-    orch = _orch()
-    spawned, abandoned = [], []
-    _wire(orch, spawned, abandoned)
-    orch.task_graph.add_task(TaskNode(task_id="task_old", description=LONG))
-    _fail(orch, "task_old", orch.MAX_TASK_ATTEMPTS + 1)
-    assert abandoned == [("task_old", orch.MAX_TASK_ATTEMPTS)]
-    orch.task_graph.add_task(TaskNode(task_id="task_new", description=SHORT_TEXT))
-    n_spawned = len(spawned)
-    _fail(orch, "task_new", 1)
-    assert abandoned[-1] == ("task_new", orch.MAX_TASK_ATTEMPTS)
-    assert len(spawned) == n_spawned
-
-
-def test_root_neither_inherits_nor_contributes():
-    orch = _orch()
-    spawned, abandoned = [], []
-    _wire(orch, spawned, abandoned)
-    orch.root_task_id = "root"
-    orch.task_graph.add_task(TaskNode(task_id="child", description=SHORT_TEXT))
-    _fail(orch, "child", orch.MAX_TASK_ATTEMPTS + 1)
-    orch.task_graph.add_task(TaskNode(task_id="root", description=SHORT_TEXT))
-    _fail(orch, "root", 1)
-    assert ("root", orch.MAX_TASK_ATTEMPTS) not in abandoned
-    assert orch.respawn_counts["root"] == 1
-
-
-def test_first_failure_of_new_text_counts_one_attempt():
-    orch = _orch()
-    spawned, abandoned = [], []
-    _wire(orch, spawned, abandoned)
-    orch.task_graph.add_task(TaskNode(task_id="t1", description=LONG))
-    _fail(orch, "t1", 1)
-    assert orch.respawn_counts["t1"] == 1 and not abandoned
-    # recorded under both wordings
-    keys = orch._attempt_keys["t1"]
-    assert len(keys) == 2 and all(orch.text_attempts[k] == 1 for k in keys)
-
-
-def test_same_generic_text_under_different_parents_is_not_shared():
-    orch = _orch()
-    spawned, abandoned = [], []
-    _wire(orch, spawned, abandoned)
-    orch._anchor_task_to_request = lambda node, why: None
-    orch.task_graph.add_task(TaskNode(task_id="v1", description="Verify the result.", parent_task_id="d1"))
-    orch.task_graph.add_task(TaskNode(task_id="v2", description="Verify the result.", parent_task_id="d2"))
-    _fail(orch, "v1", orch.MAX_TASK_ATTEMPTS + 1)
-    _fail(orch, "v2", 1)
-    assert [a for a in abandoned if a[0] == "v2"] == []
-    assert orch.respawn_counts["v2"] == 1
-
-
-def test_failed_spawn_rolls_back_text_counts():
-    orch = _orch()
-    spawned, abandoned = [], []
-    _wire(orch, spawned, abandoned)
-    orch.spawn_agent = lambda **kw: None
-    orch.task_graph.add_task(TaskNode(task_id="t1", description=LONG))
-    _fail(orch, "t1", 1)
-    assert orch.text_attempts == {}
-
-
 # ------------------------------------------------------------ PATCH 81
 
 def test_echoed_typed_guess_is_flagged():
@@ -269,7 +167,7 @@ def test_status_line_root_does_not_replace_answer():
 
 
 def test_upstream_result_is_given():
-    orch = _orch()
+    orch = Orchestrator(ColonyState(initial_budget=100, goal_embedding=None), TaskGraph(), Messenger())
     orch.spec = {"raw_text": "Add 18% tax to the subtotal.", "goal": ""}
     orch.task_graph.add_task(TaskNode(task_id="up", description="Find the subtotal.",
                                       status=2, result="The subtotal is 2730.67."))

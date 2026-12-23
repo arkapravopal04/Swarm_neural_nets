@@ -1,5 +1,5 @@
 """
-Cross-task success-cache donors need CROSS_TASK_SUCCESS_CACHE_THRESHOLD;
+Another task's accepted answer is never served (CROSS_TASK_SUCCESS_CACHE_THRESHOLD);
 a task's own entries keep SUCCESS_CACHE_THRESHOLD.
 
 memory_state imports faiss and sentence_transformers at module level, so
@@ -50,13 +50,21 @@ def test_cross_task_donor_below_its_threshold_is_not_served(memory_state):
     assert lookup.cross_task_below_threshold == 1
 
 
-def test_cross_task_donor_above_its_threshold_is_served(memory_state):
-    lookup = _store(memory_state, [_hit(0.9, "t-other")]).get_success_cache("d", task_id="t-me")
+def test_another_tasks_answer_is_never_served_by_default(memory_state):
+    # 0.99 is what two different subtasks really scored ("minimise the variance"
+    # vs "minimise the return").
+    lookup = _store(memory_state, [_hit(0.99, "t-other")]).get_success_cache("d", task_id="t-me")
+    assert lookup.hit is None and lookup.cross_task_below_threshold == 1
+
+
+def test_an_explicit_cross_task_threshold_still_works(memory_state):
+    lookup = _store(memory_state, [_hit(0.9, "t-other")]).get_success_cache(
+        "d", task_id="t-me", cross_task_threshold=0.85)
     assert lookup.hit["task_id"] == "t-other" and lookup.hit_score == 0.9
 
 
 def test_same_task_entry_keeps_the_base_threshold(memory_state):
-    assert memory_state.SUCCESS_CACHE_THRESHOLD < 0.5 < memory_state.CROSS_TASK_SUCCESS_CACHE_THRESHOLD
+    assert memory_state.SUCCESS_CACHE_THRESHOLD < 0.5 and memory_state.CROSS_TASK_SUCCESS_CACHE_THRESHOLD is None
     lookup = _store(memory_state, [_hit(0.5, "t-me")]).get_success_cache("d", task_id="t-me")
     assert lookup.hit["task_id"] == "t-me"
 
@@ -68,9 +76,9 @@ def test_blocked_cross_task_donor_does_not_shadow_an_own_entry_behind_it(memory_
     assert lookup.cross_task_below_threshold == 1
 
 
-def test_without_task_id_every_entry_uses_the_base_threshold(memory_state):
-    lookup = _store(memory_state, [_hit(0.67, "t-other")]).get_success_cache("d")
-    assert lookup.hit["task_id"] == "t-other"
+def test_a_lookup_that_names_no_task_is_served_nothing(memory_state):
+    lookup = _store(memory_state, [_hit(1.0, "t-other")]).get_success_cache("d")
+    assert lookup.hit is None and lookup.cross_task_below_threshold == 1
 
 
 class _RecordingStore:

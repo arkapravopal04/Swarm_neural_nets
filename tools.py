@@ -3,6 +3,8 @@ this is where the tools get called to and run
 '''
 
 
+import ast
+import builtins
 import os
 import re
 import shutil
@@ -18,6 +20,8 @@ import traceback
 import tempfile
 import threading
 import time
+import warnings
+import zlib
 import difflib
 from typing import Dict, Any, Optional, Union, Tuple
 from text_utils import normalize_identifier
@@ -95,6 +99,8 @@ MAX_CAPTURE_BYTES = 1_000_000  # 1 MB per stream (stdout and stderr)
 _SANDBOX_ENV_ALLOWLIST = ("PATH", "SYSTEMROOT", "TEMP", "TMP", "PYTHONIOENCODING")
 SANDBOX_ENV = {k: v for k, v in os.environ.items() if k in _SANDBOX_ENV_ALLOWLIST}
 SANDBOX_ENV.setdefault("PYTHONIOENCODING", "utf-8")
+# Without it each process prints a set of strings in another order.
+SANDBOX_ENV["PYTHONHASHSEED"] = "0"
 
 # Allowed character set for agent_id in write_file. Restricting to
 # [A-Za-z0-9_-] guarantees an agent-supplied id can never smuggle path
@@ -375,6 +381,22 @@ class TracebackSummarizer:
         if relative < 1:
             return f"line {absolute} (inside the sandbox preamble, not your code)"
         return f"line {relative} of your code"
+
+
+def script_seed(code: str) -> int:
+    """The random seed a sandbox script runs with."""
+    return zlib.crc32(str(code).encode("utf-8", "replace"))
+
+
+_ADDRESS_RE = re.compile(r"\bat 0x[0-9a-fA-F]{6,}")
+
+
+def _without_run_details(text: str, sandbox_dir: str) -> str:
+    """Script output without what changes on every run: the temporary folder's
+    name and object addresses ("<function f at 0x7f...>")."""
+    for path in (os.path.realpath(sandbox_dir), sandbox_dir):
+        text = text.replace(path.replace("\\", "\\\\"), "<sandbox>").replace(path, "<sandbox>")
+    return _ADDRESS_RE.sub("at 0x...", text)
 
 
 class CodeSandboxManager:
@@ -862,11 +884,9 @@ except ImportError:
 
         # ── Biomedical & Life Sciences (1.2) ────────────────────────────────────
         "Biomedical & Life Sciences": """
-import os as _os_seed
-import time as _time_seed
 import random as random
 
-_HIVE_SEED = (_os_seed.getpid() ^ int(_time_seed.time_ns())) & 0xFFFFFFFF
+_HIVE_SEED = __HIVE_SCRIPT_SEED__
 random.seed(_HIVE_SEED)
 print(f"[HIVE_RNG_SEED]={_HIVE_SEED}")
 try:
@@ -898,6 +918,34 @@ except Exception:
         # scaling (CS) or domain-level tool blocks (Legal) apply.
     }
 
+    @staticmethod
+    def _rng_preamble(code: str) -> str:
+        """Seeds every random source the script can draw on, from the script's
+        own text: the same script gives the same output in every run, so a
+        colony replays from its seed. Libraries are imported only when the
+        script names them; no name is left behind."""
+        seed = script_seed(code)
+        lines = ["def _hive_seed_rngs():", "    import random", f"    random.seed({seed})"]
+        if re.search(r"\b(?:numpy|np|scipy|pandas|pd|sklearn|statsmodels|networkx)\b", code):
+            lines += [
+                "    try:",
+                "        import numpy.random as _r",
+                f"        _r.seed({seed})",
+                "        _rng = _r.default_rng",
+                f"        _r.default_rng = lambda seed=None: _rng({seed} if seed is None else seed)",
+                "    except Exception:",
+                "        pass",
+            ]
+        if re.search(r"\bsympy\b", code):
+            lines += [
+                "    try:",
+                "        import sympy.core.random as _s",
+                f"        _s.seed({seed})",
+                "    except Exception:",
+                "        pass",
+            ]
+        return "\n".join(lines + ["_hive_seed_rngs()", "del _hive_seed_rngs"])
+
     @classmethod
     def assemble_script(
         cls,
@@ -925,7 +973,9 @@ except Exception:
         assembled_parts = [closure_block]
         norm_domain = _normalize_domain(domain)
         if norm_domain in cls.DOMAIN_PREAMBLES:
-            assembled_parts.append(cls.DOMAIN_PREAMBLES[norm_domain])
+            assembled_parts.append(cls.DOMAIN_PREAMBLES[norm_domain].replace(
+                "__HIVE_SCRIPT_SEED__", str(script_seed(original_code))))
+        assembled_parts.append(cls._rng_preamble(original_code))
 
         assembled_parts.append(
             cls.RLIMIT_PREAMBLE.format(
@@ -959,6 +1009,72 @@ ADVERTISED_TOOLS = ("run_code", "verify_math")
 # Handler parameters the orchestrator injects with trusted values and that an
 # agent may never set for itself. See ToolRegistry.execute().
 INJECTED_PARAMS = frozenset({"domain", "agent_id"})
+
+
+def _bound_names(tree) -> Optional[set]:
+    """Every name `tree` binds anywhere, or None with a star import (then
+    nothing can be called undefined)."""
+    names = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Load):
+            names.add(node.id)
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            for a in node.names:
+                if a.name == "*":
+                    return None
+                names.add((a.asname or a.name).split(".")[0])
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names.add(node.name)
+        elif isinstance(node, ast.arg):
+            names.add(node.arg)
+        elif isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) and node.name:
+            names.add(node.name)
+        elif isinstance(node, ast.MatchMapping) and node.rest:
+            names.add(node.rest)
+        elif isinstance(node, (ast.Global, ast.Nonlocal)):
+            names.update(node.names)
+    return names
+
+
+def check_script(code: str, domain: Any = None) -> Tuple[str, Optional[str]]:
+    """(code, problem) before a run_code script is run. `problem` names a
+    syntax error, or a name used but never defined (allowing for what the
+    domain's preamble imports), else None. `code` comes back changed only
+    when it did not parse and replacing the typographic minus sign made it."""
+    def _parse(src):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            return ast.parse(src)
+
+    try:
+        try:
+            tree = _parse(code)
+        except SyntaxError:
+            repaired = code.replace("\u2212", "-")
+            if repaired == code:
+                raise
+            tree = _parse(repaired)
+            code = repaired
+    except SyntaxError as e:
+        return code, f"{type(e).__name__} on line {e.lineno}: {e.msg}."
+    except (ValueError, RecursionError, MemoryError):
+        return code, None   # not something this check can judge: let it run
+    bound = _bound_names(tree)
+    if bound is None:
+        return code, None
+    preamble = CodeSandboxManager.DOMAIN_PREAMBLES.get(_normalize_domain(domain), "") if domain else ""
+    known = bound | (_bound_names(_parse(preamble)) or set()) | set(dir(builtins)) | {"__file__"}
+    if known & {"globals", "locals", "exec", "eval"} & {
+            n.id for n in ast.walk(tree) if isinstance(n, ast.Name)}:
+        return code, None   # may define names at run time
+    missing = {}
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) and n.id not in known:
+            missing[n.id] = min(n.lineno, missing.get(n.id, n.lineno))
+    if missing:
+        listed = ", ".join(f"{k!r} (line {v})" for k, v in sorted(missing.items(), key=lambda kv: kv[1])[:4])
+        return code, f"these names are used but never defined or imported: {listed}."
+    return code, None
 
 
 class ToolRegistry:
@@ -1502,8 +1618,7 @@ class ToolRegistry:
                     "message": (
                         f"Output Overflow: sandbox output exceeded the "
                         f"{MAX_CAPTURE_BYTES} byte per-stream capture cap "
-                        f"(stdout={stdout_counter[0]} bytes, "
-                        f"stderr={stderr_counter[0]} bytes). The process "
+                        f"({'stdout' if stdout_counter[0] > MAX_CAPTURE_BYTES else 'stderr'}). The process "
                         f"was killed; overflowed output was discarded."
                     ),
                 }
@@ -1523,8 +1638,10 @@ class ToolRegistry:
             # decoding: a non-UTF8 byte in output used to raise
             # UnicodeDecodeError inside communicate() and surface as a
             # confusing "runtime_exception".
-            stdout = b"".join(stdout_chunks).decode("utf-8", errors="replace")
-            stderr = b"".join(stderr_chunks).decode("utf-8", errors="replace")
+            stdout = _without_run_details(
+                b"".join(stdout_chunks).decode("utf-8", errors="replace"), temp_sandbox_dir)
+            stderr = _without_run_details(
+                b"".join(stderr_chunks).decode("utf-8", errors="replace"), temp_sandbox_dir)
 
             if process.returncode == 0:
                 clean_stdout, rng_seed = ToolRegistry._extract_rng_seed(stdout)

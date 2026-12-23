@@ -22,6 +22,8 @@ already wraps the shared model.
 
 import re
 
+import usage
+
 from text_utils import (
     asks_for_software as _asks_for_software,
     cut_adjacent_repeat as _cut_adjacent_repeat,
@@ -483,7 +485,8 @@ class Synthesizer:
             "ANSWER:"
         )
 
-        raw = self.llm_call_fn(prompt)
+        with usage.call("synthesizer"):
+            raw = self.llm_call_fn(prompt)
         if raw is None or not str(raw).strip():
             self._record_trim("empty")
             return "No answer was produced by the final synthesis step."

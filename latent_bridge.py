@@ -14,13 +14,16 @@ import sys
 _LOG = logging.getLogger(__name__)
 NONFINITE_LOGIT_EVENTS: int = 0
 
-VALID_LATENT_MODES = ("off", "kv", "full")
+# "nothink" is a control, not a latent mode: think() is skipped and decide()
+# runs on its prompt alone, with no KV memory. It shows how much of an arm's
+# saving comes from thinking less.
+VALID_LATENT_MODES = ("off", "kv", "full", "nothink")
 VALID_THINK_MODES = ("raw", "rms_match", "soft_proj", "wa")
 _ROLE_LATENT_STEPS = {"decomposer": 12, "executor": 16, "verifier": 12}
 
 
 def get_latent_mode() -> str:
-    """Return validated HIVE_LATENT mode ('off', 'kv', or 'full')."""
+    """Return validated HIVE_LATENT mode (one of VALID_LATENT_MODES)."""
     mode = os.environ.get("HIVE_LATENT", "off").strip().lower() or "off"
     if mode not in VALID_LATENT_MODES:
         raise ValueError(
@@ -45,8 +48,8 @@ def get_latent_mode_for_role(role: str) -> str:
 
 
 def is_latent_enabled() -> bool:
-    """True when HIVE_LATENT is anything other than 'off'."""
-    return get_latent_mode() != "off"
+    """True when HIVE_LATENT keeps KV memories ('kv' or 'full')."""
+    return get_latent_mode() in ("kv", "full")
 
 
 def get_latent_steps() -> int:

@@ -293,7 +293,7 @@ def recommended(model="full", **over):
               sunk=True,                       # conversion carries executor spend
               respawn="reserve",               # every attempt reserves its own cost
               merge="truncate",                # lower k by dropping, never bundling
-              task_cap=4.0,                    # C = conv_sunk + 4 * own_cost, per task (MAX_TASK_ATTEMPTS + 1)
+              task_cap=4.0,                    # C = conv_sunk + 4 * own_cost, per task (TASK_CEILING_ATTEMPTS)
               m=1e9,                           # per-attempt m*own: redundant, off
               dynamic=False)                   # slack stop: no measurable effect, off
     kw.update(over)

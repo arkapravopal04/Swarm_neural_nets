@@ -70,36 +70,26 @@ def test_ceiling_is_priced_in_attempts_not_in_budget():
         assert orch.task_energy_ceiling("t-1") == ceiling, "budget must not be an input"
 
 
-def test_executor_ceiling_prices_every_attempt_the_cap_grants():
-    """One p75 executor attempt (27) for each of the 4 agents MAX_TASK_ATTEMPTS
-    allows: 108. The old 81 priced three."""
+def test_executor_ceiling_is_four_p75_attempts():
+    """4 x 27 = 108, whatever the attempt cap is."""
     assert _orchestrator().task_energy_ceiling("t-1") == 108
     assert _orchestrator().task_energy_ceiling() == 108   # the reference figure
 
 
-def test_the_ceiling_is_tied_to_the_attempt_cap():
+def test_the_ceiling_does_not_follow_the_attempt_cap():
+    """Two agents per task, but accepted second attempts had cost their task up
+    to 95 energy: a ceiling of two p75 attempts (54) would cut them off."""
     orch = _orchestrator()
-    assert orch.TASK_CEILING_ATTEMPTS == orch.MAX_TASK_ATTEMPTS + 1
+    assert (orch.MAX_TASK_ATTEMPTS, orch.TASK_CEILING_ATTEMPTS) == (1, 4)
 
 
-def test_a_task_that_needs_its_fourth_attempt_gets_it():
-    """task_4ae60b94 / task_4c62ea1f: four attempts of ~21 (three tier-3
-    rejects at 4-5 energy each) ran to 82-85. With the ceiling at three
-    attempts (81) the fourth attempt was cut off by the ceiling although no
-    attempt ran over p75; the attempt cap, not the ceiling, has to decide."""
+def test_an_expensive_second_attempt_gets_to_finish():
     orch = _orchestrator()
-    agent = "a1"
-    for attempt in range(2, 5):
-        orch.colony.debit_energy(agent, 21, category="think_tick")
-        orch._kill_and_respawn(agent, "t-1", "executor", "p")
-        respawned = _agents_on(orch, "t-1")
-        assert "t-1" not in orch.abandoned_tasks and respawned, f"attempt {attempt} refused"
-        agent = respawned[0].agent_id
-
-    orch.colony.debit_energy(agent, 21, category="think_tick")   # the fourth attempt runs
-    spent = orch.colony.task_energy_spent["t-1"]                  # 4 x 21 + 3 respawn spawns
-    assert 81 < spent < orch.task_energy_ceiling("t-1")
-    assert not orch._enforce_task_energy_ceiling(agent, "t-1")
+    orch.colony.debit_energy("a1", 45, category="think_tick")        # p90 of a first attempt
+    orch._kill_and_respawn("a1", "t-1", "executor", "p")
+    second = _agents_on(orch, "t-1")[0].agent_id
+    orch.colony.debit_energy(second, 45, category="think_tick")
+    assert not orch._enforce_task_energy_ceiling(second, "t-1")
     assert "t-1" not in orch.abandoned_tasks
 
 
@@ -253,9 +243,10 @@ class _AlwaysPromotes:
         return {"verdict": "promote", "reason": "ok"}
 
 
-def _drive_colony(monkeypatch, judge, ticks=300):
+def _drive_colony(monkeypatch, judge, ticks=300, respawns=None):
     """Run the real tick loop with an agent that always REPORTs after a
-    full-cap think()+decide() cycle. Returns the settled orchestrator."""
+    full-cap think()+decide() cycle. Returns the settled orchestrator.
+    `respawns` raises the attempt cap, for tests of the ceiling behind it."""
     from agent_node import Agent, agent_cycle_tokens
 
     chars = agent_cycle_tokens("executor") * 4        # _CHARS_PER_TOKEN
@@ -269,6 +260,8 @@ def _drive_colony(monkeypatch, judge, ticks=300):
 
     monkeypatch.setattr(Agent, "run", always_reports)
     orch = _orchestrator(starting_budget=2500)
+    if respawns is not None:
+        orch.MAX_TASK_ATTEMPTS = respawns
     orch.judge = judge
     orch.model, orch.tokeniser = object(), object()
     orch.root_task_id = "t-parent"
@@ -284,9 +277,9 @@ def _drive_colony(monkeypatch, judge, ticks=300):
     return orch
 
 
-def _drive(monkeypatch, judge, ticks=300):
+def _drive(monkeypatch, judge, ticks=300, respawns=None):
     """(status, reason, energy, agents) for the tests that only read those."""
-    orch = _drive_colony(monkeypatch, judge, ticks)
+    orch = _drive_colony(monkeypatch, judge, ticks, respawns)
     return (orch.task_graph.tasks["t-1"].status,
             orch.abandon_reasons.get("t-1"),
             orch.colony.task_energy_spent.get("t-1", 0),
@@ -301,15 +294,14 @@ def test_healthy_task_is_never_touched_by_the_ceiling(monkeypatch):
 
 
 def test_runaway_task_is_stopped_by_the_ceiling_before_the_attempt_cap(monkeypatch):
-    """The behaviour the ceiling exists for and never had: under the old
-    budget fraction this ran all 1+MAX_TASK_ATTEMPTS agents and was closed by
-    the attempt cap at 214 energy."""
-    status, reason, energy, agents = _drive(monkeypatch, _AlwaysWarns())
+    """The behaviour the ceiling exists for, with room for four agents: under
+    the old budget fraction all four ran and the attempt cap closed the task at
+    214 energy. (With the real cap of two agents the cap comes first.)"""
+    status, reason, energy, agents = _drive(monkeypatch, _AlwaysWarns(), respawns=3)
 
     assert status == 3
     assert reason == "energy ceiling"
-    orch = _orchestrator()
-    assert agents < 1 + orch.MAX_TASK_ATTEMPTS, "must stop short of every attempt"
+    assert agents < 4, "must stop short of every attempt"
     assert energy < 214, "must cost less than letting the attempt cap close it"
 
 
@@ -518,7 +510,7 @@ def test_the_warn_loop_is_stopped_mid_agent_not_at_the_respawn_boundary(monkeypa
     """
     from agent_node import agent_cycle_tokens
 
-    orch = _drive_colony(monkeypatch, _AlwaysWarns())
+    orch = _drive_colony(monkeypatch, _AlwaysWarns(), respawns=3)
     ceiling = orch.task_energy_ceiling()
     spent = orch.colony.task_energy_spent["t-1"]
 

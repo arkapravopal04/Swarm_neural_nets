@@ -1,4 +1,4 @@
-"""PATCH 63 (retries use the request's own words), the same-part dedup bar,
+"""PATCH 63 (retries are shown the request's own words), the same-part dedup bar,
 and PATCH 64 (budget floor from the request's parts), against run 21."""
 import os
 import sys
@@ -69,12 +69,12 @@ def test_no_clear_part_means_no_match():
     assert _orch()._request_part_for("Write a short summary of the trip") is None
 
 
-def test_a_failed_task_is_reworded_once_to_the_request():
+def test_a_failed_task_keeps_its_text_and_is_shown_the_request_part():
     orch = _orch()
     node = _add(orch, "t-meal", RUN21_MEAL)
     assert orch._anchor_task_to_request(node, "retry") is True
-    assert node.description == MEAL_PART
-    assert node.original_description == RUN21_MEAL
+    assert node.description == RUN21_MEAL
+    assert orch.request_part_notes == {"t-meal": MEAL_PART}
     assert orch._anchor_task_to_request(node, "retry") is False
     assert orch.colony.verdict_counts["retry_anchored"] == 1
 
@@ -90,7 +90,7 @@ def _root_decomposer(orch):
     return "d0"
 
 
-def test_a_replan_of_an_abandoned_part_starts_from_the_request():
+def test_a_replan_of_an_abandoned_part_is_shown_the_request():
     orch = _orch()
     _add(orch, "t-old", RUN21_MEAL, status=3)
     batch = [({"task": "Compute meals with a 15% buffer margin"}, "Compute meals with a 15% "
@@ -99,8 +99,8 @@ def test_a_replan_of_an_abandoned_part_starts_from_the_request():
               "t-new2"),
              ({"task": "Compare bus and train cost"}, "Compare bus and train cost", "t-bus")]
     out = orch._anchor_replanned_parts(_root_decomposer(orch), batch)
-    assert out[0][1] == MEAL_PART and out[0][0]["task"] == MEAL_PART
-    assert out[1:] == batch[1:]  # one rewording per part; other parts untouched
+    assert out == batch                    # the root's own split is kept
+    assert orch.request_part_notes == {"t-new": MEAL_PART, "t-new2": MEAL_PART}
 
 
 def test_deeper_tasks_are_never_reworded():
@@ -117,7 +117,7 @@ def test_deeper_tasks_are_never_reworded():
     assert orch._anchor_replanned_parts("d1", batch) == batch
 
 
-def test_rejected_retry_runs_on_the_request_wording():
+def test_rejected_retry_is_shown_the_request_wording():
     class _Reject:
         def decide(self, agent_node, **kwargs):
             return {"verdict": "execute", "reason": "invented 18000", "tier": 3}
@@ -139,7 +139,8 @@ def test_rejected_retry_runs_on_the_request_wording():
                           "result": "Final answer: 18000 rupees for the meals."})
     orch.handle_completion(event)
     assert orch.respawn_counts["t-meal"] == 1
-    assert orch.task_graph.tasks["t-meal"].description == MEAL_PART
+    assert orch.task_graph.tasks["t-meal"].description == RUN21_MEAL
+    assert orch.request_part_notes["t-meal"] == MEAL_PART
 
 
 # ---------------- dedup bar on the same request part ----------------

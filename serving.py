@@ -18,6 +18,8 @@ import hashlib
 import os
 import threading
 
+import usage
+
 
 def is_v2() -> bool:
     """True when the runtime serves the v2 contract (HIVE_SERVING=v2)."""
@@ -314,7 +316,9 @@ def call_fn(
                 out = model.generate(**inputs, max_new_tokens=max_new_tokens, min_new_tokens=min_toks,
                                      **sampling, eos_token_id=stops,
                                      pad_token_id=tokenizer.eos_token_id)
-            return tokenizer.decode(out[0][inputs["input_ids"].shape[1]:], skip_special_tokens=True).strip()
+            n_in = inputs["input_ids"].shape[1]
+            usage.tokens(n_in, len(out[0]) - n_in)
+            return tokenizer.decode(out[0][n_in:], skip_special_tokens=True).strip()
 
         # Thinking-ON path (Qwen3 recommended sampling + clean closure on cap)
         if greedy:
@@ -335,6 +339,7 @@ def call_fn(
                 pad_token_id=pad_id,
             )
             comp = out[0][inputs["input_ids"].shape[1]:].tolist()
+            usage.tokens(inputs["input_ids"].shape[1], len(comp))
             used, capped = _cut_at_stop(comp, stops)
             raw = tokenizer.decode(used, skip_special_tokens=False)
             for sp in ("<|im_end|>", "<|endoftext|>"):
@@ -362,6 +367,7 @@ def call_fn(
                         eos_token_id=stops,
                         pad_token_id=pad_id,
                     )
+                    usage.tokens(seq.shape[1], len(more[0]) - seq.shape[1])
                     more_used, _ = _cut_at_stop(more[0][seq.shape[1]:].tolist(), stops)
                     raw = raw + tail_text + tokenizer.decode(more_used, skip_special_tokens=False)
 

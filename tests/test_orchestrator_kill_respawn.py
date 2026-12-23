@@ -164,14 +164,15 @@ def _orchestrator_with_crashing_agent(agent_id="agent-1", register=True):
 def test_crash_debits_energy_and_stamps_liveness():
     orch = _orchestrator_with_crashing_agent()
     node = orch.colony.get_agent("agent-1")
-    node.last_active = 0.0
+    node.last_active = 0
+    orch.tick_count = 7
     budget_before = orch.colony.budget_remaining
 
     orch._run_live_agents()
 
     assert orch.colony.budget_remaining < budget_before, "crash must not be free"
     assert node.energy_spent > 0
-    assert node.last_active > 0.0, "crash must refresh the liveness stamp"
+    assert node.last_active == 7, "crash must refresh the liveness stamp"
     assert node.crash_count == 1
     assert "boom" in (node.fail_reason or "")
 
@@ -302,6 +303,7 @@ def test_crash_debit_is_categorised_as_crash():
 
 def test_respawn_counts_increment_per_task():
     orch = _make_orchestrator(_RecordingMemoryStore())
+    orch.MAX_TASK_ATTEMPTS = 3
     orch.task_graph.add_task(TaskNode(task_id="task-1", description="do a thing", status=1))
 
     for i in range(3):

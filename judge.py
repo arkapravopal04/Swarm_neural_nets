@@ -31,6 +31,7 @@ keeps judge decoupled from any specific embedding backend.
 import re
 import numpy as np
 import serving
+import usage
 from text_utils import dedupe_and_cap as _dedupe_and_cap
 from text_utils import figure_values as _figure_values
 
@@ -532,7 +533,8 @@ class Judge:
                + self.VERDICT_PREFILL)
         )
 
-        completion = self.llm_call_fn(prompt)
+        with usage.call("judge"):
+            completion = self.llm_call_fn(prompt)
         raw_completion = str(completion or "")
         for _sp in ("<|im_end|>", "<|endoftext|>"):
             raw_completion = raw_completion.replace(_sp, "")

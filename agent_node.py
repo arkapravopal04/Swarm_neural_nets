@@ -16,7 +16,7 @@ role_caps = {
 
 from event_queue import Event, Messenger
 from colony_state import AgentNode
-from tools import ToolRegistry
+from tools import ToolRegistry, check_script
 from text_utils import (
     dedupe_and_cap as _dedupe_repeated_sentences,
     looks_degenerate,
@@ -31,6 +31,7 @@ from text_utils import (
 # PATCH 51 (review): the residue rule shared with is_exemplar_echo.
 from text_utils import EXEMPLAR_ONLY_MAX_EXTRA_WORDS, normalize_words
 import serving
+import usage
 import latent_bridge
 import torch
 from transformers import StoppingCriteria, StoppingCriteriaList
@@ -570,6 +571,9 @@ class Agent:
         # tool_call_count, which a blocked-for-this-reason call never
         # increments (see request_tool()).
         self.disabled_tool_attempts = 0
+        # run_code scripts sent back by the pre-run check, free of the tool cap.
+        self.static_code_rejects = 0
+        self.tool_domain = None   # the run's domain, set by the orchestrator
         self.last_token_id = None
         self._total_generated = 0
         # Sliding window of recently generated token ids, used to apply
@@ -1323,7 +1327,20 @@ class Agent:
             "THE REQUEST (the person's own words):\n"
             f"\"{text}\"\n"
             "Take figures and names from the request exactly as written "
-            "there. Your task below is the part of it you answer.\n\n"
+            "there. Your task below is the part of it you answer.\n"
+            + self._request_part_str() + "\n"
+        )
+
+    def _request_part_str(self):
+        """On a retry only: which words of the request this task came from. The
+        planner's wording can bend a rule; the piece it asks for stays as is."""
+        part = getattr(self.node, "request_part", None)
+        if not part:
+            return ""
+        return (
+            f"Your task was split off from this part of the request: \"{part}\" "
+            "Where the two disagree on a rule or a figure, the request is "
+            "right. Still answer only your own task.\n"
         )
 
     def _shared_plan_str(self):
@@ -1932,6 +1949,7 @@ Your next action:"""
 
     def _seed_latent_memory(self, Bridge, prompt: str):
         """Seed `self.latent_mem` from any pending handoff KV + `prompt`, else prefill `prompt`."""
+        usage.tokens(self._count_tokens(prompt), 0)
         incoming = self._consume_pending_latent_memories(Bridge, prompt)
         if incoming is not None:
             try:
@@ -2190,6 +2208,9 @@ Your next action:"""
             return self._think_latent_full(available_tools, requirements)
         if latent_mode == "kv":
             return self._think_latent_kv(available_tools, requirements)
+        if latent_mode == "nothink":
+            self.think_cycle += 1
+            return "FORCE_DECIDE"
 
         max_tokens = self._get_role_cap() 
         self.think_cycle += 1
@@ -2223,6 +2244,7 @@ Your next action:"""
                           f"(changed: {', '.join(changed)})")
                 self._think_context_key = snap
 
+        usage.tokens(input_ids.shape[1], 0)
         hit_token_ceiling = False
         hit_degenerate = False
         hit_eos = False
@@ -2563,6 +2585,7 @@ Your next action:"""
                     )
                     gen_tokens = self._count_tokens(generated_text)
                     self._record_decide_forwards(1 + gen_tokens)
+                    usage.tokens(self._count_tokens(decide_suffix), gen_tokens)
                     extra_slots = self._count_tokens(decide_suffix) + gen_tokens
                     if work_mem is not None and self.latent_mem is not None:
                         work_slots = int(getattr(work_mem, "slots", 0) or 0)
@@ -2646,6 +2669,7 @@ Your next action:"""
                     outputs = self.model.generate(**inputs, **gen_kwargs)
                 generated_tokens = outputs[0][prompt_len:]
                 self._record_decide_forwards(1 + int(len(generated_tokens)))
+                usage.tokens(prompt_len, len(generated_tokens))
                 decide_slots = int(prompt_len) + int(len(generated_tokens))
                 if decide_slots > self.peak_kv_slots:
                     self.peak_kv_slots = decide_slots
@@ -3093,6 +3117,9 @@ Your next action:"""
     # changes between attempt 1 and attempt 15 of the same deterministically
     # blocked call; two is enough to establish the agent is repeating it.
     MAX_DISABLED_TOOL_ATTEMPTS = 2
+    # A script the pre-run check stops is not charged; after this many, scripts
+    # run (and are charged) whatever the check says.
+    MAX_STATIC_CODE_REJECTS = 2
     # PATCH 49. Ceiling on one tool result as it enters this agent's
     # context (receive_tool_result): longer results keep the first
     # TOOL_RESULT_HEAD_CHARS and the last TOOL_RESULT_TAIL_CHARS around a
@@ -3274,6 +3301,20 @@ Your next action:"""
         })
         self.message.push(event)
 
+    @staticmethod
+    def _call_was_cut_off(text) -> bool:
+        """True for a JSON call that stops before its closing brace, also when
+        the cut fell on a "}" inside the script."""
+        if not text.startswith("{"):
+            return False
+        if not text.endswith("}"):
+            return True
+        try:
+            json.loads(text, strict=False)
+        except json.JSONDecodeError as e:
+            return e.msg.startswith("Unterminated string")
+        return False
+
     def request_tool(self, payload):
         """Calls an external tool."""
         if not self._role_may_tool:
@@ -3285,10 +3326,21 @@ Your next action:"""
                 or not isinstance(payload.get("tool_name"), str)
                 or not payload["tool_name"].strip()
                 or not isinstance(payload.get("args"), dict)):
-            self.fail_reason = (
-                "TOOL Action Failed: Payload must be a JSON object with non-empty "
-                "string 'tool_name' and dict 'args'."
-            )
+            text = payload.strip() if isinstance(payload, str) else ""
+            if text.startswith("```"):
+                text = self._strip_leading_json_fence(text)
+            if self._call_was_cut_off(text):
+                self.fail_reason = (
+                    "TOOL Action Failed: your call was TRUNCATED -- it hit the length "
+                    "limit before the closing braces, so nothing ran. The format was "
+                    "fine; the code was too long. Send a shorter script: under 25 "
+                    "lines, no comments, only the calculation."
+                )
+            else:
+                self.fail_reason = (
+                    "TOOL Action Failed: Payload must be a JSON object with non-empty "
+                    "string 'tool_name' and dict 'args'."
+                )
             print(f"  [request_tool() REJECTED] payload={payload!r}")
             return
 
@@ -3352,6 +3404,21 @@ Your next action:"""
             print(f"  [request_tool() BLOCKED - circuit breaker after "
                   f"{self.MAX_CONSECUTIVE_TOOL_FAILURES} consecutive failures] {tool_name}")
             return
+
+        if tool_name == "run_code" and isinstance(args.get("code_string"), str):
+            code, problem = check_script(args["code_string"], self.tool_domain)
+            if code != args["code_string"]:
+                print("  [request_tool() CODE REPAIRED] typographic minus signs replaced")
+                args = {**args, "code_string": code}
+            if problem and self.static_code_rejects < self.MAX_STATIC_CODE_REJECTS:
+                self.static_code_rejects += 1
+                self.fail_reason = (
+                    f"Your script was not run: {problem} Fix that and send the whole "
+                    f"script again. This did not use up a tool call."
+                )
+                print(f"  [request_tool() NOT RUN - pre-run check "
+                      f"{self.static_code_rejects}/{self.MAX_STATIC_CODE_REJECTS}] {problem}")
+                return
 
         self.node.tool_call_count = getattr(self.node, "tool_call_count", 0) + 1
 
@@ -3539,12 +3606,17 @@ Your next action:"""
             # No think() once the cap is hit (or SPAWN is closed): its
             # generation is the bulk of a tick's think_tick cost, and it can
             # only feed a THINK that decide() is no longer allowed to return.
-            action, payload = self.decide(available_roles, available_tools, requirements)
+            with usage.call("decide"):
+                action, payload = self.decide(available_roles, available_tools, requirements)
         else:
-            action = self.think(available_roles, available_tools, requirements)
+            with usage.call("think"):
+                before = self._total_generated + self.latent_think_steps
+                action = self.think(available_roles, available_tools, requirements)
+                usage.tokens(0, self._total_generated + self.latent_think_steps - before)
 
             if action == "FORCE_DECIDE" or (action in self.action_tokens and action != "THINK"):
-                action, payload = self.decide(available_roles, available_tools, requirements)
+                with usage.call("decide"):
+                    action, payload = self.decide(available_roles, available_tools, requirements)
             else:
                 payload = self.thought_process
 

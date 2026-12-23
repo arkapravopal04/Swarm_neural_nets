@@ -215,17 +215,26 @@ def think_first_split(d):
     answers = {r["id"]: r for r in read_jsonl(Path(d) / "answers.jsonl")}
     got = grade([answers[r["id"]] for r in rows if r["id"] in answers])
     print(f"\n{d}: think first")
-    for who in ("thinker", "colony"):
+    for who in ("thinker", "thinker_fallback", "colony"):
         ids = [r["id"] for r in rows if r["resolved_by"] == who]
+        if who == "thinker_fallback" and not ids:
+            continue
         print(f"  settled by the {who}: {sum(got.get(i, 0) for i in ids):.0f} / {len(ids)} right")
     # A thinker that raised has no answer of its own: grading its missing
     # fallback as 0 would tilt the comparison toward the colony.
     crashed = [r["id"] for r in rows if r.get("thinker_error")]
     if crashed:
         print(f"  thinker raised on {crashed}: left out of the comparison below")
-    colony_rows = [r for r in rows if r["resolved_by"] == "colony" and not r.get("thinker_error")]
+    colony_rows = [r for r in rows if r["resolved_by"] in ("colony", "thinker_fallback")
+                   and not r.get("thinker_error")]
     if not colony_rows:
         return
+    # Where the thinker's answer shipped, answers.jsonl holds that one: the
+    # comparison needs the colony's own, kept in the summary row.
+    shadow = [r for r in colony_rows if r["resolved_by"] == "thinker_fallback"]
+    if shadow:
+        got = {**got, **grade([{"id": r["id"], "answer": r.get("colony_answer"),
+                                "unit": answers.get(r["id"], {}).get("unit")} for r in shadow])}
     fallback = grade([{"id": r["id"], "answer": r.get("fallback_answer"),
                        "unit": answers.get(r["id"], {}).get("unit")} for r in colony_rows])
     c = sum(got.get(r["id"], 0) for r in colony_rows)
@@ -711,7 +720,7 @@ def main(argv=None):
     lab.add_argument("--max-vram-ratio", type=float, default=0.60)
     lab.add_argument("--max-oom", type=int, default=0)
     lab.add_argument("--max-error-rows", type=int, default=0)
-    lab.add_argument("--arm-mode", choices=("kv", "full"), default=None,
+    lab.add_argument("--arm-mode", choices=("kv", "full", "nothink"), default=None,
                      help="mode every arm row must have run in (default: any one non-off mode)")
     lab.add_argument("--expected-ids-file", default=None,
                      help="file with one item id per line; every gradable one must be scored")

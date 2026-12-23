@@ -24,6 +24,7 @@ Not here yet (later M0 / M2): the structured event recorder, tier 0 with the
 tool registry disabled, and an answer taken from the tool output.
 """
 import gc
+import hashlib
 import json
 import os
 import random
@@ -221,6 +222,12 @@ def _summary(item, orch, status, seconds, peak_mb, error=None):
                           if root is not None and getattr(orch, "root_task_id", None) is not None else []),
         "root_respawns": (getattr(orch, "respawn_counts", {}) or {}).get(getattr(orch, "root_task_id", None), 0),
         "tool_calls": getattr(orch, "tool_calls_executed", 0),
+        # A script stopped by the clock can finish on a faster machine: the one
+        # thing in a run its seed does not fix.
+        "tool_timeouts": counts.get("tool_timeout", 0),
+        # Real tokens and seconds per kind of call. "budget" and "energy_left"
+        # above are not GPU cost.
+        "usage": orch.usage.summary() if hasattr(getattr(orch, "usage", None), "summary") else {},
         **_thinker_fields(orch),
         **(_safe_latent_telemetry(orch)),
     }
@@ -259,6 +266,9 @@ def _thinker_fields(orch):
         "thinker_tokens": [r.get("tokens") for r in runs],
         "fallback_answer": result.get("fallback_line"),
         "plan_source": result.get("plan_source"),
+        # Set when the thinker's answer shipped instead of the colony's.
+        "colony_answer": getattr(orch, "colony_answer", None),
+        "colony_error": getattr(orch, "colony_error", None),
     }
 
 
@@ -279,7 +289,7 @@ def _mount_fixture(item, fixtures_root, manifest, work):
 # is included by prefix; values are normalised so equivalent spellings match.
 _STAMP_ENV_KEYS = (
     "HIVE_SERVING", "HIVE_DTYPE", "HIVE_ADAPTER_PATH", "HIVE_ENTITY_NOTE", "HIVE_BASE_REVISION",
-    "HIVE_BUDGET_OVERRIDE",
+    "HIVE_BUDGET_OVERRIDE", "HIVE_THINK_FALLBACK",
 )
 _STAMP_ENV_PREFIXES = ("HIVE_LATENT", "HIVE_JUDGE_THINK")
 RUN_STAMP_FILE = "bench_stamp.json"
@@ -312,6 +322,8 @@ def _stamp_value(key, raw):
         return v or "legacy"   # unset serves legacy (serving.is_v2)
     if key == "HIVE_ENTITY_NOTE":
         return v or "0"
+    if key == "HIVE_THINK_FALLBACK":
+        return "0" if v in ("0", "false", "off", "no") else "1"   # thinker.ship_fallback
     if key == "HIVE_JUDGE_THINK":
         return "1" if v in ("1", "true", "on", "yes") else ""
     return v
@@ -335,6 +347,7 @@ def _run_stamp(seed):
         if v or k in _STAMP_ENV_KEYS or k == "HIVE_LATENT":
             stamp[k] = v
     stamp["seed"] = int(seed)
+    stamp["item_seed"] = "sha256(seed:id)"
     return stamp
 
 
@@ -360,9 +373,21 @@ def _check_run_stamp(out, seed, *, resuming):
     path.write_text(json.dumps(new, indent=1, sort_keys=True), encoding="utf-8")
 
 
-def run_bench(make_colony, items, out_dir, fixtures_root=None, manifest=None, seed=24):
+def item_seed(seed, item_id):
+    """One item's seed, from the run seed and the item's id. It used to be
+    seed*1000 + the item's place in the list, so a subset or a reordered list
+    ran the same item on another seed."""
+    digest = hashlib.sha256(f"{int(seed)}:{item_id}".encode("utf-8")).hexdigest()
+    return int(digest[:8], 16) & 0x7FFFFFFF
+
+
+def run_bench(make_colony, items, out_dir, fixtures_root=None, manifest=None, seed=24, shard=None):
     """Run every item not yet answered in out_dir. Returns the summary rows
-    written this call."""
+    written this call. shard=(k, n) runs only every n-th item from the k-th,
+    for one worker per GPU. An item's seed comes from its id (item_seed), so
+    shards, subsets and reordered lists all give it the same one."""
+    if shard is not None and not 0 <= shard[0] < shard[1]:
+        raise ValueError(f"shard={shard!r}: expected (k, n) with 0 <= k < n")
     out = Path(out_dir)
     (out / "logs").mkdir(parents=True, exist_ok=True)
     answers_path, summary_path = out / "answers.jsonl", out / "summary.jsonl"
@@ -384,18 +409,26 @@ def run_bench(make_colony, items, out_dir, fixtures_root=None, manifest=None, se
         _tools = None
     written = []
     for i, item in enumerate(items):
+        if shard is not None and i % shard[1] != shard[0]:
+            continue
         if item["id"] in done:
             print(f"[bench] {item['id']}: already answered -- skipped (resume).")
             continue
-        item_seed = seed * 1000 + i
-        random.seed(item_seed)
+        this_seed = item_seed(seed, item["id"])
+        random.seed(this_seed)
         if np is not None:
-            np.random.seed(item_seed % (2 ** 32))
+            np.random.seed(this_seed)
         if torch is not None:
-            torch.manual_seed(item_seed)
+            torch.manual_seed(this_seed)
             if torch.cuda.is_available():
                 torch.cuda.reset_peak_memory_stats()
         work = out / "work" / item["id"]
+        if work.exists():
+            # An interrupted attempt left files the sandbox would show to this one.
+            k = 1
+            while (stale := work.with_name(f"{work.name}.attempt{k}")).exists():
+                k += 1
+            work.rename(stale)
         work.mkdir(parents=True, exist_ok=True)
         artifacts_dir = work / "artifacts"
         artifacts_dir.mkdir(parents=True, exist_ok=True)
@@ -422,7 +455,7 @@ def run_bench(make_colony, items, out_dir, fixtures_root=None, manifest=None, se
             sys.stdout = _Tee(real_stdout, log)
             sys.stderr = _Tee(real_stderr, log)
             try:
-                print(f"[bench] item {item['id']} (tier {item.get('tier')}) seed={item_seed}"
+                print(f"[bench] item {item['id']} (tier {item.get('tier')}) seed={this_seed}"
                       + (f" fixture={fixture}" if fixture else ""))
                 if mount_error:
                     raise RuntimeError(mount_error)
@@ -459,6 +492,44 @@ def run_bench(make_colony, items, out_dir, fixtures_root=None, manifest=None, se
         if torch is not None and torch.cuda.is_available():
             torch.cuda.empty_cache()
     return written
+
+
+def merge_shards(items, out_dir, shard_dirs):
+    """Join shard folders into out_dir, rows in `items` order. Returns the ids
+    with no answer. The shard folders are left as they are."""
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    order = {it["id"]: i for i, it in enumerate(items)}
+    answered = set()
+    in_shards = {r["id"] for d in shard_dirs for r in _heal_jsonl(Path(d) / "answers.jsonl")}
+    only_here = [r["id"] for r in _heal_jsonl(out / "answers.jsonl") if r["id"] not in in_shards]
+    if only_here:
+        raise ValueError(f"{out} already holds answers no shard has ({only_here[:5]}...): "
+                         "merging would drop them. Use a new folder.")
+    for name in ("answers.jsonl", "summary.jsonl", "thinker.jsonl"):
+        rows = []
+        for d in shard_dirs:
+            if (Path(d) / name).exists():
+                rows += _heal_jsonl(Path(d) / name, id_key="id")
+        ids = [r["id"] for r in rows]
+        if len(ids) != len(set(ids)):
+            raise ValueError(f"{name}: the same item is in two shards")
+        rows.sort(key=lambda r: order.get(r["id"], len(order)))
+        with open(out / name, "w", encoding="utf-8") as f:
+            f.writelines(json.dumps(r, ensure_ascii=False) + "\n" for r in rows)
+        if name == "answers.jsonl":
+            answered = set(ids)
+    traces = [(Path(d) / "energy_trace.jsonl").read_text(encoding="utf-8")
+              for d in shard_dirs if (Path(d) / "energy_trace.jsonl").exists()]
+    if traces:
+        (out / "energy_trace.jsonl").write_text("".join(traces), encoding="utf-8")
+    (out / "logs").mkdir(exist_ok=True)
+    for d in shard_dirs:
+        for log in (Path(d) / "logs").glob("*.log"):
+            shutil.copy2(log, out / "logs" / log.name)
+        if (Path(d) / RUN_STAMP_FILE).exists():
+            shutil.copy2(Path(d) / RUN_STAMP_FILE, out / RUN_STAMP_FILE)
+    return [i for i in order if i not in answered]
 
 
 def run_ab(make_colony, items, out_dir, arms=("off", "full"), fixtures_root=None, manifest=None, seed=24, **kwargs):

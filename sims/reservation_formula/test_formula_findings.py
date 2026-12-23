@@ -176,7 +176,7 @@ def _ceiling(orch_kwargs, kind, k=0, spawned=True):
 
 def test_rec_executor_task_ceiling_is_todays_flat_81():
     """4 attempts at p75 of a successful executor attempt (e=27) is 108:
-    MAX_TASK_ATTEMPTS + 1 = 4 attempts."""
+    TASK_CEILING_ATTEMPTS = 4 attempts."""
     assert _ceiling(REC, "exec") == 108
 
 

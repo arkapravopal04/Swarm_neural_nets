@@ -299,7 +299,7 @@ _STAGE_OUTPUT_FILES = (
     "answers.jsonl", "summary.jsonl", "thinker.jsonl", "run_meta.json", "bench_stamp.json",
     "hive_energy_trace.jsonl", "watch_tower_gate.json",
 )
-_STAGE_OUTPUT_DIRS = ("off", "kv", "full", "canaries", "smoke", "logs", "work", "ghosts", "watch_tower_stage_c")
+_STAGE_OUTPUT_DIRS = ("off", "kv", "full", "nothink", "canaries", "smoke", "logs", "work", "ghosts", "watch_tower_stage_c")
 
 
 def _wipe_stage_outputs(out_path):
@@ -600,6 +600,20 @@ def _validate_plan_prereqs(run_name, plan, splits, prompts):
         _resolve_items(plan["item_ids"], prompts, include_canaries=bool(plan.get("canary_ids")))
 
 
+def _secret_files_present(bench_dir=None):
+    """Benchmark files that must not be on the machine that runs model-written
+    code: the answer keys and the sealed hold-out."""
+    import hive_grader
+    root = Path(bench_dir) if bench_dir else Path(hive_grader.DEFAULT_BENCH)
+    names = (*hive_grader.KEY_FILES, "holdout", "references", "fixtures/holdout",
+             "candidate_only/holdout_prompts.jsonl")
+    return [n for n in names if (root / n).exists()]
+
+
+def _on_colab():
+    return os.path.isdir("/content")
+
+
 def _check_grader_key_available():
     """Return (available: bool, detail: str) by probing hive_grader.load_problems()."""
     try:
@@ -721,10 +735,12 @@ def _run_ab_run(run_name, args, out_dir, items, arms, fixtures_root, manifest, *
                       f"telemetry={v['telemetry_error_ids']}", flush=True)
     canaries_ok = all(c["passed"] for c in canary_health.values())
 
-    non_skipped = [ev for ev in eval_summary.values() if not ev.get("skipped") and not ev.get("error")]
+    # The no-think control is there to be read, not to pass or fail the stage.
+    gated = {k: ev for k, ev in eval_summary.items() if k != "nothink_vs_off"}
+    non_skipped = [ev for ev in gated.values() if not ev.get("skipped") and not ev.get("error")]
     passed = (
-        bool(eval_summary)
-        and len(non_skipped) == len(eval_summary)
+        bool(gated)
+        and len(non_skipped) == len(gated)
         and all(bool(ev.get("passed")) for ev in non_skipped)
         and canaries_ok
     )
@@ -974,6 +990,18 @@ def main(argv=None):
         help="Grading keys are not on this machine: run A/B inference anyway (the in-session "
              "A/B verdict fails closed) and grade later with colony_gates.py latent_ab",
     )
+    parser.add_argument(
+        "--allow-keys",
+        action="store_true",
+        help="Start on Colab even though answer keys or the hold-out are on this machine "
+             "(the code sandbox is not a safe wall in front of them)",
+    )
+    parser.add_argument(
+        "--nothink-arm",
+        action="store_true",
+        help="Add HIVE_LATENT=nothink (think() skipped, no latent steps) to the A/B stages as a "
+             "control; reported against 'off', never part of the verdict",
+    )
     parser.add_argument("--dry-run", action="store_true", help="Validate plan, splits, and prompt files without loading model")
 
     args = parser.parse_args(argv)
@@ -1021,6 +1049,8 @@ def main(argv=None):
     plans = {}
     for st in stages:
         plan = _resolve_plan(st, splits, tier0_ids, os.environ.get("HIVE_LATENT"))
+        if args.nothink_arm and st in ("g2", "g3", "g6"):
+            plan["arms"] = tuple(plan["arms"]) + ("nothink",)
         _validate_plan_prereqs(st, plan, splits, prompts)
         plans[st] = plan
         all_ids = plan["item_ids"] + plan["canary_ids"]
@@ -1040,6 +1070,13 @@ def main(argv=None):
             preflight_problems.append(
                 f"grader keys unavailable ({key_detail}); A/B stages would fail closed. "
                 "Upload the keys, or pass --grade-locally and grade the A/B folders on your machine.")
+
+    if _on_colab() and not args.allow_keys:
+        secret = _secret_files_present()
+        if secret:
+            preflight_problems.append(
+                f"answer keys or hold-out files are on this machine: {', '.join(secret)}. Model-written "
+                "code runs here. Delete them and use --grade-locally (or pass --allow-keys).")
 
     if str(adapter_path).strip().lower() != "none" and not os.path.isdir(adapter_path):
         preflight_problems.append(f"adapter folder not found: {adapter_path}")

@@ -48,9 +48,33 @@ def test_agreement_settles_the_request_without_a_colony():
     assert orch.root_task_id is None and not orch.live_agents
 
 
+def test_disagreement_ships_the_thinkers_answer_and_keeps_the_colonys():
+    orch = _orch(DISAGREE)
+    assert orch.run(Q) == "ANSWER: 2300"
+    assert orch.resolved_by == "thinker_fallback" and orch.colony_answer == "colony answer"
+
+
+def test_the_colony_answer_ships_when_the_switch_is_off(monkeypatch):
+    monkeypatch.setenv("HIVE_THINK_FALLBACK", "0")
+    orch = _orch(DISAGREE)
+    assert orch.run(Q) == "colony answer"
+    assert orch.resolved_by == "colony" and orch.colony_answer is None
+
+
+def test_a_prose_fallback_never_replaces_the_colony():
+    orch = _orch(["use a phased plan with two teams", "NONE", "split the budget"])
+    assert orch.run(Q) == "colony answer" and orch.resolved_by == "colony"
+
+
+def test_a_plan_only_thinker_never_replaces_the_colony():
+    orch = _orch(DISAGREE)
+    orch.thinker.settle = False
+    assert orch.run(Q) == "colony answer" and orch.resolved_by == "colony"
+
+
 def test_disagreement_runs_the_colony_with_the_plan_in_think_seeds_only():
     orch = _orch(DISAGREE)
-    assert orch.run(Q) == "colony answer" and orch.resolved_by == "colony"
+    orch.run(Q)
     agent = _root_agent(orch)
     assert "SHARED PLAN" in agent._build_thinking_seed(requirements=[], available_tools=["run_code"])
     for role in ("decomposer", "executor"):
@@ -74,7 +98,8 @@ def test_the_bench_records_who_settled_it_and_keeps_the_trace(tmp_path):
     answers = iter([AGREE, DISAGREE])
     items = [{"id": "T3-98", "tier": 3, "text": Q}, {"id": "T3-99", "tier": 3, "text": Q}]
     rows = bench_runner.run_bench(lambda: _orch(next(answers)), items, tmp_path)
-    assert [r["resolved_by"] for r in rows] == ["thinker", "colony"]
+    assert [r["resolved_by"] for r in rows] == ["thinker", "thinker_fallback"]
+    assert rows[1]["colony_answer"] == "colony answer"
     assert rows[0]["root_children"] == [] and rows[0]["budget"] is None
     assert rows[1]["fallback_answer"] == "ANSWER: 2300" and rows[1]["thinker_answers"] == DISAGREE
     trace = [json.loads(l) for l in (tmp_path / "thinker.jsonl").read_text(encoding="utf-8").splitlines()]
@@ -103,5 +128,16 @@ def test_the_gate_split_and_the_paired_comparison(tmp_path, monkeypatch, capsys)
     assert "settled by the thinker: 1 / 1" in out and "settled by the colony: 2 / 3" in out
     assert "thinker raised on ['D']" in out                    # left out of the pairing
     assert "colony 1 vs the thinker's own best answer 2" in out and "Here: colony below" in out
+    # The same run with the thinker's answer shipped for B: the pairing still
+    # scores the colony's own answer, from the summary row.
+    rows = [json.loads(l) for l in (tmp_path / "summary.jsonl").read_text(encoding="utf-8").splitlines()]
+    rows[1].update(resolved_by="thinker_fallback", colony_answer="6")
+    shipped = tmp_path / "shipped"
+    shipped.mkdir()
+    _write(shipped / "summary.jsonl", rows)
+    _write(shipped / "answers.jsonl", [{"id": i, "answer": a}
+                                       for i, a in (("A", "5"), ("B", "7"), ("C", "1"), ("D", "2"))])
+    colony_gates.think_first_split(shipped)
+    assert "colony 1 vs the thinker's own best answer 2" in capsys.readouterr().out
     colony_gates.main(["p1", str(tmp_path)])                    # p1 skips the settled item
     assert "3/3 items passed down whole" in capsys.readouterr().out

@@ -65,8 +65,8 @@ self.embedding_dim = embedding_dima   # NameError on every construction
 ```
 
 Every ghost, every success-cache hit, every "learns from failure" claim runs
-through `MemoryStore.__init__`. It raises before the object exists. This is
-already Phase 0 in `outreach/PLAN.md`; it belongs here too, because **ghost
+through `MemoryStore.__init__`. It raises before the object exists. It belongs
+here because **ghost
 extraction is the observability layer that Phase 2 is about to make harder** —
 fix it before you remove the text it reads.
 
@@ -87,13 +87,10 @@ conclusion, which is precisely backwards for a hand-off experiment.
 which is the other place it is used. The bug is the call site. See §4.3 for the
 replacement, and §8.1 for why the fix is not just `[-n:]`.
 
-### 1.4 `fine_tuning.py` is empty and untracked
+### 1.4 `fine_tuning.py` was empty and untracked (fixed)
 
-0 bytes locally, and `.gitignore` lists it, so `git ls-files` does not know it.
-The README calls it the QLoRA pipeline that "trains Qwen3-4B on ~800 validated
-examples." Anyone following the outreach plan will click it and find nothing.
-Either commit it or drop the claim — with 63 targets about to read this repo, a
-dead link in the reproducibility section costs more than the file does.
+It was 0 bytes and gitignored while the README described it as the training
+pipeline. The v2 training script is now committed.
 
 ---
 
@@ -273,7 +270,7 @@ measures what the sinks are worth rather than assuming it.
 ### 4.4 Run the three probes and commit `probes/RESULTS.md`
 
 On the trained adapter, on a real GPU. Roughly one hour of the first session.
-Eight outreach targets and every number in §2 are gated on this file existing.
+Every number in §2 is gated on this file existing.
 
 **Read probe 3 as a pass/fail before reading it as a measurement:**
 `SPLICE_OFFSET` must land at KL ≈ 0 against `GOLD` — not close, *identical to
@@ -665,7 +662,7 @@ differences; **use the HuggingFace backend for the comparison.**
 
 ## 11 · The two compute sessions
 
-`outreach/PLAN.md` says there are two. Here is what they are for.
+There are two. Here is what they are for.
 
 ### Session 1 — measure, do not train
 
@@ -676,7 +673,7 @@ differences; **use the HuggingFace backend for the comparison.**
 | ~3 h | §10.1 fidelity benchmark, all arms | picks `n_last`; **this is the central figure** |
 | ~3 h | §10.2 colony A/B, text vs latent | the systems result |
 
-No training. Every number that gates outreach comes out of this session, and
+No training. Every headline number comes out of this session, and
 nothing in it can fail in a way that wastes the whole run.
 
 ### Session 2 — held in reserve, deliberately

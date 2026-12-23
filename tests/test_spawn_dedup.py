@@ -239,6 +239,7 @@ def test_cosine_threshold():
     _tree(orch)
     base = _add(orch, "X", "1.0|anchor", status=2, parent_task_id="root", result="r")
     base.description_embedding = orch._embed_description("1.0|anchor")
+    base.description = "anchor"          # the number is the embedder's, not the task's
     hi = orch._embed_description(f"{SPAWN_DEDUP_COSINE + 0.01}|reworded")
     lo = orch._embed_description(f"{SPAWN_DEDUP_COSINE - 0.05}|sibling")
     assert orch._find_duplicate_task("reworded", hi, "A")[0] == "X"

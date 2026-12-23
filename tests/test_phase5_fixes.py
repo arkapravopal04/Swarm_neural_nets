@@ -393,7 +393,8 @@ def test_d11_prompt_alignment_ast_hash_and_v1b_abandoned():
             fh.write("\ndef record_decision_text(text):\n    return 'CHANGED'\n")
         assert serving.prompt_builder_hash(tmp) != h1
 
-    # v1b_spawn populates abandoned siblings without failing.
+    # v1b_spawn runs the real handler: a re-issue of a subtask that was given
+    # up on starts nothing (H-7), so the U2 "-redo" gold no longer validates.
     state = R.State(
         role="decomposer", generation=0,
         request="Find A and write B.", task="Find A and write B.", has_spawned=True,
@@ -402,7 +403,8 @@ def test_d11_prompt_alignment_ast_hash_and_v1b_abandoned():
             R.child_row("Write B.", "abandoned", "b"),
         ],
     )
-    assert V.v1b_spawn(state, 'ACTION: SPAWN\nPAYLOAD: {"subtasks": [{"label": "b-redo", "role": "executor", "task": "Write B.", "dependencies": []}]}') is None
+    assert V.v1b_spawn(state, 'ACTION: SPAWN\nPAYLOAD: {"subtasks": [{"label": "b-redo", "role": "executor", "task": "Write B.", "dependencies": []}]}') == (
+        "V1b batch changed: 0 spawned + 0 queued != 1")
 
 
 # --------------------------------------------------------------------------- D12
