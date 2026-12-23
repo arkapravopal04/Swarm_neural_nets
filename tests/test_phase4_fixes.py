@@ -92,12 +92,15 @@ def test_v21_s0_adapter_installed_and_main_auto_enables_v2(monkeypatch):
 
     monkeypatch.delenv("HIVE_SERVING", raising=False)
     monkeypatch.delitem(sys.modules, "main", raising=False)
+    had_memory_state = "memory_state" in sys.modules
     main_mod = importlib.import_module("main")
     try:
         main_mod.load_model(str(adapter_dir))
         assert os.environ.get("HIVE_SERVING") == "v2"
     finally:
         monkeypatch.delitem(sys.modules, "main", raising=False)
+        if not had_memory_state:      # it was loaded against the fake faiss above
+            sys.modules.pop("memory_state", None)
 
 
 # ------------------------------------------------ E1, E2, E6, E10 hive_grader & thinker

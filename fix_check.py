@@ -6,7 +6,8 @@ fix_check_kaggle.ipynb gives one prompt to three colonies:
     repeat     the same prompt and seed: must be the same run (H-3)
     refuse     every report of one subtask is refused on purpose, because a
                healthy run never reaches the retry and give-up code
-and prints one line per fix: PASS (it came up and held), FAIL, or NOT SEEN
+and prints one line per fix (PARTS: every part of the request is handed out, in
+full): PASS (it came up and held), FAIL, or NOT SEEN
 (it never came up; only the CPU tests cover it). It only watches: the one thing
 it changes is the judge's verdict on that one subtask.
 """
@@ -15,7 +16,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 import bench_runner
-from text_utils import redo_key
+from text_utils import ask_coverage, asked_text, content_stems, figure_values, redo_key, request_ask_groups, request_asks
 
 RUNS = ("normal", "repeat", "refuse")
 ITEM_ID = "prompt"            # one id, so every run gets the same seed (bench_runner.item_seed)
@@ -30,10 +31,21 @@ class Watch:
         self.left_running, self.stopped_with_open_work = [], 0
         self.wrong_labels, self.number_labels = [], 0
         self.refused_task, self.refusals = None, 0
+        self.links, self.lost_in_link = 0, []
 
     def attach(self, orch, refuse=False):
         self.orch = orch
         abandon, resolve = orch._abandon_task, orch._resolve_batch_dependencies
+        duplicate = orch._find_duplicate_task
+
+        def watched_duplicate(description, *a, **k):
+            found = duplicate(description, *a, **k)
+            if found is not None:
+                self.links += 1
+                done = orch.task_graph.tasks[found[0]].description
+                if set(figure_values(description)) - set(figure_values(done)):
+                    self.lost_in_link.append(description)
+            return found
 
         def watched_abandon(task_id, *a, **k):
             had_open = self._open_below(task_id)
@@ -51,6 +63,7 @@ class Watch:
                         self.wrong_labels.append(label)
             return resolve(prepared, label_to_id, *a, **k)
         orch._abandon_task, orch._resolve_batch_dependencies = watched_abandon, watched_resolve
+        orch._find_duplicate_task = watched_duplicate
         if refuse:
             decide = orch.judge.decide
 
@@ -159,7 +172,9 @@ def _judge_one(run):
     put("H-9", watch.wrong_labels, watch.number_labels,
         f"{len(watch.wrong_labels)} wrong labels, {watch.number_labels} numeric labels")
     n = counts.get("spawn_dedup_different_question", 0)
-    put("H-10", False, n, f"{n} close pairs kept apart")
+    lost = watch.lost_in_link
+    put("H-10", lost, n or watch.links, f"{watch.links} repeats linked, {len(lost)} of them asked for more "
+                                        f"than the finished one; {n} close pairs kept apart")
     batches = {}
     for t in tasks.values():
         batches.setdefault((t.parent_task_id, getattr(orch, "spawn_plan_of", {}).get(t.task_id)), []).append(
@@ -176,6 +191,27 @@ def _judge_one(run):
             above = tasks[above].parent_task_id
     n = counts.get("dependency_on_waiting_task_dropped", 0)
     put("H-12", circular, n, f"{circular} subtasks waiting for their own parent, {n} dropped")
+    request = (orch.spec or {}).get("raw_text") or ""
+    given = [t.description for t in tasks.values() if t.task_id != orch.root_task_id]
+    def plain(text):
+        return " ".join(text.lower().split()).rstrip(" .?!")
+
+    def lost(rest):
+        """Whether what follows the comma was handed to nobody at all."""
+        words = " ".join(given)
+        stems = content_stems(rest)
+        return bool(set(figure_values(rest)) - set(figure_values(words))
+                    or (stems and len(stems & content_stems(words)) * 2 < len(stems)))
+
+    # Cut short = a part of the request that stops where the user wrote a comma.
+    wholes = [plain(full) for g in request_ask_groups(request) for _, full in g]
+    cut = [d for d in given
+           if any(plain(d) + "," in w and lost(w.split(plain(d) + ",", 1)[1]) for w in wholes)]
+    asks = request_asks(request)
+    everything = " ".join(asked_text(d) for d in given)
+    skipped = [a for a, _, ok in ask_coverage(asks, everything, distinctive=True) if not ok]
+    put("PARTS", cut or skipped, len(asks) > 1,
+        f"{len(asks)} parts, {len(skipped)} given to nobody, {len(cut)} handed out cut short")
     cost = row.get("usage") or {}
     silent = [k for k, v in cost.items() if k != "tool" and v["calls"] and not v["tokens_out"]]
     share = 100 * sum(v["seconds"] for v in cost.values()) / max(row["seconds"], 0.1)
@@ -221,8 +257,8 @@ def report(runs, expected=()):
     table["H-4"] = [("NOT SEEN", "-", "the thinker is off here; CPU tests only")]
     lines.append("")
     rank = ("FAIL", "PASS", "NOT SEEN")
-    for fix in sorted(table, key=lambda f: int(f[2:])):
+    for fix in sorted(table, key=lambda f: int(f[2:]) if f.startswith("H-") else 99):
         status, name, seen = min(table[fix], key=lambda r: rank.index(r[0]))
-        lines.append(f"{fix:<5} {status:<9} {name:<7} {seen}")
+        lines.append(f"{fix:<6}{status:<9} {name:<7} {seen}")
     lines += ["", "PASS: came up and held. NOT SEEN: never came up in these runs (CPU tests cover it)."]
     return "\n".join(lines)

@@ -58,7 +58,7 @@ def make(monkeypatch):
 
 
 def _lines(text):
-    return {l.split()[0]: l.split(None, 1)[1] for l in text.splitlines() if l.startswith("H-")}
+    return {l.split()[0]: l.split(None, 1)[1] for l in text.splitlines() if l.startswith(("H-", "PARTS"))}
 
 
 def _all(make, out):
@@ -89,7 +89,21 @@ def test_missing_fixes_are_called_out(make, tmp_path, monkeypatch):
         return orch
     got = _lines(fix_check.report([fix_check.run_one("refuse", "Count the valves and name the pump maker.",
                                                      old_build, tmp_path)]))
-    assert got["H-5"].startswith("FAIL") and got["H-7"].startswith("FAIL")
+    assert got["H-5"].startswith("FAIL") and got["H-7"].startswith("FAIL"), got
+
+
+@pytest.mark.parametrize("given, status", [
+    (["Find the gauges on line 4, line 5 and line 6.", "List the pump makers for the plant."], "PASS"),
+    (["Find the gauges on line 4.", "List the pump makers for the plant."], "FAIL"),      # cut at the comma
+    (["Find the gauges on line 4, line 5 and line 6."], "FAIL")])                          # one part left out
+def test_the_parts_row_sees_a_cut_or_missing_part(make, tmp_path, given, status):
+    run = fix_check.run_one("normal", "Count the valves.", make, tmp_path)
+    orch = run["watch"].orch
+    orch.spec["raw_text"] = "Find the gauges on line 4, line 5 and line 6. List the pump makers for the plant."
+    children = [t for t in orch.task_graph.tasks.values() if t.task_id != orch.root_task_id]
+    for i, task in enumerate(children):
+        task.description = given[i % len(given)]
+    assert fix_check._judge_one(run)["PARTS"][0] == status
 
 
 def test_two_different_runs_fail_h3():

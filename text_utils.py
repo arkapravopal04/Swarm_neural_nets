@@ -1013,13 +1013,15 @@ def asks_differ(a, b, strict=True):
     letter or "minimum"/"maximum" ("cutoff 12" / "cutoff 14" score 0.97), so a
     similarity score may link two tasks only when this finds nothing.
 
-    strict: any figure or name in one and not the other counts. Otherwise each
-    side must have one the other lacks -- for texts already known to be about
-    the same work, where one may just say more."""
+    strict: any figure or name in one and not the other counts. Otherwise `b`
+    is finished work on the same part and only what `a` asks BEYOND it counts:
+    b may say more, but a figure or a question only a has was never worked on
+    ("the total cost" was finished; "the total cost, doses at 180 each, and
+    the remaining budget" was not)."""
     a, b = str(a or ""), str(b or "")
 
     def clash(x, y):
-        return x != y if strict else bool(x - y and y - x)
+        return x != y if strict else bool(x - y)
     if clash(set(figure_values(a)), set(figure_values(b))):
         return "different figures"
     # A capitalised word the other text also has in lower case is no name.
@@ -1036,6 +1038,10 @@ def asks_differ(a, b, strict=True):
         means_b = {k for k, ws in group.items() if words_b & ws}
         if means_a and means_b and (means_a != means_b if strict else not means_a & means_b):
             return f"{'/'.join(sorted(means_a))} against {'/'.join(sorted(means_b))}"
+    if not strict:
+        for ask, fraction, _ in ask_coverage(request_asks(a), b):
+            if fraction == 0:
+                return f"also asks to {ask[:40]!r}"
     return None
 
 
@@ -3581,11 +3587,20 @@ def content_stems(text):
 
 
 def request_asks(text):
-    """The asks in a user request, in order. See the note above."""
-    if not text:
-        return []
-    asks = []
-    for line in str(text).splitlines():
+    """The asks in a user request, in order. See the note above. Each is cut
+    to the clause that names it, which is what the stem and cosine matching
+    needs; a subtask made from one uses its full words (request_ask_groups)."""
+    return list(dict.fromkeys(ask for group in request_ask_groups(text) for ask, _ in group))
+
+
+def request_ask_groups(text):
+    """The asks of a request, one list per sentence that has any, each ask as
+    (ask, full): the clause request_asks gives, and everything the user said
+    for it. "calculate the total cost of the van, all doses at 180 each, and
+    staff pay" is matched on its first clause, but handing that clause out as
+    the task lost the doses and the pay."""
+    groups = []
+    for line in str(text or "").splitlines():
         line = line.strip()
         if not line:
             continue
@@ -3598,17 +3613,24 @@ def request_asks(text):
             if not sentence:
                 continue
             if is_item:
-                asks.append(sentence)
+                groups.append([(sentence, sentence)])
                 continue
             clauses = _ask_clauses(sentence)
             whole_is_ask = bool(sentence.endswith("?")
                                 or _ASK_OPENER_RE.match(_strip_lead_in(sentence)))
             if len(clauses) >= 2 or (clauses and (not whole_is_ask
                                                    or _is_meta_ask(sentence))):
-                asks.extend(clauses)
+                groups.append(clauses)
             elif whole_is_ask and not _is_meta_ask(sentence):
-                asks.append(sentence)
-    return list(dict.fromkeys(asks))
+                groups.append([(sentence, sentence)])
+    return groups
+
+
+def asked_text(text):
+    """Only what a task asks for, without the background it quotes. Falls back
+    to the whole text when nothing in it reads as an ask."""
+    groups = request_ask_groups(text)
+    return " ".join(full for group in groups for _, full in group) or str(text or "")
 
 
 # PATCH 44. A one-sentence request lists its asks as clauses: "A community
@@ -3661,34 +3683,55 @@ def _is_meta_ask(clause):
     return bool(_META_ASK_RE.search(_strip_lead_in(clause)))
 
 
+# A lead that belongs to the ask after it ("Using the resident count, find
+# ..."), unlike background ("A garden has 12 plots, decide ...").
+_ORDINAL_LEAD_RE = re.compile(
+    r"^(?:first|second|third|fourth|fifth|sixth|next|then|also|finally|lastly)(?:ly)?\b[,:]?\s+",
+    re.IGNORECASE)
+_ASK_CONDITION_RE = re.compile(
+    r"^(?:using|given|with|without|based\s+on|assuming|if|for|from|after|before|considering|"
+    r"taking|excluding|including|ignoring)\b", re.IGNORECASE)
+
+
 def _ask_clauses(sentence):
-    """PATCH 44. The asks among one sentence's clauses, in order.
+    """PATCH 44. The asks among one sentence's clauses, in order, each as
+    (clause, full).
 
     A clause opening with an ask verb (after a lead-in such as "Help me"
     or "then") is an ask. A question clause ("what food should we bring?")
     after the first ask is an ask of its own. Any other clause is context
     or a modifier ("taking into account seniority, need, ...") and is left
-    out: folded into its ask it made the ask so long that a faithful goal
-    covered under a third of its stems. An instruction about the answer
-    ("explain your reasoning") is not a part of the problem and is dropped."""
-    out = []
-    started = after_meta = False
-    for raw in _ASK_CLAUSE_SPLIT_RE.split(sentence):
-        clause = raw.strip().rstrip(".!;:,").strip()
+    out of `clause`: folded into its ask it made the ask so long that a
+    faithful goal covered under a third of its stems. `full` keeps it: it runs
+    to where the next ask starts. An instruction about the answer ("explain
+    your reasoning") is not a part of the problem and is dropped."""
+    spans, start = [], 0
+    for m in _ASK_CLAUSE_SPLIT_RE.finditer(sentence):
+        spans.append((start, m.start()))
+        start = m.end()
+    spans.append((start, len(sentence)))
+    found, started = [], False       # (clause, where it starts, is a meta ask)
+    for a, b in spans:
+        clause = sentence[a:b].strip().rstrip(".!;:,").strip()
         if not clause:
             continue
         body = _strip_lead_in(clause)
         if _ASK_OPENER_RE.match(body) and not _ASK_VERB_AS_NOUN_RE.match(body):
             started = True
-            after_meta = _is_meta_ask(body)
-            if not after_meta:
-                out.append(body)
+            found.append((body, sentence.index(body, a), _is_meta_ask(body)))
+        elif started and (clause.endswith("?") or _WH_CLAUSE_RE.match(clause)):
+            found.append((clause, sentence.index(clause, a), False))
+    out = []
+    for i, (clause, at, meta) in enumerate(found):
+        if meta:
             continue
-        if not started:
-            continue
-        if clause.endswith("?") or _WH_CLAUSE_RE.match(clause):
-            after_meta = False
-            out.append(clause)
+        end = found[i + 1][1] if i + 1 < len(found) else len(sentence)
+        full = re.sub(r"(?:[\s,;:.!]|\b(?:and|then|please)\s*$)+$", "", sentence[at:end])
+        if i == 0:
+            lead = _ORDINAL_LEAD_RE.sub("", sentence[:at].strip())
+            if _ASK_CONDITION_RE.match(lead):
+                full = f"{lead} {full}"
+        out.append((clause, full if len(full) >= len(clause) else clause))
     return out
 
 

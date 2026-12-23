@@ -51,6 +51,8 @@ from text_utils import (
     figure_values,
     request_figure_labels,
     request_asks,
+    request_ask_groups,
+    asked_text,
     split_sentences,
     content_stems,
     normalize_identifier,
@@ -350,6 +352,8 @@ class Orchestrator:
         # task_id -> which SPAWN batch of the run it came from (_given_up_on).
         self.spawn_plan_of: Dict[str, int] = {}
         self._spawn_plans = 0
+        self._last_spawn_refused = 0
+        self._empty_spawns: Dict[str, int] = {}   # agent -> batches that held nothing new
 
         # task_id -> the last REPORT text seen for that task, whatever the
         # judge made of it. The salvage value when a task is abandoned:
@@ -2995,7 +2999,8 @@ class Orchestrator:
         if cos is None or cos < threshold:
             return None
         # Below the usual bar the two are already known to share a request
-        # part and one is finished, so only a contradiction keeps them apart.
+        # part and desc_b is finished, so desc_a is kept only when it asks for
+        # something desc_b did not.
         why = asks_differ(desc_a, desc_b, strict=threshold >= SPAWN_DEDUP_COSINE)
         if why:
             self.colony.record_verdict("spawn_dedup_different_question")
@@ -3233,22 +3238,34 @@ class Orchestrator:
 
     def _closest_plan_item_cosine(self, ask, prepared):
         """PATCH 44. Highest cosine between `ask` and a batch item or an
-        existing root child, or None without an embedder."""
+        existing root child, or None without an embedder. An item is compared
+        ask by ask (not the background it quotes), and each of its asks speaks
+        only for the request part it is closest to: questions in one request
+        share their subject, so "find the doses for 1,600 residents" is also
+        close to "find the nurse hours for the residents"."""
         if self.embed_model is None:
             return None
         ask_vec = self._embed_description(ask)
         if ask_vec is None:
             return None
-        vectors = []
-        for _, description, task_id in prepared:
-            vec = self._gate_description_embeddings.get(task_id)
-            if vec is None:
-                vec = self._embed_description(description)
-            vectors.append(vec)
-        vectors += [n.description_embedding for n in self.task_graph.tasks.values()
-                    if n.parent_task_id == self.root_task_id]
-        scores = [c for c in (_cosine(ask_vec, v) for v in vectors) if c is not None]
-        return max(scores) if scores else None
+        items = [d for _, d, _ in prepared]
+        items += [n.description for n in self.task_graph.tasks.values()
+                  if n.parent_task_id == self.root_task_id and n.description]
+        parts = request_asks((self.spec or {}).get("raw_text") or "")
+        for a in parts:
+            if a not in self._ask_vectors:
+                self._ask_vectors[a] = self._embed_description(a)
+        best = 0.0
+        for description in items:
+            for piece in request_asks(description) or [description]:
+                vec = self._embed_description(piece)
+                score = _cosine(ask_vec, vec)
+                if score is None:
+                    continue
+                if any((_cosine(self._ask_vectors[a], vec) or 0.0) > score for a in parts if a != ask):
+                    continue
+                best = max(best, score)
+        return best if items else None
 
     # PATCH 63. A task belongs to one request part when that part is at least
     # this close by embedding and this much closer than the next (runs 20-21:
@@ -3276,9 +3293,10 @@ class Orchestrator:
         covered = [a for a, _, ok in ask_coverage(asks, description, distinctive=True) if ok]
         return covered[0] if len(covered) == 1 else None
 
-    @staticmethod
-    def _anchored_description(part):
-        text = str(part).strip()
+    def _anchored_description(self, part):
+        """A request part as a task: the user's full words for it."""
+        groups = request_ask_groups((self.spec or {}).get("raw_text") or "")
+        text = next((full for g in groups for ask, full in g if ask == part), str(part)).strip()
         text = text[0].upper() + text[1:]
         return text if text.endswith((".", "?", "!")) else text + "."
 
@@ -3364,9 +3382,12 @@ class Orchestrator:
                   for kw in self.pending_overflow.get(parent_id, [])]
         covered_by_any = {}
         for text in texts:
-            for ask, _, covered in ask_coverage(asks, text, distinctive=True):
+            # Only what a subtask ASKS covers a part. One that quoted the
+            # request's opening sentence ("... a budget, 10 nurses") used to
+            # cover the nurse and budget questions nobody was working on.
+            for ask, _, covered in ask_coverage(asks, asked_text(text), distinctive=True):
                 covered_by_any[ask] = covered_by_any.get(ask, False) or covered
-        added = []
+        missing = []
         for i, ask in enumerate(asks):
             if ask not in covered_by_any or covered_by_any[ask]:
                 continue  # unscorable (too few stems) or already covered
@@ -3384,9 +3405,25 @@ class Orchestrator:
             if best is not None:
                 print(f"  [request-coverage] part {ask[:60]!r}: closest plan item "
                       f"cosine {best:.3f} (< {self.ASK_EMBED_COVERED}).")
-            description = ask[0].upper() + ask[1:]
-            if not description.endswith((".", "?", "!")):
-                description += "."
+            missing.append((i, ask))
+        # In the user's full words. Parts the user put in one sentence stay one
+        # subtask ("calculate the cost ..., and find the remaining budget"),
+        # unless the whole request is that one sentence.
+        groups = request_ask_groups(self.spec.get("raw_text") or "")
+        sentence_of = {ask: k for k, g in enumerate(groups) for ask, _ in g}
+        together, by_sentence = [], {}
+        for i, ask in missing:
+            key = sentence_of[ask] if len(groups) > 1 else i
+            if key not in by_sentence:
+                by_sentence[key] = []
+                together.append(by_sentence[key])
+            by_sentence[key].append((i, ask))
+        full_words = {ask: full for g in groups for ask, full in g}
+        added = []
+        for parts in together:
+            i = parts[0][0]
+            description = ", and ".join(full_words[ask].rstrip(" .") for _, ask in parts)
+            description = self._anchored_description(description)
             task_id = self._generate_task_id()
             label = f"request_part_{i + 1}"
             sub = {"label": label, "role": self._enforce_child_role("executor", parent_id),
@@ -3630,16 +3667,29 @@ class Orchestrator:
                         self.handle_parent_notification(ev)
             if parent_id not in self.live_agents:
                 return
+            refused = self._last_spawn_refused
             print(f"  [handle_spawn] {parent_id}'s SPAWN matched only "
-                  f"completed subtasks -- results linked, releasing it to "
+                  f"completed subtasks{' and given-up ones' if refused else ''} -- "
+                  f"results linked, releasing it to "
                   f"REPORT instead of re-running them.")
-            self._release_to_report(live_parent, (
-                "Every subtask you requested is already completed in the "
-                "colony; those results are now yours and listed under YOUR "
-                "SUBTASKS. Do not SPAWN them again. REPORT what they "
-                "produced, or SPAWN only the parts of your task that none "
-                "of them covers."
-            ))
+            reason = ("Every subtask you requested is already completed in the "
+                      "colony; those results are now yours and listed under YOUR "
+                      "SUBTASKS. Do not SPAWN them again. "
+                      if not refused else
+                      "The subtasks you requested are either already completed (their "
+                      "results are under YOUR SUBTASKS) or were tried and given up "
+                      "on. Do not SPAWN any of them again. ")
+            # Told once; a second batch with nothing new in it ends planning.
+            self._empty_spawns[parent_id] = self._empty_spawns.get(parent_id, 0) + 1
+            if self._empty_spawns[parent_id] >= 2:
+                if hasattr(live_parent, "spawn_closed"):
+                    live_parent.spawn_closed = True
+                self.colony.record_verdict("spawn_closed_nothing_new")
+                reason += "REPORT now, and say plainly which parts did not complete."
+            else:
+                reason += ("REPORT what they produced, or SPAWN only the parts of your "
+                           "task that none of them covers.")
+            self._release_to_report(live_parent, reason)
             return
 
         # Two cases where releasing it to try again cannot help, so it goes
@@ -3855,7 +3905,7 @@ class Orchestrator:
         spawned)."""
         payload = event.payload
         parent_id = payload.get("parent_id")
-        self._last_spawn_reused = 0
+        self._last_spawn_reused = self._last_spawn_refused = 0
 
         if not self._reject_spawn_from_non_decomposer(event):
             return False
@@ -3952,6 +4002,7 @@ class Orchestrator:
         self._last_spawn_reused = len(reused_ids)
         spawner = self.colony.get_agent(parent_id) if parent_id else None
         prepared, given_up_ids = self._refuse_given_up(parent_id, prepared, label_to_id)
+        self._last_spawn_refused = len(given_up_ids)
         if given_up_ids and not prepared and not reused_ids:
             self._stop_planning(parent_id, spawner)
             return False
