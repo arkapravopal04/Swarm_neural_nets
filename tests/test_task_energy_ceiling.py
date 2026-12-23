@@ -508,8 +508,11 @@ def test_the_warn_loop_is_stopped_mid_agent_not_at_the_respawn_boundary(monkeypa
     zero calls while the task still ran to 106 against a ceiling of 81, caught
     (as before the change) only by the respawn-time check.
     """
-    from agent_node import agent_cycle_tokens
+    from agent_node import _ActionPayloadStop, agent_cycle_tokens
 
+    # A cycle size at which the ceiling is crossed inside an agent's life, not
+    # on its last cycle (at 380 the two coincide).
+    monkeypatch.setattr(_ActionPayloadStop, "REPORT_MAX_NEW_TOKENS", 200)
     orch = _drive_colony(monkeypatch, _AlwaysWarns(), respawns=3)
     ceiling = orch.task_energy_ceiling()
     spent = orch.colony.task_energy_spent["t-1"]

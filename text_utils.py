@@ -1083,7 +1083,13 @@ def trim_report(text, max_sentences: int = 3, max_words: int = 60):
     trimmed = trim_to_sentences(text, max_sentences=max_sentences, max_words=max_words, marker=False)
     stated = [s.strip() for s in split_sentences(str(text or "").strip()) if states_short_answer(s)]
     if stated and stated[-1] not in trimmed:
-        trimmed = f"{trimmed} {stated[-1]}".strip()
+        return f"{trimmed} {stated[-1]}".strip()
+    # The same for a total worked out at the end ("... leaving 249,200"). Cut
+    # off, a wrong total was accepted because the judge never saw it.
+    sentences = split_sentences(str(text or "").strip())
+    last = sentences[-1].strip() if sentences else ""
+    if last not in trimmed and re.search(r"\d", last) and set(figure_values(last)) - set(figure_values(trimmed)):
+        trimmed = f"{trimmed} {last}".strip()
     return trimmed
 
 

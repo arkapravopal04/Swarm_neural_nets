@@ -481,7 +481,9 @@ class Synthesizer:
             f"COMPLETED WORK:\n{results_block}\n\n"
             "Write the answer, built from the COMPLETED WORK. Copy names, "
             "identifiers and numbers from it as they are written there. "
-            "Answer each part of the PROBLEM in turn, then stop.\n\n"
+            "Answer each part of the PROBLEM in turn, then stop. Leave out a "
+            "part the COMPLETED WORK says nothing about; do not work it out "
+            "yourself.\n\n"
             "ANSWER:"
         )
 

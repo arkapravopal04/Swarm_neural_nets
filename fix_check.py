@@ -7,11 +7,12 @@ fix_check_kaggle.ipynb gives one prompt to three colonies:
     refuse     every report of one subtask is refused on purpose, because a
                healthy run never reaches the retry and give-up code
 and prints one line per fix (PARTS: every part of the request is handed out, in
-full): PASS (it came up and held), FAIL, or NOT SEEN
+full; RESULTS: what a planner combines is not cut): PASS (it came up and held), FAIL, or NOT SEEN
 (it never came up; only the CPU tests cover it). It only watches: the one thing
 it changes is the judge's verdict on that one subtask.
 """
 import json
+import re
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -212,6 +213,11 @@ def _judge_one(run):
     skipped = [a for a, _, ok in ask_coverage(asks, everything, distinctive=True) if not ok]
     put("PARTS", cut or skipped, len(asks) > 1,
         f"{len(asks)} parts, {len(skipped)} given to nobody, {len(cut)} handed out cut short")
+    shown = [m for p in watch.prompts for m in re.findall(r'": completed -- (.*)', p)]
+    clipped = [m for m in shown if m.endswith("...")]
+    stumps = counts.get("report_cut_mid_sentence", 0)
+    put("RESULTS", clipped or stumps, shown,
+        f"{len(shown)} results shown to a planner, {len(clipped)} cut short; {stumps} reports cut off mid-sentence")
     cost = row.get("usage") or {}
     silent = [k for k, v in cost.items() if k != "tool" and v["calls"] and not v["tokens_out"]]
     share = 100 * sum(v["seconds"] for v in cost.values()) / max(row["seconds"], 0.1)
@@ -259,6 +265,6 @@ def report(runs, expected=()):
     rank = ("FAIL", "PASS", "NOT SEEN")
     for fix in sorted(table, key=lambda f: int(f[2:]) if f.startswith("H-") else 99):
         status, name, seen = min(table[fix], key=lambda r: rank.index(r[0]))
-        lines.append(f"{fix:<6}{status:<9} {name:<7} {seen}")
+        lines.append(f"{fix:<8}{status:<9} {name:<7} {seen}")
     lines += ["", "PASS: came up and held. NOT SEEN: never came up in these runs (CPU tests cover it)."]
     return "\n".join(lines)

@@ -58,7 +58,7 @@ def make(monkeypatch):
 
 
 def _lines(text):
-    return {l.split()[0]: l.split(None, 1)[1] for l in text.splitlines() if l.startswith(("H-", "PARTS"))}
+    return {l.split()[0]: l.split(None, 1)[1] for l in text.splitlines() if l.startswith(("H-", "PARTS", "RESULTS"))}
 
 
 def _all(make, out):
@@ -104,6 +104,13 @@ def test_the_parts_row_sees_a_cut_or_missing_part(make, tmp_path, given, status)
     for i, task in enumerate(children):
         task.description = given[i % len(given)]
     assert fix_check._judge_one(run)["PARTS"][0] == status
+
+
+@pytest.mark.parametrize("shown, status", [("The pump is 12 kg.", "PASS"), ("The pump is 1...", "FAIL")])
+def test_the_results_row_sees_a_cut_result(make, tmp_path, shown, status):
+    run = fix_check.run_one("normal", "Count the valves.", make, tmp_path)
+    run["watch"].prompts = [f'- a "Weigh the pump": completed -- {shown}\n[END OF YOUR SUBTASKS]']
+    assert fix_check._judge_one(run)["RESULTS"][0] == status
 
 
 def test_two_different_runs_fail_h3():

@@ -415,7 +415,7 @@ def test_orchestrator_rows_label_status_and_excerpt():
     _run3_tree(orch)
     orch.task_graph.add_task(TaskNode(task_id="t-ok", description="assign roles", status=2,
                                       parent_task_id="root", label="roles"))
-    orch.task_graph.tasks["t-ok"].result = "word " * 60
+    orch.task_graph.tasks["t-ok"].result = "word " * 300
     orch.task_graph.add_task(TaskNode(task_id="t-new", description="protocol", status=3,
                                       parent_task_id="root"))
     orch.unstarted_tasks.add("t-new")

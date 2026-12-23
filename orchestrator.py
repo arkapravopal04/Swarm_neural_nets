@@ -1242,8 +1242,8 @@ class Orchestrator:
                 result_str = self._scrub_result(
                     str(child.result).strip(), "parent_injection",
                     task_id=child.task_id)
-                if len(result_str) > 400:
-                    result_str = result_str[:400] + "..."
+                if len(result_str) > self.CHILD_EXCERPT_CHARS:
+                    result_str = result_str[:self.CHILD_EXCERPT_CHARS] + "..."
                 text = f"\n[CHILD RESULT - {child.task_id}]: {result_str}\n"
                 live_agent.thought_process += text
                 self.colony.debit_energy(agent_id, max(1, len(text) // 100),
@@ -1592,12 +1592,12 @@ class Orchestrator:
             if dep_result is None:
                 continue
             # Scrubbed before the cap, so a degenerate tail cannot fill the
-            # 400 characters a sibling actually sees.
+            # characters a sibling actually sees.
             snippet = self._scrub_result(
                 str(dep_result).strip(), "dependency_injection", task_id=dep_id
             )
-            if len(snippet) > 400:
-                snippet = snippet[:400] + "..."
+            if len(snippet) > self.CHILD_EXCERPT_CHARS:
+                snippet = snippet[:self.CHILD_EXCERPT_CHARS] + "..."
             lines.append(f'- From completed step "{dep_task.description}": {snippet}')
         context = ""
         if lines:
@@ -3154,6 +3154,7 @@ class Orchestrator:
         if live_parent is not None and self._has_completed_direct_child(spawner.task_id):
             if hasattr(live_parent, "spawn_closed"):
                 live_parent.spawn_closed = True
+                live_parent.spawn_closed_why = "nothing new"
             self._release_to_report(live_parent, (
                 "The subtasks you asked for were already tried and given up on, so "
                 "nothing was started. Do not SPAWN again. REPORT what your completed "
@@ -3300,6 +3301,19 @@ class Orchestrator:
         text = text[0].upper() + text[1:]
         return text if text.endswith((".", "?", "!")) else text + "."
 
+    def _request_words_for(self, description, part):
+        """The user's words for `part`, with the other questions of the same
+        sentence that this task also asks. A note naming only the cost told a
+        task that also owed the remaining budget to drop it."""
+        groups = request_ask_groups((self.spec or {}).get("raw_text") or "")
+        asks = [ask for g in groups for ask, _ in g]
+        asked = {a for a, _, ok in ask_coverage(asks, asked_text(description), distinctive=True) if ok}
+        for g in groups:
+            if any(ask == part for ask, _ in g):
+                words = [full for ask, full in g if ask == part or ask in asked]
+                return self._anchored_description(", and ".join(w.rstrip(" .") for w in words))
+        return self._anchored_description(part)
+
     def _anchor_task_to_request(self, task_node, why):
         """PATCH 63, reworked. A root child that failed is retried with the
         user's own words for its part shown beside its task: run 21's meal
@@ -3316,9 +3330,10 @@ class Orchestrator:
         part = self._request_part_for(task_node.description, task_node.description_embedding)
         if part is None or task_node.task_id in self.request_part_notes:
             return False
-        self.request_part_notes[task_node.task_id] = self._anchored_description(part)
+        words = self._request_words_for(task_node.description, part)
+        self.request_part_notes[task_node.task_id] = words
         print(f"  [retry-anchor] {task_node.task_id}: {why} -- shown the request's own "
-              f"words for its part (PATCH 63): {self._anchored_description(part)!r}; "
+              f"words for its part (PATCH 63): {words!r}; "
               f"its task stays {task_node.description[:80]!r}.")
         self.colony.record_verdict("retry_anchored")
         return True
@@ -3345,11 +3360,11 @@ class Orchestrator:
             part = self._request_part_for(
                 description, self._gate_description_embeddings.get(task_id))
             if part in abandoned:
-                self.request_part_notes[task_id] = self._anchored_description(part)
+                words = self._request_words_for(description, part)
+                self.request_part_notes[task_id] = words
                 self.colony.record_verdict("replan_anchored")
                 print(f"  [retry-anchor] re-plan of an abandoned part -- {description[:80]!r} "
-                      f"is shown the request's own words (PATCH 63): "
-                      f"{self._anchored_description(part)!r}.")
+                      f"is shown the request's own words (PATCH 63): {words!r}.")
         return prepared
 
     def _fill_uncovered_asks(self, parent_id, prepared, label_to_id):
@@ -3684,6 +3699,7 @@ class Orchestrator:
             if self._empty_spawns[parent_id] >= 2:
                 if hasattr(live_parent, "spawn_closed"):
                     live_parent.spawn_closed = True
+                    live_parent.spawn_closed_why = "nothing new"
                 self.colony.record_verdict("spawn_closed_nothing_new")
                 reason += "REPORT now, and say plainly which parts did not complete."
             else:
@@ -4165,7 +4181,7 @@ class Orchestrator:
         # _run_live_agents() tick, so the per-tick energy debit (which only
         # measures thought_process growth across a single run() call) never
         # sees it -- confirmed via repro that injecting 5,000 characters
-        # cost 0 energy. Capped at the same 400-char length
+        # cost 0 energy. Capped at the same length
         # _build_dependency_context uses (consistency with the rest of the
         # "shared state" mechanism) and now explicitly debited using the
         # same chars-per-100 proxy used everywhere else in the energy model.
@@ -4190,8 +4206,8 @@ class Orchestrator:
             str(result).strip(), "parent_injection",
             task_id=payload.get("task_id") or child_id,
         )
-        if len(result_str) > 400:
-            result_str = result_str[:400] + "..."
+        if len(result_str) > self.CHILD_EXCERPT_CHARS:
+            result_str = result_str[:self.CHILD_EXCERPT_CHARS] + "..."
         injected_text = f"\n[CHILD RESULT - {child_id}]: {result_str}\n"
         live_parent.thought_process += injected_text
 
@@ -4334,8 +4350,10 @@ class Orchestrator:
         return "failed"
 
     # How much of a completed subtask's result the YOUR SUBTASKS block shows.
-    # Enough to name what it decided; the full result is in the injection.
-    CHILD_EXCERPT_CHARS = 140
+    # The whole of any normal REPORT: this block is what the roll-up is written
+    # from. At 140 it showed "nurses cost 10 x 5 x 1..." and the root made up the
+    # rest; the injected copy is usually outside the 500-character thought window.
+    CHILD_EXCERPT_CHARS = 900
 
     @staticmethod
     def _short_label(label) -> Optional[str]:
@@ -4483,6 +4501,7 @@ class Orchestrator:
             # decides where the text actually ended.
             completed = drop_incomplete_tail(str(result))
             if completed != str(result):
+                self.colony.record_verdict("report_cut_mid_sentence")
                 print(f"  [report-trim] {agent_id} REPORT dropped an "
                       f"incomplete trailing sentence "
                       f"({len(str(result))} -> {len(completed)} chars).")

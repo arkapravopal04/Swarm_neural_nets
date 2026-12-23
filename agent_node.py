@@ -334,7 +334,12 @@ class _ActionPayloadStop(StoppingCriteria):
     # token to wait for -- so the resulting stump is walked back to the last
     # complete sentence by text_utils.drop_incomplete_tail before the judge
     # reads it. The budget is a ceiling on generation, not on what is kept.
-    REPORT_MAX_NEW_TOKENS = 200
+    #
+    # Raised from 200. The model writes one token per digit, so a report full
+    # of sums was cut at 350-470 characters: a worker lost its remaining budget
+    # and a root lost two of its four parts, and both were accepted. A finished
+    # REPORT still ends on its own; just under decide()'s own 400.
+    REPORT_MAX_NEW_TOKENS = 380
 
     # PATCH 47. A trailing line that opens a new "ACTION:" label (no action
     # word yet). Case-sensitive, and the colon is required: prose "action"
@@ -593,6 +598,7 @@ class Agent:
         # per refused batch until the cycle cap. Once set it is on the
         # capped path immediately: no think(), REPORT/DIE only.
         self.spawn_closed = False
+        self.spawn_closed_why = "no energy"
         # Set by the orchestrator when it creates this agent (spawn_agent):
         # returns this agent's task's DIRECT subtasks, read fresh from the
         # task graph on every call, as [{"task", "status", ...}] with status
@@ -1688,7 +1694,9 @@ class Agent:
                     )
                 elif self.spawn_closed and not self.cycles_capped:
                     think_cap_str = (
-                        "[NO ENERGY FOR NEW SUBTASKS -- SPAWN is closed. You "
+                        f"[{self.spawn_closed_why.upper()} "
+                        f"{'TO START' if self.spawn_closed_why == 'nothing new' else 'FOR NEW SUBTASKS'}"
+                        " -- SPAWN is closed. You "
                         "must finish now: REPORT what your completed subtasks "
                         "produced (state plainly which did not complete), or DIE "
                         "if there is nothing usable.]\n"
@@ -1856,6 +1864,7 @@ Your next action:"""
             "[THINKING BUDGET EXHAUSTED",
             "[YOUR SUBTASKS ARE DONE",
             "[NO ENERGY FOR NEW SUBTASKS",
+            "[NOTHING NEW TO START",
             "[NOTHING TO REPORT",
         )
         kept = []
@@ -3024,7 +3033,9 @@ Your next action:"""
         else:
             reason = "with no usable result to report"
         if self.spawn_closed and not self.cycles_capped:
-            return "DIE", f"No energy left for new subtasks, {reason}."
+            why = ("Nothing new left to start" if self.spawn_closed_why == "nothing new"
+                   else "No energy left for new subtasks")
+            return "DIE", f"{why}, {reason}."
         if self._decomposer_spawn_done and not self.cycles_capped:
             return "DIE", f"Subtasks done, {reason}."
         return "DIE", (
