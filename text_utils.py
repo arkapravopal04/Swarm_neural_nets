@@ -1086,10 +1086,12 @@ def trim_report(text, max_sentences: int = 3, max_words: int = 60):
         return f"{trimmed} {stated[-1]}".strip()
     # The same for a total worked out at the end ("... leaving 249,200"). Cut
     # off, a wrong total was accepted because the judge never saw it.
-    sentences = split_sentences(str(text or "").strip())
-    last = sentences[-1].strip() if sentences else ""
-    if last not in trimmed and re.search(r"\d", last) and set(figure_values(last)) - set(figure_values(trimmed)):
-        trimmed = f"{trimmed} {last}".strip()
+    # Every later sentence that states a new figure is kept, not only the last.
+    for sentence in split_sentences(str(text or "").strip()):
+        sentence = sentence.strip()
+        if (sentence not in trimmed and re.search(r"\d", sentence)
+                and set(figure_values(sentence)) - set(figure_values(trimmed))):
+            trimmed = f"{trimmed} {sentence}".strip()
     return trimmed
 
 
@@ -3637,6 +3639,40 @@ def asked_text(text):
     to the whole text when nothing in it reads as an ask."""
     groups = request_ask_groups(text)
     return " ".join(full for group in groups for _, full in group) or str(text or "")
+
+
+def same_question(new, done):
+    """Whether `new` asks exactly what `done` asks, once the background each
+    quotes is set aside, and brings no figure or name `done` lacks. The root
+    asked a finished part again without the request's opening sentence; at
+    cosine 0.85 it read as new work, and the redo's wrong answer was used."""
+    a, b = asked_text(new), asked_text(done)
+    return (len(content_stems(a)) >= 4 and redo_key(a) == redo_key(b)
+            and asks_differ(new, done, strict=False) is None)
+
+
+def without_asks(request, unanswered):
+    """`request` without the sentences whose questions are in `unanswered`
+    (task texts). Unchanged when that would leave nothing to answer."""
+    gone = {redo_key(asked_text(u)) for u in unanswered or ()}
+
+    def keep(sentence):
+        return not request_ask_groups(sentence) or redo_key(asked_text(sentence)) not in gone
+
+    lines = []
+    for line in str(request or "").splitlines():
+        if _LIST_ITEM_RE.match(line):
+            if keep(line):
+                lines.append(line)
+            continue
+        sentences = split_sentences(line)
+        kept = [s for s in sentences if keep(s)]
+        if len(kept) == len(sentences):
+            lines.append(line)
+        elif kept:
+            lines.append(" ".join(s.strip() for s in kept))
+    out = "\n".join(lines)
+    return out if request_ask_groups(out) else str(request or "")
 
 
 # PATCH 44. A one-sentence request lists its asks as clauses: "A community

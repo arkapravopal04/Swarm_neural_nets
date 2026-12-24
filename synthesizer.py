@@ -39,6 +39,7 @@ from text_utils import (
     cut_model_not_completed as _cut_model_not_completed,
     not_completed_sentence as _not_completed_sentence,
     request_asks as _request_asks,
+    without_asks as _without_asks,
     split_sentences as _split_sentences,
     strip_special_tokens as _strip_special_tokens,
     strip_task_ids as _strip_task_ids,
@@ -473,17 +474,19 @@ class Synthesizer:
 
         results_block = self._build_results_block(results)
 
+        # A part with no result is taken out of the PROBLEM. Shown it, the model
+        # worked it out itself, above the code's own "Not completed" line.
+        asked = _without_asks(problem_spec, not_completed)
+
         prompt = (
             "Write the answer to the problem below for the person who asked "
             "it. Your material is the COMPLETED WORK. Do not mention agents, "
             "subtasks, or how the work was divided up.\n\n"
-            f"PROBLEM: {problem_spec}\n\n"
+            f"PROBLEM: {asked}\n\n"
             f"COMPLETED WORK:\n{results_block}\n\n"
             "Write the answer, built from the COMPLETED WORK. Copy names, "
             "identifiers and numbers from it as they are written there. "
-            "Answer each part of the PROBLEM in turn, then stop. Leave out a "
-            "part the COMPLETED WORK says nothing about; do not work it out "
-            "yourself.\n\n"
+            "Answer each part of the PROBLEM in turn, then stop.\n\n"
             "ANSWER:"
         )
 

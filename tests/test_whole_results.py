@@ -4,7 +4,6 @@ made up. The figures are the run's own (the prompt is in the notebook)."""
 from test_h5_h13_root_causes import _add, _orch, _spawn  # noqa: E402  (tree under test on sys.path)
 
 from agent_node import Agent, _ActionPayloadStop  # noqa: E402
-from synthesizer import Synthesizer  # noqa: E402
 from text_utils import request_asks, trim_report  # noqa: E402
 
 COSTS = ("Transport costs 28,000 x 3 = 84,000 rupees for the 3 vans, since 1800 doses is enough for 1760. "
@@ -62,14 +61,3 @@ def test_spawn_closed_for_nothing_new_is_not_called_no_energy(monkeypatch):
         live.awaiting = "children"
         _spawn(orch, monkeypatch, [{"task": "Weigh the pump"}])
     assert live.spawn_closed and live.spawn_closed_why == "nothing new"
-
-
-def test_the_final_writer_is_told_to_leave_unanswered_parts_out():
-    """It worked out "6.4 hours" itself, above the code's own "Not completed: the
-    hours". The part is not named to it (PATCH 24: it recited what it was shown)."""
-    seen = []
-    synth = Synthesizer(llm_call_fn=lambda p: seen.append(p) or "The cost is 84,000 rupees.")
-    out = synth.format_output([{"description": "Find the cost", "result": "84,000 rupees"}],
-                              "Find the cost.", not_completed=["Find the nurse hours"])
-    assert "do not work it out yourself" in seen[0] and "nurse" not in seen[0]
-    assert out.endswith("Not completed: find the nurse hours.")

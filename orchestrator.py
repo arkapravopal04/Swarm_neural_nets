@@ -53,6 +53,7 @@ from text_utils import (
     request_asks,
     request_ask_groups,
     asked_text,
+    same_question,
     split_sentences,
     content_stems,
     normalize_identifier,
@@ -2995,6 +2996,8 @@ class Orchestrator:
         if (self._normalize_for_exemplar_match(desc_a)
                 == self._normalize_for_exemplar_match(desc_b)):
             return 1.0
+        if same_question(desc_a, desc_b):
+            return 1.0
         cos = _cosine(emb_a, emb_b)
         if cos is None or cos < threshold:
             return None
@@ -4442,7 +4445,7 @@ class Orchestrator:
     ROLLUP_TRIM_WORDS_PER_SENTENCE = 25
     # Upper bound, so a task with many re-spawned children cannot hand the
     # judge an essay.
-    ROLLUP_TRIM_MAX_SENTENCES = 8
+    ROLLUP_TRIM_MAX_SENTENCES = 16
 
     def _report_trim_budget(self, agent_id, task_id):
         """(max_sentences, max_words) for the pre-judge trim. Run 17's root
@@ -4451,10 +4454,12 @@ class Orchestrator:
         node = self.colony.get_agent(agent_id) if agent_id else None
         if node is None or getattr(node, "role", None) != "decomposer":
             return self.REPORT_TRIM_SENTENCES, self.REPORT_TRIM_WORDS
-        children = sum(1 for r in self._direct_child_statuses(task_id)
-                       if r["status"] != "replaced")
+        rows = [r for r in self._direct_child_statuses(task_id) if r["status"] != "replaced"]
+        # As many sentences as the results it combines: at one per subtask, a
+        # root's fourth part was cut before the judge read it.
+        said = sum(max(1, len(split_sentences(r["excerpt"] or ""))) for r in rows)
         sentences = min(self.ROLLUP_TRIM_MAX_SENTENCES,
-                        max(self.REPORT_TRIM_SENTENCES, children + 1))
+                        max(self.REPORT_TRIM_SENTENCES, said + 1))
         return sentences, max(self.REPORT_TRIM_WORDS,
                               sentences * self.ROLLUP_TRIM_WORDS_PER_SENTENCE)
 

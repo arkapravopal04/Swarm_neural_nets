@@ -7,7 +7,8 @@ fix_check_kaggle.ipynb gives one prompt to three colonies:
     refuse     every report of one subtask is refused on purpose, because a
                healthy run never reaches the retry and give-up code
 and prints one line per fix (PARTS: every part of the request is handed out, in
-full; RESULTS: what a planner combines is not cut): PASS (it came up and held), FAIL, or NOT SEEN
+full; RESULTS: what a planner combines is not cut; REPEATS: finished work is not redone; GAPS:
+the final writer is not asked for unfinished parts): PASS (it came up and held), FAIL, or NOT SEEN
 (it never came up; only the CPU tests cover it). It only watches: the one thing
 it changes is the judge's verdict on that one subtask.
 """
@@ -17,7 +18,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 import bench_runner
-from text_utils import ask_coverage, asked_text, content_stems, figure_values, redo_key, request_ask_groups, request_asks
+from text_utils import ask_coverage, asked_text, content_stems, figure_values, redo_key, request_ask_groups, request_asks, same_question
 
 RUNS = ("normal", "repeat", "refuse")
 ITEM_ID = "prompt"            # one id, so every run gets the same seed (bench_runner.item_seed)
@@ -33,6 +34,7 @@ class Watch:
         self.wrong_labels, self.number_labels = [], 0
         self.refused_task, self.refusals = None, 0
         self.links, self.lost_in_link = 0, []
+        self.final_prompts = []
 
     def attach(self, orch, refuse=False):
         self.orch = orch
@@ -65,6 +67,14 @@ class Watch:
             return resolve(prepared, label_to_id, *a, **k)
         orch._abandon_task, orch._resolve_batch_dependencies = watched_abandon, watched_resolve
         orch._find_duplicate_task = watched_duplicate
+        synth = getattr(orch, "synthesizer", None)
+        if getattr(synth, "llm_call_fn", None) is not None:
+            write = synth.llm_call_fn
+
+            def watched_write(prompt, *a, **k):
+                self.final_prompts.append(str(prompt))
+                return write(prompt, *a, **k)
+            synth.llm_call_fn = watched_write
         if refuse:
             decide = orch.judge.decide
 
@@ -218,6 +228,16 @@ def _judge_one(run):
     stumps = counts.get("report_cut_mid_sentence", 0)
     put("RESULTS", clipped or stumps, shown,
         f"{len(shown)} results shown to a planner, {len(clipped)} cut short; {stumps} reports cut off mid-sentence")
+    children = [t for t in tasks.values() if t.task_id != orch.root_task_id]
+    redone = [b for i, b in enumerate(children) for a in children[:i]
+              if a.status == 2 and a.parent_task_id == b.parent_task_id
+              and same_question(b.description, a.description)]
+    put("REPEATS", redone, watch.links, f"{len(redone)} finished questions worked on again, {watch.links} repeats linked")
+    unanswered = given_up - finished - {orch.task_graph.tasks[orch.root_task_id].description
+                                        if orch.root_task_id in tasks else ""}
+    told = [d for d in unanswered for p in watch.final_prompts if redo_key(asked_text(d)) in redo_key(p)]
+    put("GAPS", told, unanswered and watch.final_prompts,
+        f"{len(unanswered)} unfinished parts, {len(told)} still put to the final writer")
     cost = row.get("usage") or {}
     silent = [k for k, v in cost.items() if k != "tool" and v["calls"] and not v["tokens_out"]]
     share = 100 * sum(v["seconds"] for v in cost.values()) / max(row["seconds"], 0.1)
