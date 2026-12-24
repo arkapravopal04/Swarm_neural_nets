@@ -472,11 +472,17 @@ class Synthesizer:
         if not results:
             return "The colony was unable to produce a result for this problem."
 
-        results_block = self._build_results_block(results)
-
         # A part with no result is taken out of the PROBLEM. Shown it, the model
-        # worked it out itself, above the code's own "Not completed" line.
+        # worked it out itself, above the code's own "Not completed" line. A
+        # finished subtask can hold an unfinished piece, in its own title or
+        # repeated as a question in its report, so those are cleaned as well.
         asked = _without_asks(problem_spec, not_completed)
+        shown = results
+        if not_completed:
+            shown = [dict(r, **{k: _without_asks(r[k], not_completed, must_ask=False)
+                                for k in ("description", "result") if isinstance(r.get(k), str)})
+                     for r in results]
+        results_block = self._build_results_block(shown)
 
         prompt = (
             "Write the answer to the problem below for the person who asked "

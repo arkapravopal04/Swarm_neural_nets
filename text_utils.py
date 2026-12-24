@@ -3651,28 +3651,62 @@ def same_question(new, done):
             and asks_differ(new, done, strict=False) is None)
 
 
-def without_asks(request, unanswered):
-    """`request` without the sentences whose questions are in `unanswered`
-    (task texts). Unchanged when that would leave nothing to answer."""
-    gone = {redo_key(asked_text(u)) for u in unanswered or ()}
+def without_asks(request, unanswered, must_ask=True):
+    """`request` without the questions in `unanswered` (task texts). A sentence
+    that asks two things loses only the unanswered one: "find the doses, and
+    choose the transport" with the transport given up still put the transport to
+    the final writer. Unchanged when that would leave nothing to answer
+    (must_ask=False: when it would leave nothing at all)."""
+    gone = [{redo_key(full) for group in request_ask_groups(u) or [[(u, u)]] for _, full in group}
+            for u in map(str, unanswered or ())]
 
-    def keep(sentence):
-        return not request_ask_groups(sentence) or redo_key(asked_text(sentence)) not in gone
+    def rest(sentence):
+        fulls = [full for group in request_ask_groups(sentence) for _, full in group]
+        keys = [redo_key(full) for full in fulls]
+        drop = set().union(*(g for g in gone if g <= set(keys)))
+        cut = [k in drop for k in keys]
+        if not any(cut):
+            return sentence
+        if all(cut):
+            return ""
+        out = sentence
+        for n, full in enumerate(fulls):
+            if not cut[n]:
+                continue
+            at = out.find(full)
+            if at < 0:                       # not found word for word: leave the sentence whole
+                return sentence
+            before, after = out[:at], out[at + len(full):]
+            joined = _ASK_JOINT_RE.match(after).group()
+            if all(cut[:n]):                 # nothing kept before it: keep the lead-in
+                out = before + after[len(joined):]
+            elif all(cut[n + 1:]):           # nothing kept after it: keep the full stop
+                out = _ASK_JOINT_BEFORE_RE.sub("", before) + after[len(joined):]
+            else:
+                out = (_ASK_JOINT_BEFORE_RE.sub("", before)
+                       + (", and " if "and" in joined.lower() else ", ") + after[len(joined):])
+        return out
 
     lines = []
     for line in str(request or "").splitlines():
         if _LIST_ITEM_RE.match(line):
-            if keep(line):
+            if rest(line):
                 lines.append(line)
             continue
         sentences = split_sentences(line)
-        kept = [s for s in sentences if keep(s)]
-        if len(kept) == len(sentences):
+        kept = [rest(s) for s in sentences]
+        if kept == sentences:
             lines.append(line)
-        elif kept:
-            lines.append(" ".join(s.strip() for s in kept))
+        elif any(kept):
+            lines.append(" ".join(s.strip() for s in kept if s))
     out = "\n".join(lines)
-    return out if request_ask_groups(out) else str(request or "")
+    enough = request_ask_groups(out) if must_ask else out.strip()
+    return out if enough else str(request or "")
+
+
+# What joins two asks of one sentence: ", and ", "; ", " and then ".
+_ASK_JOINT_RE = re.compile(r"[\s,;]*(?:(?:and|then)\b[\s,;]*)*", re.IGNORECASE)
+_ASK_JOINT_BEFORE_RE = re.compile(r"[\s,;]*(?:\b(?:and|then)[\s,;]*)*$", re.IGNORECASE)
 
 
 # PATCH 44. A one-sentence request lists its asks as clauses: "A community
