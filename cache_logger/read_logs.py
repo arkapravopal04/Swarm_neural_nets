@@ -2,12 +2,15 @@
 
 Feed it one or more run folders (each holds answers.jsonl and logs/<item>.log,
 the layout colony_gates writes). For every tier-3 verdict it records what the
-judge said, and for final answers whether the grader says the answer was right.
+judge said, and for final answers whether the grader says the text the judge
+read was right. Rates count QUESTIONS, not verdicts: a question rejected on four
+tries in a row is one catch.
 
     python cache_logger/read_logs.py adapters/gates_g6/gates/g6-v2.1-s0 --mode text
 
 Writes, under cache_logger/out/ (or --out):
     <run>/verdicts.jsonl   one row per tier-3 verdict
+    <run>/questions.jsonl  one row per question that reached a final check
     <run>/suspects.md      judge said yes to a wrong answer, or no to a right one
     history.csv            one row per run, replaced when a run is read again
 
@@ -16,8 +19,12 @@ Rule-based only: no LLM anywhere, so the same logs always give the same numbers.
 Limits:
 - Subtasks have no answer key. Their rows say truth="none"; final_wrong marks
   subtasks whose item's final answer was graded wrong (suspect, not proof).
-- Catch rate and false-alarm rate count only rows with a known truth, which
+  matches_key marks a subtask text that happens to grade right against the
+  item's key: a lead for hand-labelling, since a subtask may ask something else.
+- Catch rate and false-alarm rate count only questions with a known truth, which
   today means the root's final check.
+- The shipped answer is written after the judge. rewrite_broke counts questions
+  where the judge accepted a right text and a wrong answer was shipped.
 - launder=True means a number in the answer was typed as a literal into that
   agent's own run_code. A hint for hand-labelling, not a verdict.
 """
@@ -37,12 +44,14 @@ import hive_grader  # noqa: E402
 ACCEPT = re.compile(r"^SUBTASK COMPLETE: (agent_\w+)/(\w+) -- .* -- verdict=promote \((?:VERDICT: accept|REASONING:)")
 REJECT = re.compile(r"^Judge EXECUTE on (agent_\w+)/(\w+): (?:VERDICT: reject|REASONING:)")
 REPORT = re.compile(r"agent=(agent_\w+) role=\w+ action='REPORT' payload=(.*)$")
+JUDGED = re.compile(r"^\s*\[judge-bypass-check\] .*? result=(.*)$")   # the REPORT as trimmed for the judge
 CODE = re.compile(r"agent=(agent_\w+) role=\w+ action='TOOL' payload=(\{.*'tool_name': 'run_code'.*\})$")
 NUMBER = re.compile(r"-?\d+\.\d+|-?\d{2,}")
 
 HISTORY_COLS = ["run", "mode", "read_on", "items", "verdicts", "accepts", "rejects",
                 "accept_rate", "final_checks", "final_wrong", "caught",
                 "catch_rate", "final_right", "false_alarms", "false_alarm_rate",
+                "rescued", "rewrite_broke", "rewrite_fixed",
                 "grader_pass_rate", "launder_flags",
                 "t3_caught", "t3_false_alarms", "t4_caught", "t4_false_alarms",
                 "t5_caught", "t5_false_alarms"]
@@ -77,12 +86,18 @@ def judge_reason(lines, i):
 def read_item_log(path):
     """Tier-3 verdicts in one item log, each with the answer the judge saw."""
     last_report, typed = {}, {}
+    judged = None
     rows = []
     lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
     for i, line in enumerate(lines):
         m = REPORT.search(line)
         if m:
             last_report[m.group(1)] = unquote(m.group(2))
+            judged = None   # a check that never reached a verdict must not lend its text on
+            continue
+        m = JUDGED.match(line)
+        if m:
+            judged = unquote(m.group(1))
             continue
         m = CODE.search(line)
         if m:
@@ -91,7 +106,8 @@ def read_item_log(path):
         m = ACCEPT.match(line) or REJECT.match(line)
         if m:
             agent, task = m.groups()
-            answer = last_report.get(agent, "")
+            answer = last_report.get(agent, "") if judged is None else judged
+            judged = None
             nums = set(NUMBER.findall(answer))
             rows.append(dict(agent=agent, task=task,
                              level="final" if task.startswith("root_task") else "subtask",
@@ -131,6 +147,36 @@ def truth_of(score):
     return "partial"
 
 
+def grade_text(problem, text):
+    """The grader's word on one text, as truth_of gives it."""
+    if not problem or not str(text).strip():
+        return "none"
+    return truth_of(hive_grader.grade_detail(problem, text)["score"])
+
+
+def by_question(rows):
+    """One row per question that reached a final check: its verdicts in order,
+    whether each text the judge read was right, and what was shipped."""
+    out = {}
+    for r in rows:
+        if r["level"] == "final":
+            q = out.setdefault(r["item"], dict(run=r["run"], item=r["item"], tier=r["tier"],
+                                               shipped=r["shipped"], verdicts=[], truths=[]))
+            q["verdicts"].append(r["verdict"])
+            q["truths"].append(r["truth"])
+    for q in out.values():
+        pairs = list(zip(q["verdicts"], q["truths"]))
+        accepted = [t for v, t in pairs if v == "accept"]
+        q.update(first=q["verdicts"][0], last=q["verdicts"][-1],
+                 wrong_seen="wrong" in q["truths"], caught=("reject", "wrong") in pairs,
+                 right_seen="right" in q["truths"], false_alarm=("reject", "right") in pairs,
+                 rescued=any(p == ("reject", "wrong") and ("accept", "right") in pairs[i + 1:]
+                             for i, p in enumerate(pairs)),
+                 rewrite_broke=accepted[-1:] == ["right"] and q["shipped"] == "wrong",
+                 rewrite_fixed=accepted[-1:] == ["wrong"] and q["shipped"] == "right")
+    return list(out.values())
+
+
 def rate(a, b):
     return round(a / b, 3) if b else ""
 
@@ -142,11 +188,14 @@ def read_run(run_dir, mode, out_root):
         item = log.stem
         score = scores.get(item)
         for r in read_item_log(log):
-            final_truth = truth_of(score)
+            shipped, problem = truth_of(score), problems.get(item, {})
+            graded = grade_text(problem, r["answer"])
+            final = r["level"] == "final"
             r.update(run=run_name(run_dir), mode=mode, item=item,
-                     tier=problems.get(item, {}).get("tier"),
-                     truth=final_truth if r["level"] == "final" else "none",
-                     final_wrong=r["level"] == "subtask" and final_truth == "wrong")
+                     tier=problem.get("tier"), shipped=shipped,
+                     truth=graded if final else "none",
+                     matches_key=not final and graded == "right",
+                     final_wrong=not final and shipped == "wrong")
             rows.append(r)
 
     out = out_root / run_name(run_dir)
@@ -155,35 +204,43 @@ def read_run(run_dir, mode, out_root):
         for r in rows:
             f.write(json.dumps(r, ensure_ascii=False) + "\n")
 
-    finals = [r for r in rows if r["truth"] in ("right", "wrong")]
-    wrong = [r for r in finals if r["truth"] == "wrong"]
-    right = [r for r in finals if r["truth"] == "right"]
-    caught = [r for r in wrong if r["verdict"] == "reject"]
-    alarms = [r for r in right if r["verdict"] == "reject"]
+    questions = by_question(rows)
+    with open(out / "questions.jsonl", "w", encoding="utf-8") as f:
+        for q in questions:
+            f.write(json.dumps(q, ensure_ascii=False) + "\n")
+
+    wrong = [q for q in questions if q["wrong_seen"]]
+    right = [q for q in questions if q["right_seen"]]
+    caught = [q for q in wrong if q["caught"]]
+    alarms = [q for q in right if q["false_alarm"]]
     accepts = sum(r["verdict"] == "accept" for r in rows)
     graded = [s for s in scores.values() if s is not None]
     summary = dict(run=run_name(run_dir), mode=mode, read_on=date.today().isoformat(),
                    items=len(scores), verdicts=len(rows), accepts=accepts,
                    rejects=len(rows) - accepts, accept_rate=rate(accepts, len(rows)),
-                   final_checks=len(finals), final_wrong=len(wrong), caught=len(caught),
+                   final_checks=len(questions), final_wrong=len(wrong), caught=len(caught),
                    catch_rate=rate(len(caught), len(wrong)), final_right=len(right),
                    false_alarms=len(alarms), false_alarm_rate=rate(len(alarms), len(right)),
+                   rescued=sum(q["rescued"] for q in questions),
+                   rewrite_broke=sum(q["rewrite_broke"] for q in questions),
+                   rewrite_fixed=sum(q["rewrite_fixed"] for q in questions),
                    grader_pass_rate=rate(sum(s >= 1.0 for s in graded), len(graded)),
                    launder_flags=sum(r["launder"] for r in rows))
     for t in (3, 4, 5):   # "caught/wrong" and "false alarms/right", per tier
-        tw = [r for r in wrong if r["tier"] == t]
-        tr = [r for r in right if r["tier"] == t]
-        summary[f"t{t}_caught"] = f"{sum(r['verdict'] == 'reject' for r in tw)}/{len(tw)}"
-        summary[f"t{t}_false_alarms"] = f"{sum(r['verdict'] == 'reject' for r in tr)}/{len(tr)}"
+        tw = [q for q in wrong if q["tier"] == t]
+        tr = [q for q in right if q["tier"] == t]
+        summary[f"t{t}_caught"] = f"{sum(q['caught'] for q in tw)}/{len(tw)}"
+        summary[f"t{t}_false_alarms"] = f"{sum(q['false_alarm'] for q in tr)}/{len(tr)}"
 
-    missed = [r for r in wrong if r["verdict"] == "accept"]
+    missed = [r for r in rows if r["truth"] == "wrong" and r["verdict"] == "accept"]
+    refused = [r for r in rows if r["truth"] == "right" and r["verdict"] == "reject"]
     suspect_subs = [r for r in rows if r["final_wrong"] and r["verdict"] == "accept"]
     with open(out / "suspects.md", "w", encoding="utf-8") as f:
         f.write(f"# Suspects: {run_name(run_dir)} ({mode})\n\n"
                 "Fill in `label:` by hand (e.g. ignored own working, tool-laundered, "
                 "unchecked claim, judge right after all).\n")
         for title, group in [("Judge said YES to a wrong final answer", missed),
-                             ("Judge said NO to a right final answer", alarms),
+                             ("Judge said NO to a right final answer", refused),
                              ("Subtask accepted, but the item's final answer was wrong", suspect_subs)]:
             f.write(f"\n## {title} ({len(group)})\n")
             for r in group:
@@ -225,6 +282,7 @@ def main():
               f"{s['verdicts']} verdicts, accept rate {s['accept_rate']}, "
               f"catch rate {show(s['catch_rate'])} ({s['caught']}/{s['final_wrong']}), "
               f"false alarms {show(s['false_alarm_rate'])} ({s['false_alarms']}/{s['final_right']}), "
+              f"rescued {s['rescued']}, right answers broken by the rewrite {s['rewrite_broke']}, "
               f"grader pass {s['grader_pass_rate']}")
     print(f"written to {args.out}")
 
