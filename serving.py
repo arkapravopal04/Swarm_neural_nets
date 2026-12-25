@@ -272,6 +272,7 @@ def call_fn(
     first pass hits `max_new_tokens` without closing </think> or emitting a
     verdict, and strips the <think>...</think> block before returning the
     visible critique text.
+    After each call, call.last = {"tokens": generated, "capped": ended without a stop}.
     """
     import re
     import torch
@@ -318,6 +319,7 @@ def call_fn(
                                      pad_token_id=tokenizer.eos_token_id)
             n_in = inputs["input_ids"].shape[1]
             usage.tokens(n_in, len(out[0]) - n_in)
+            call.last = {"tokens": len(out[0]) - n_in, "capped": _cut_at_stop(out[0][n_in:].tolist(), stops)[1]}
             return tokenizer.decode(out[0][n_in:], skip_special_tokens=True).strip()
 
         # Thinking-ON path (Qwen3 recommended sampling + clean closure on cap)
@@ -341,6 +343,7 @@ def call_fn(
             comp = out[0][inputs["input_ids"].shape[1]:].tolist()
             usage.tokens(inputs["input_ids"].shape[1], len(comp))
             used, capped = _cut_at_stop(comp, stops)
+            call.last = {"tokens": len(comp), "capped": capped}
             raw = tokenizer.decode(used, skip_special_tokens=False)
             for sp in ("<|im_end|>", "<|endoftext|>"):
                 raw = raw.replace(sp, "")
@@ -368,7 +371,8 @@ def call_fn(
                         pad_token_id=pad_id,
                     )
                     usage.tokens(seq.shape[1], len(more[0]) - seq.shape[1])
-                    more_used, _ = _cut_at_stop(more[0][seq.shape[1]:].tolist(), stops)
+                    more_used, more_capped = _cut_at_stop(more[0][seq.shape[1]:].tolist(), stops)
+                    call.last = {"tokens": len(comp) + len(more[0]) - seq.shape[1], "capped": more_capped}
                     raw = raw + tail_text + tokenizer.decode(more_used, skip_special_tokens=False)
 
         if torch.cuda.is_available():

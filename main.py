@@ -346,6 +346,9 @@ def build_call_fns(model, tokeniser):
             judge_fn = serving.call_fn(
                 model, tokeniser, greedy=True, prefill=Judge.REASONING_PREFILL, max_new_tokens=450
             )
+        # J-6: asked only when a critique ends without its verdict line.
+        judge_fn.verdict_call = serving.call_fn(
+            model, tokeniser, greedy=True, prefill=Judge.VERDICT_PREFILL, max_new_tokens=8)
         return (judge_fn, serving.call_fn(model, tokeniser, max_new_tokens=700))
     return (build_llm_call_fn(model, tokeniser, max_new_tokens=300),
             build_llm_call_fn(model, tokeniser, max_new_tokens=700))

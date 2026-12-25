@@ -69,9 +69,9 @@ def test_spaced_spelling_fallback_still_works():
     assert result["verdict"] == "accept"
 
 
-def test_nothing_recognisable_fails_closed():
+def test_nothing_recognisable_is_unknown_not_a_reject():
     result, _ = _critique("The output is interesting.")
-    assert result["verdict"] == "reject"
+    assert result["verdict"] == "unknown"   # J-6: never an accept, and not a reject either
 
 
 def test_inflected_verdict_word_still_counts():

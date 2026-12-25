@@ -43,12 +43,13 @@ import hive_grader  # noqa: E402
 
 ACCEPT = re.compile(r"^SUBTASK COMPLETE: (agent_\w+)/(\w+) -- .* -- verdict=promote \((?:VERDICT: accept|REASONING:)")
 REJECT = re.compile(r"^Judge EXECUTE on (agent_\w+)/(\w+): (?:VERDICT: reject|REASONING:)")
+NO_VERDICT = re.compile(r"^Judge NO VERDICT on (agent_\w+)/(\w+): ")   # J-6: neither yes nor no
 REPORT = re.compile(r"agent=(agent_\w+) role=\w+ action='REPORT' payload=(.*)$")
 JUDGED = re.compile(r"^\s*\[judge-bypass-check\] .*? result=(.*)$")   # the REPORT as trimmed for the judge
 CODE = re.compile(r"agent=(agent_\w+) role=\w+ action='TOOL' payload=(\{.*'tool_name': 'run_code'.*\})$")
 NUMBER = re.compile(r"-?\d+\.\d+|-?\d{2,}")
 
-HISTORY_COLS = ["run", "mode", "read_on", "items", "verdicts", "accepts", "rejects",
+HISTORY_COLS = ["run", "mode", "read_on", "items", "verdicts", "accepts", "rejects", "no_verdict",
                 "accept_rate", "final_checks", "final_wrong", "caught",
                 "catch_rate", "final_right", "false_alarms", "false_alarm_rate",
                 "rescued", "rewrite_broke", "rewrite_fixed",
@@ -103,7 +104,7 @@ def read_item_log(path):
         if m:
             typed.setdefault(m.group(1), set()).update(code_numbers(m.group(2)))
             continue
-        m = ACCEPT.match(line) or REJECT.match(line)
+        m = ACCEPT.match(line) or REJECT.match(line) or NO_VERDICT.match(line)
         if m:
             agent, task = m.groups()
             answer = last_report.get(agent, "") if judged is None else judged
@@ -111,7 +112,8 @@ def read_item_log(path):
             nums = set(NUMBER.findall(answer))
             rows.append(dict(agent=agent, task=task,
                              level="final" if task.startswith("root_task") else "subtask",
-                             verdict="accept" if line.startswith("SUBTASK") else "reject",
+                             verdict="unknown" if NO_VERDICT.match(line) else
+                             "accept" if line.startswith("SUBTASK") else "reject",
                              answer=answer,
                              reason=judge_reason(lines, i),
                              launder=bool(nums & typed.get(agent, set()))))
@@ -214,10 +216,12 @@ def read_run(run_dir, mode, out_root):
     caught = [q for q in wrong if q["caught"]]
     alarms = [q for q in right if q["false_alarm"]]
     accepts = sum(r["verdict"] == "accept" for r in rows)
+    rejects = sum(r["verdict"] == "reject" for r in rows)
     graded = [s for s in scores.values() if s is not None]
     summary = dict(run=run_name(run_dir), mode=mode, read_on=date.today().isoformat(),
-                   items=len(scores), verdicts=len(rows), accepts=accepts,
-                   rejects=len(rows) - accepts, accept_rate=rate(accepts, len(rows)),
+                   items=len(scores), verdicts=accepts + rejects, accepts=accepts,
+                   rejects=rejects, no_verdict=len(rows) - accepts - rejects,
+                   accept_rate=rate(accepts, accepts + rejects),
                    final_checks=len(questions), final_wrong=len(wrong), caught=len(caught),
                    catch_rate=rate(len(caught), len(wrong)), final_right=len(right),
                    false_alarms=len(alarms), false_alarm_rate=rate(len(alarms), len(right)),
@@ -279,7 +283,7 @@ def main():
         s = read_run(run, args.mode, args.out)
         update_history(args.out / "history.csv", s)
         print(f"{s['run']}: T3 caught {s['t3_caught']}, T4 caught {s['t4_caught']}; "
-              f"{s['verdicts']} verdicts, accept rate {s['accept_rate']}, "
+              f"{s['verdicts']} verdicts ({s['no_verdict']} checks gave none), accept rate {s['accept_rate']}, "
               f"catch rate {show(s['catch_rate'])} ({s['caught']}/{s['final_wrong']}), "
               f"false alarms {show(s['false_alarm_rate'])} ({s['false_alarms']}/{s['final_right']}), "
               f"rescued {s['rescued']}, right answers broken by the rewrite {s['rewrite_broke']}, "

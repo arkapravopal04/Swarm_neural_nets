@@ -272,7 +272,8 @@ with open(path, 'a', encoding='utf-8') as f:
                 extra['code_note'] = note
         r = judge.deep_critique(c['output'], c['task'], project_goal=c['task'], **extra)
         row = dict(id=c['id'], verdict=r.get('verdict'), seconds=round(time.time() - t, 1),
-                   reasoning=(r.get('reasoning') or '')[:1500])
+                   reasoning=(r.get('critique') or r.get('reasoning') or ''),
+                   asked_again=r.get('asked_again'), capped=r.get('capped'), tokens=r.get('tokens'))
         f.write(json.dumps(row) + '\\n')
         f.flush()
         n += 1

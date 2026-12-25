@@ -58,11 +58,11 @@ def test_judge_fast_check_underscores_esc_fence_zero_and_legacy_verdicts(monkeyp
     assert "0" in prompts[0]
 
     j_word = Judge(llm_call_fn=lambda p, **kw: "VERDICT: acceptance of errors")
-    assert j_word.deep_critique("out", "check")["verdict"] == "reject"
+    assert j_word.deep_critique("out", "check")["verdict"] == "unknown"   # J-6: no ruling
 
     monkeypatch.setenv("HIVE_SERVING", "v2")
     j_neg = Judge(llm_call_fn=lambda p, **kw: "We cannot accept this output")
-    assert j_neg.deep_critique("out", "check")["verdict"] == "reject"
+    assert j_neg.deep_critique("out", "check")["verdict"] == "unknown"
 
 
 def test_phaser_and_synthesizer_edge_cases():

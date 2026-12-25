@@ -168,7 +168,7 @@ def test_v2_report_wiring_reads_the_live_agents_tool_output(monkeypatch):
     prompts = []
     orch = _orch(root_role="executor", synthesizer=_NoChildrenSynth(), model=object(),
                  tokeniser=object(),
-                 judge=Judge(llm_call_fn=lambda p: prompts.append(p) or " accept"))
+                 judge=Judge(llm_call_fn=lambda p: prompts.append(p) or " VERDICT: accept"))
     orch.initialize_colony(T3_01)
     orch.spec = {"raw_text": T3_01, "supplies_data": True}
     agent = orch.live_agents[orch.task_graph.tasks[orch.root_task_id].agent_id]

@@ -200,6 +200,7 @@ def test_call_fn_thinking_on_clean_closure_when_capped_unclosed_think(monkeypatc
     assert "\n</think>\n\n" in model.calls[1]["prompt"]
     assert "<think>" not in out and "</think>" not in out
     assert "VERDICT: reject" in out
+    assert fn.last["capped"] is False and fn.last["tokens"] > 0   # J-6: read by the judge
 
 
 def test_call_fn_thinking_on_clean_closure_when_capped_after_think_before_verdict(monkeypatch):
@@ -260,7 +261,7 @@ def test_build_call_fns_and_judge_deep_critique_thinking_on_vs_off(monkeypatch):
     assert m_on.calls[1]["kwargs"]["max_new_tokens"] == 700
 
 
-def test_deep_critique_strips_raw_think_and_fails_closed_on_unclosed_think(monkeypatch):
+def test_deep_critique_strips_raw_think_and_never_accepts_an_unclosed_think(monkeypatch):
     monkeypatch.setenv("HIVE_SERVING", "v2")
     monkeypatch.setenv("HIVE_JUDGE_THINK", "1")
 
@@ -270,10 +271,10 @@ def test_deep_critique_strips_raw_think_and_fails_closed_on_unclosed_think(monke
     assert r["verdict"] == "accept"
     assert "secret scratchpad" not in r["reasoning"]
 
-    # Unclosed <think> fails closed to reject and never leaks scratchpad
+    # Unclosed <think> is no ruling (J-6) and never leaks scratchpad
     j_unclosed = Judge(llm_call_fn=lambda p: "<think>might be VERDICT: accept but still checking...")
     r_unclosed = j_unclosed.deep_critique("ANSWER: 12", "Compute 3*4.")
-    assert r_unclosed["verdict"] == "reject"
+    assert r_unclosed["verdict"] == "unknown"
     assert "still checking" not in r_unclosed["reasoning"]
 
 

@@ -12,6 +12,7 @@ RUN & TERMINATE: manages system lifespan, captures run traces, and retrieves exe
 
 import ast
 import difflib
+import json
 import os
 import sys
 import random
@@ -4903,10 +4904,23 @@ class Orchestrator:
                 # (PATCH 68's root gate accepts the roll-up unchecked, tier 0).
                 self._root_answer_critiqued = (verdict.get("tier") == 3
                                                and verdict.get("verdict") == "promote")
+            # J-6. No ruling is not a reject: it stops the REPORT, but is counted
+            # and worded as its own outcome everywhere below.
+            no_verdict = bool(verdict.get("no_verdict"))
+            ruling = ("no verdict" if no_verdict else
+                      "accepted" if verdict.get("verdict") == "promote" else "rejected")
+            for c in verdict.get("critiques") or ():
+                if c.get("asked_again"):
+                    self.colony.record_verdict("tier3_asked_again")
+                # One line, uncut: the shown reason is capped and can lose the ruling.
+                print(f"  [judge-full] {agent_id}/{task_id}: " + json.dumps(
+                    {k: c.get(k) for k in ("verdict", "asked_again", "capped", "tokens", "critique")},
+                    ensure_ascii=False))
+
             if literal_note and verdict.get("tier") == 3:   # PATCH 81: the critique saw it
                 self.colony.record_verdict("tool_typed_literal")
                 print(f"  [typed-literal] {agent_id}/{task_id}: {literal_note} "
-                      f"({'accepted' if verdict.get('verdict') == 'promote' else 'rejected'}, PATCH 81).")
+                      f"({ruling}, PATCH 81).")
 
             # PATCH 71. A reject whose ground code found false, critiqued once more.
             recheck = verdict.get("arith_recheck") if verdict.get("tier") == 3 else None
@@ -4925,7 +4939,7 @@ class Orchestrator:
             # both sides use derivable numbers (a wrong 900 x 45 against a
             # right 900 x 50) this cannot tell which side is right.
             if (verdict.get("tier") == 3 and verdict.get("verdict") == "execute"
-                    and figures_follow
+                    and not no_verdict and figures_follow
                     and self._critique_disputes_arithmetic(verdict.get("reason"), result)):
                 self.colony.record_verdict("tier3_arith_dispute")
                 print(f"  [arith-dispute] {agent_id}/{task_id}: every figure in the REPORT "
@@ -4933,43 +4947,43 @@ class Orchestrator:
                       f"(PATCH 69, measure-only -- reject kept).")
 
             if verdict.get("tier") == 3 and verdict.get("ungrounded_figures"):
-                rejected = verdict.get("verdict") == "execute"
+                rejected = ruling == "rejected"
                 self.colony.record_verdict("tier3_ungrounded_shown")
                 if rejected:
                     self.colony.record_verdict("tier3_ungrounded_reject")
                 print(f"  [ungrounded figures] {agent_id}/{task_id}: critique shown "
                       f"{verdict['ungrounded_figures']} -- "
-                      f"{'rejected' if rejected else 'accepted'} (PATCH 62).")
+                      f"{ruling} (PATCH 62).")
 
             if verdict.get("tier") == 3 and verdict.get("labelled_estimates"):
-                rejected = verdict.get("verdict") == "execute"
+                rejected = ruling == "rejected"
                 self.colony.record_verdict("tier3_estimates_shown")
                 if rejected:
                     self.colony.record_verdict("tier3_estimates_reject")
                 print(f"  [estimates] {agent_id}/{task_id}: labelled estimate(s) shown to "
                       f"the critique: {verdict['labelled_estimates']} -- "
-                      f"{'rejected' if rejected else 'accepted'} (PATCH 77).")
+                      f"{ruling} (PATCH 77).")
 
             if verdict.get("floor_escalated"):
                 # PATCH 79: a short answer under the drift floor, critiqued instead of killed.
                 self.last_warned_report.pop(agent_id, None)
-                accepted = verdict.get("verdict") == "promote"
-                self.colony.record_verdict("drift_floor_escalated_accept" if accepted
-                                           else "drift_floor_escalated_reject")
+                if not no_verdict:
+                    self.colony.record_verdict("drift_floor_escalated_accept" if ruling == "accepted"
+                                               else "drift_floor_escalated_reject")
                 print(f"  [drift-floor] {agent_id}/{task_id}: short answer at similarity "
                       f"{verdict.get('similarity'):.3f} sent to the deep critique instead of "
-                      f"being executed ({'accepted' if accepted else 'rejected'}) (PATCH 79).")
+                      f"being executed ({ruling}) (PATCH 79).")
             elif verdict.get("escalated"):
                 self.last_warned_report.pop(agent_id, None)
-                accepted = verdict.get("verdict") == "promote"
                 self.colony.record_verdict("warn_escalated")
-                self.colony.record_verdict("warn_escalated_accept" if accepted
-                                           else "warn_escalated_reject")
+                if not no_verdict:
+                    self.colony.record_verdict("warn_escalated_accept" if ruling == "accepted"
+                                               else "warn_escalated_reject")
                 sim = verdict.get("similarity")
                 print(f"  [warn-escalate] {agent_id}/{task_id}: similarity "
                       f"{sim:.3f} after an earlier WARN on this task -- sent to "
                       f"the deep critique instead of warning again "
-                      f"({'accepted' if accepted else 'rejected'}).")
+                      f"({ruling}).")
 
             if verdict.get("tier") == 3:
                 critique_cost = max(1, len(str(verdict.get("reason", ""))) // 100)
@@ -4984,6 +4998,7 @@ class Orchestrator:
                 # inferrable by eyeballing log lines; with it, the final
                 # report states it as a number.
                 self.colony.record_verdict(
+                    "tier3_no_verdict" if no_verdict else
                     "tier3_accept" if verdict["verdict"] == "promote" else "tier3_reject"
                 )
 
@@ -5110,6 +5125,19 @@ class Orchestrator:
                 )
 
             self.last_warned_report[agent_id] = str(result)
+            return
+
+        if verdict["verdict"] == "execute" and verdict.get("no_verdict"):
+            # J-6. Nobody found an error, so the replacement is told exactly that;
+            # _retire_agent and _kill_and_respawn store no lesson or failed outcome.
+            print(f"Judge NO VERDICT on {agent_id}/{task_id}: {verdict['reason']}")
+            if agent_node is not None:
+                agent_node.fail_reason = (
+                    "NOT REVIEWED -- the reviewer of the previous attempt never gave a "
+                    "verdict, so no error was found in it. Work the task out afresh.")
+            role = getattr(agent_node, "role", "worker") if agent_node else "worker"
+            parent_id = getattr(agent_node, "parent_id", None) if agent_node else None
+            self._kill_and_respawn(agent_id, task_id, role, parent_id, verdict=verdict)
             return
 
         if verdict["verdict"] == "execute":
@@ -5478,7 +5506,7 @@ class Orchestrator:
                 self._gate_description_embeddings.pop(item.get("task_id"), None)
                 self.colony.record_verdict("overflow_dropped_parent_retired")
 
-        if self.memory_store is not None:
+        if self.memory_store is not None and not (verdict or {}).get("no_verdict"):
             try:
                 ghost_source = live_agent if live_agent is not None else self.colony.get_agent(agent_id)
                 if ghost_source is not None:
@@ -5595,7 +5623,7 @@ class Orchestrator:
             return
 
         task_node = self.task_graph.tasks.get(task_id)
-        if count_attempt:
+        if count_attempt and not (verdict or {}).get("no_verdict"):   # J-6: nothing failed
             self._write_cache_outcome(task_node, task_id, None, self._cache_outcome(verdict))
         if (self.memory_store is not None and task_node is not None
                 and task_id == self.root_task_id):
@@ -6760,8 +6788,13 @@ class Orchestrator:
             accepts = verdicts.get("tier3_accept", 0)
             rejects = verdicts.get("tier3_reject", 0)
             tier3_total = accepts + rejects
+            no_ruling = verdicts.get("tier3_no_verdict", 0)
+            if no_ruling or verdicts.get("tier3_asked_again", 0):
+                print(f"    critiques with no verdict line, asked again : "
+                      f"{verdicts.get('tier3_asked_again', 0)}  (still no verdict {no_ruling})")
             if tier3_total == 0:
-                print("    (deep_critique never ran this run)")
+                print("    (deep_critique never ran this run)" if not no_ruling else
+                      "    (no critique gave a verdict)")
             else:
                 rate = 100.0 * accepts / tier3_total
                 print(f"    accept : {accepts}")

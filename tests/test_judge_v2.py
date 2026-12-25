@@ -65,13 +65,14 @@ def test_legacy_prompt_is_unchanged(legacy):
     (" Picks train (45,000) over bus (40,000).\nVERDICT: reject\nExample:\nVERDICT: accept", "reject"),
     # Backwards-compatible with direct VERDICT: responses in stubs.
     ("VERDICT: accept\nLooks good.", "accept"),
-    # No explicit VERDICT: label: must fail closed (legacy fallback would read "accept").
-    (" I would not accept this: the current is 1 A.", "reject"),
-    (" accept", "reject"),
-    ("", "reject"),
+    # No explicit VERDICT: label is no ruling (legacy fallback would read "accept").
+    (" I would not accept this: the current is 1 A.", "unknown"),
+    (" accept", "unknown"),
+    ("", "unknown"),
 ])
 def test_v2_only_an_explicit_verdict_ruling_counts(v2, completion, want):
-    result, _ = _run(completion)
+    replies = iter([completion, ""])   # the second ask (J-6) gets no answer
+    result = Judge(llm_call_fn=lambda p: next(replies)).deep_critique("The current is 3 A.", "Find the current.")
     assert result["verdict"] == want
 
 
@@ -85,7 +86,7 @@ def _prompt_with_built_on():
 
     def llm_call_fn(prompt):
         seen["prompt"] = prompt
-        return " accept"
+        return " VERDICT: accept"
     Judge(llm_call_fn=llm_call_fn).deep_critique("Print 246 badges.", "Plan the conference.",
                                                  built_on=["Count the badges: 246 badges."])
     return seen["prompt"]
@@ -104,7 +105,7 @@ def _prompt_with_code():
 
     def llm_call_fn(prompt):
         seen["prompt"] = prompt
-        return " reject"
+        return " VERDICT: reject"
     Judge(llm_call_fn=llm_call_fn).deep_critique(
         "The probability is 0.24.", "Find P(both red), drawn without replacement.",
         tool_output="0.24", tool_code="print(float(F(3, 5) * F(2, 5)))")
@@ -123,5 +124,5 @@ def test_legacy_critique_does_not_show_the_code(legacy):
 
 def test_v2_criteria_accept_a_bare_right_answer(v2):
     # Judge run 1 rejected a right 0.3 only because "the explanation is missing".
-    _, prompt = _run(" accept")
+    _, prompt = _run(" VERDICT: accept")
     assert "do not reject it for leaving out its working" in prompt

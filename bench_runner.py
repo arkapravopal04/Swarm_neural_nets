@@ -211,6 +211,8 @@ def _summary(item, orch, status, seconds, peak_mb, error=None):
         "respawns": sum((getattr(orch, "respawn_counts", {}) or {}).values()),
         "tier3_accept": counts.get("tier3_accept", 0),
         "tier3_reject": counts.get("tier3_reject", 0),
+        "tier3_no_verdict": counts.get("tier3_no_verdict", 0),
+        "tier3_asked_again": counts.get("tier3_asked_again", 0),
         "root_gate": counts.get("root_gate_accepted", 0),
         "arith_dispute": counts.get("tier3_arith_dispute", 0),
         "live_agents_at_end": len(getattr(orch, "live_agents", {}) or {}),

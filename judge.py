@@ -399,6 +399,109 @@ class Judge:
             elif isinstance(val, dict):
                 cls._assert_text_only_input(*val.keys(), *val.values())
 
+    @classmethod
+    def _read_critique(cls, completion, v2):
+        """(verdict, response) from one critique completion. verdict is
+        "accept", "reject", or None when the model never gave a ruling."""
+        raw_completion = str(completion or "")
+        for _sp in ("<|im_end|>", "<|endoftext|>"):
+            raw_completion = raw_completion.replace(_sp, "")
+        if "</think>" in raw_completion:
+            raw_completion = raw_completion.rsplit("</think>", 1)[1]
+        elif "<think>" in raw_completion:
+            raw_completion = ""
+        raw_completion = raw_completion.lstrip()
+        if v2:
+            cleaned_completion = re.sub(
+                r"^(?:[*_`]*reasoning[*_`]*\s*:\s*)+",
+                "",
+                raw_completion,
+                flags=re.IGNORECASE,
+            )
+            if cls._VERDICT_LINE_RE.match(cleaned_completion):
+                assembled = cleaned_completion
+            else:
+                assembled = f"{cls.REASONING_PREFILL} {cleaned_completion}".rstrip()
+        else:
+            cleaned_completion = re.sub(
+                r"^(?:[*_`]*verdict[*_`]*\s*:\s*)+",
+                "",
+                raw_completion,
+                flags=re.IGNORECASE,
+            )
+            assembled = f"{cls.VERDICT_PREFILL} {cleaned_completion}".rstrip()
+        response = cls._cut_invented_continuation(assembled, reasoning_first=v2)
+
+        verdict = None
+        matched = False
+
+        if v2:
+            verdict_matches = list(re.finditer(
+                r"(?:^|\n)[\s*#>\-_`]*verdict[*_`]*\s*:[\s*'\"_`\[\(*]*(accept(?:ed)?|reject(?:ed)?)\b",
+                response,
+                re.IGNORECASE,
+            ))
+            if not verdict_matches:
+                verdict_matches = list(re.finditer(
+                    r"\bverdict[*_`]*\s*:[\s*'\"_`\[\(*]*(accept(?:ed)?|reject(?:ed)?)\b",
+                    response,
+                    re.IGNORECASE,
+                ))
+            match = verdict_matches[-1] if verdict_matches else None
+            verdict = ("accept" if match.group(1).lower().startswith("accept") else "reject") if match else None
+            matched = True
+
+        if not matched:
+            match = re.search(
+                r"verdict\s*:[\s*'\"_`\[\(*]*(accept(?:ed)?|reject(?:ed)?)\b",
+                response,
+                re.IGNORECASE,
+            )
+            if match is None:
+                match = re.search(r"\b(accept|reject)\b", response, re.IGNORECASE)
+            if match is not None:
+                verdict = "accept" if match.group(1).lower().startswith("accept") else "reject"
+                matched = True
+
+        if not matched:
+            # Allow whitespace between every letter of each word.
+            spaced_pattern = r"\b" + r"\s*".join("a c c e p t".split()) + r"\b|\b" + r"\s*".join("r e j e c t".split()) + r"\b"
+            match = re.search(spaced_pattern, response, re.IGNORECASE)
+            if match is not None:
+                cleaned = re.sub(r"\s+", "", match.group(0)).lower()
+                if cleaned in ("accept", "reject"):
+                    verdict = cleaned
+                    matched = True
+
+        return verdict, response
+
+    # A whole reply to _ask_for_ruling: the ruling comes first, alone.
+    _RULING_REPLY_RE = re.compile(
+        r"^[\s*_`'\"#>\[(-]*(?:verdict[\s*_`]*:)?[\s*_`'\"\[(]*(accept|reject)(?:ed)?\b(?!\s*(?:or\b|/))",
+        re.IGNORECASE,
+    )
+
+    def _ask_for_ruling(self, safe_output, subtask_spec, critique_text):
+        """J-6. One short call for the ruling an unfinished critique left out.
+        Uses llm_call_fn.verdict_call (greedy, thinking off, a few tokens) when
+        main.build_call_fns attached one. Returns "accept", "reject" or None."""
+        prompt = (
+            "You are the judge for an AI agent colony. You wrote the critique below but "
+            "stopped before giving the verdict.\n\n"
+            f"SUBTASK: {subtask_spec}\n\n"
+            f"=== BEGIN OUTPUT ===\n{safe_output}\n=== END OUTPUT ===\n\n"
+            f"YOUR CRITIQUE:\n{critique_text}\n\n"
+            "Give the verdict this critique supports. If it found an error, the verdict is "
+            "reject. Write one word, accept or reject, and nothing else.\n"
+            + self.VERDICT_PREFILL)
+        ask = getattr(self.llm_call_fn, "verdict_call", None) or self.llm_call_fn
+        with usage.call("judge"):
+            reply = str(ask(prompt) or "")
+        if "</think>" in reply:
+            reply = reply.rsplit("</think>", 1)[1]
+        match = self._RULING_REPLY_RE.match(reply)
+        return match.group(1).lower() if match else None
+
     def deep_critique(self, output, subtask_spec, project_goal=None,
                       ungrounded_figures=None, figures_follow=False,
                       derivations_checked=None, request_labels=None,
@@ -417,7 +520,10 @@ class Judge:
             - is confidence calibrated -- does certainty match accuracy?
             - is the output actually on-topic relative to the subtask?
 
-        Returns {"verdict": "accept" | "reject", "reasoning": str}
+        Returns {"verdict": "accept" | "reject" | "unknown", "reasoning": str,
+        "critique": the uncut text, "asked_again": bool, "capped", "tokens"}.
+        "unknown" (J-6): the model gave no ruling, even when asked once more.
+        capped/tokens describe the first call; None if the call fn does not say.
         """
         self._assert_text_only_input(
             output, subtask_spec, project_goal,
@@ -535,75 +641,21 @@ class Judge:
 
         with usage.call("judge"):
             completion = self.llm_call_fn(prompt)
-        raw_completion = str(completion or "")
-        for _sp in ("<|im_end|>", "<|endoftext|>"):
-            raw_completion = raw_completion.replace(_sp, "")
-        if "</think>" in raw_completion:
-            raw_completion = raw_completion.rsplit("</think>", 1)[1]
-        elif "<think>" in raw_completion:
-            raw_completion = ""
-        raw_completion = raw_completion.lstrip()
-        if v2:
-            cleaned_completion = re.sub(
-                r"^(?:[*_`]*reasoning[*_`]*\s*:\s*)+",
-                "",
-                raw_completion,
-                flags=re.IGNORECASE,
-            )
-            if self._VERDICT_LINE_RE.match(cleaned_completion):
-                assembled = cleaned_completion
-            else:
-                assembled = f"{self.REASONING_PREFILL} {cleaned_completion}".rstrip()
-        else:
-            cleaned_completion = re.sub(
-                r"^(?:[*_`]*verdict[*_`]*\s*:\s*)+",
-                "",
-                raw_completion,
-                flags=re.IGNORECASE,
-            )
-            assembled = f"{self.VERDICT_PREFILL} {cleaned_completion}".rstrip()
-        response = self._cut_invented_continuation(assembled, reasoning_first=v2)
-
-        verdict = "reject"  # fail closed: still the default if nothing below matches
-        matched = False
-
-        if v2:
-            verdict_matches = list(re.finditer(
-                r"(?:^|\n)[\s*#>\-_`]*verdict[*_`]*\s*:[\s*'\"_`\[\(*]*(accept(?:ed)?|reject(?:ed)?)\b",
-                response,
-                re.IGNORECASE,
-            ))
-            if not verdict_matches:
-                verdict_matches = list(re.finditer(
-                    r"\bverdict[*_`]*\s*:[\s*'\"_`\[\(*]*(accept(?:ed)?|reject(?:ed)?)\b",
-                    response,
-                    re.IGNORECASE,
-                ))
-            match = verdict_matches[-1] if verdict_matches else None
-            verdict = ("accept" if match.group(1).lower().startswith("accept") else "reject") if match else "reject"
-            matched = True
-
-        if not matched:
-            match = re.search(
-                r"verdict\s*:[\s*'\"_`\[\(*]*(accept(?:ed)?|reject(?:ed)?)\b",
-                response,
-                re.IGNORECASE,
-            )
-            if match is None:
-                match = re.search(r"\b(accept|reject)\b", response, re.IGNORECASE)
-            if match is not None:
-                verdict = "accept" if match.group(1).lower().startswith("accept") else "reject"
-                matched = True
-
-        if not matched:
-            # Allow whitespace between every letter of each word.
-            spaced_pattern = r"\b" + r"\s*".join("a c c e p t".split()) + r"\b|\b" + r"\s*".join("r e j e c t".split()) + r"\b"
-            match = re.search(spaced_pattern, response, re.IGNORECASE)
-            if match is not None:
-                cleaned = re.sub(r"\s+", "", match.group(0)).lower()
-                if cleaned in ("accept", "reject"):
-                    verdict = cleaned
-                    matched = True
+        spent = getattr(self.llm_call_fn, "last", None) or {}
+        verdict, response = self._read_critique(completion, v2)
+        # J-6: a critique with no ruling (cut off before its last line) used to
+        # come back as "reject", and nothing said so. Ask once more; if there is
+        # still no ruling the verdict is "unknown", never an accept.
+        asked_again = verdict is None
+        if asked_again:
+            critique_text = response[len(prefill):].strip() if response.startswith(prefill) else response.strip()
+            if critique_text:
+                verdict = self._ask_for_ruling(safe_output, subtask_spec, _esc_fence(critique_text))
+            else:   # nothing written at all: a bare one-word ruling would rest on no check
+                with usage.call("judge"):
+                    completion = self.llm_call_fn(prompt)
+                verdict, response = self._read_critique(completion, v2)
+        full_critique = response
 
         # FIX: confirmed via testing -- this generate() call has no stop
         # condition tied to the model actually finishing its critique, so a
@@ -631,7 +683,9 @@ class Judge:
         self._last_uncapped_reasoning = response
         response = _dedupe_and_cap(response)
 
-        return {"verdict": verdict, "reasoning": response}
+        return {"verdict": verdict or "unknown", "reasoning": response,
+                "critique": full_critique, "asked_again": asked_again,
+                "capped": spent.get("capped"), "tokens": spent.get("tokens")}
 
     # ------------------------------------------------------------------
     # Aggregation
@@ -674,6 +728,8 @@ class Judge:
 
         Returns {"verdict": "pass" | "warn" | "execute" | "promote",
                  "reason": str, "tier": int}
+        Tier 3 adds "no_verdict" (True: "execute" only because the critique
+        gave no ruling) and "critiques" (each deep_critique result, in full).
 
         FIX (confirmed via code audit): added "tier" -- which of the three
         checks actually produced this verdict. Without it, a caller sees
@@ -834,6 +890,7 @@ class Judge:
         self._last_uncapped_reasoning = None
         critique = self.deep_critique(output, getattr(agent, "task", None),
                                       project_goal=project_goal, **optional)
+        critiques = [critique]
         # PATCH 71. One re-critique, never on an accept; code never rules.
         recheck = None
         if critique["verdict"] == "reject" and critique_check is not None:
@@ -851,9 +908,14 @@ class Judge:
                 critique = self.deep_critique(output, getattr(agent, "task", None),
                                               project_goal=project_goal,
                                               code_note=combined_note, **recheck_kwargs)
+                critiques.append(critique)
                 recheck = {"note": note, "verdict": critique["verdict"],
                            "first_reason_chars": len(str(first_reason or ""))}
-        out = {"verdict": "execute" if critique["verdict"] == "reject" else "promote",
+        # Only an explicit accept promotes. "unknown" stops the REPORT too, but
+        # carries no_verdict so nobody records it as a reject (J-6).
+        out = {"verdict": "promote" if critique["verdict"] == "accept" else "execute",
+               "no_verdict": critique["verdict"] not in ("accept", "reject"),
+               "critiques": critiques,
                "reason": critique["reasoning"], "tier": 3,
                "escalated": escalated, "floor_escalated": floor_escalated,
                "similarity": similarity,
