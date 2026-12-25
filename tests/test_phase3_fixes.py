@@ -320,14 +320,14 @@ def test_a9_a11_a20_a24_math_grounding_and_critique():
         budget=1000,
         spec={"raw_text": "1) Find fee. 2) Find schedule. Base is 45.", "supplies_data": True},
     )
-    assert orch._claim_matches(5, 4) is False
-    assert orch._claim_matches(2.7, 1.7) is False
-    assert orch._claim_matches(0.3, 0.1 + 0.2) is True
-    assert orch._claim_matches(150.0, 150.4) is True
+    def right(text):
+        return orch._claim_right(orch._arith_claims(text)[0]) is not None
+    assert not right("2 + 2 = 5") and not right("0.7 + 1 = 2.7")
+    assert right("0.1 + 0.2 = 0.3") and right("100 + 50.4 = 150")
 
     # A20: Leading parenthesis
     claims = orch._arith_claims("(45 + 5) * 900 = 45,000")
-    assert claims and any(orch._claim_matches(claims[0][1], v) for v in claims[0][3])
+    assert claims and orch._claim_right(claims[0]) is not None
 
     # A11: tool output & child grounding reach _critique_unfounded
     orch.root_task_id = "root_0"

@@ -1793,7 +1793,7 @@ class Orchestrator:
 
     def _labelled_derivations(self, labels, result):
         """PATCH 71. Each equation `result` itself writes whose arithmetic is
-        right, operands labelled from the request's own wording (`labels`,
+        right at the decimals written (J-9), operands labelled from the request's own wording (`labels`,
         request_figure_labels): "45 x 900 = 40,500" -> "40,500 = 45
         [students] x 900 [rupees per person]". Only the REPORT's own working
         -- classify_figures' first matching pair wrote a correct 45,000 as
@@ -1806,13 +1806,17 @@ class Orchestrator:
             return _format_figure(value) + (f" [{label[1]}]" if len(label) == 2 else "")
 
         out = []
-        for lhs, claimed, _, values, percent in self._arith_claims(result):
-            if not values or not any(self._claim_matches(claimed, v) for v in values):
+        for claim in self._arith_claims(result):
+            lhs, claimed, _, _, percent = claim
+            exact = self._claim_right(claim)
+            if exact is None:
                 continue
+            rounded = ("" if abs(claimed - exact) <= 1e-9 * abs(exact)
+                       else f" (rounded from {self._show_value(exact)})")
             parts = re.findall(r"\d[\d,]*(?:\.\d+)?|[x×*/+\-()]", lhs)
             shown = " ".join(show(p) if p[0].isdigit() else ("x" if p in "x×*" else p)
                              for p in parts)
-            out.append(f"{_format_figure(claimed)}{'%' if percent else ''} = {shown}")
+            out.append(f"{_format_figure(claimed)}{'%' if percent else ''} = {shown}{rounded}")
         return out
 
     def _project_goal_text(self) -> Optional[str]:
@@ -4847,7 +4851,12 @@ class Orchestrator:
             literal_note = typed_literal_note(
                 result, tool_code_critique, tool_out_critique,
                 self._given_text_for_literals(task_id))
-            code_note = "; ".join(n for n in (entity_note, literal_note) if n)
+            false_note = self._false_equation_note(str(result)) if supplies_data else ""   # J-9
+            if false_note:
+                figures_follow = False   # never "every figure checked out" beside it
+                self.colony.record_verdict("report_equation_false")
+                print(f"  [false-equation] {agent_id}/{task_id}: {false_note} (told to the critique).")
+            code_note = "; ".join(n for n in (false_note, entity_note, literal_note) if n)
             verdict = ({"verdict": "warn", "tier": 2, "resubmission": True,
                         "reason": "identical REPORT resubmitted after a WARN"}
                        if previous_warned is not None and previous_warned == str(result)
@@ -5462,10 +5471,10 @@ class Orchestrator:
         """J-8. True when a judge's own equation may go into a lesson: the
         arithmetic is right, every operand is the request's or the REPORT's,
         none is a per-person rate (code cannot see who was left out: "900 * 45"
-        without the 5 teachers, run 23), and the REPORT has no right equation of its own on the same numbers
-        (then code cannot say which one is meant)."""
-        _, claimed, operands, values, _ = claim
-        if not any(self._claim_matches(claimed, v) for v in values):
+        without the 5 teachers, run 23), and the REPORT has no right equation
+        of its own on the same numbers (code cannot say which one is meant)."""
+        operands = claim[2]
+        if self._claim_right(claim) is None:
             return False
         request = (getattr(self, "spec", None) or {}).get("raw_text") or ""
         if not set(operands) <= stated | set(figure_values(request)):
@@ -5473,8 +5482,7 @@ class Orchestrator:
         labels = request_figure_labels(request)
         if any(self._PER_PERSON_RATE_RE.search(labels.get(v, "")) for v in operands):
             return False
-        return not any(set(operands) & set(ops) and any(self._claim_matches(c, v) for v in vals)
-                       for _, c, ops, vals, _ in report_claims)
+        return not any(set(operands) & set(c[2]) and self._claim_right(c) is not None for c in report_claims)
 
     def _drop_unverified_judge_equations(self, reason, report):
         """PATCH 74. (reason without its unverified equations, number dropped).
@@ -7592,13 +7600,13 @@ class Orchestrator:
     _MATH_WORD = (r"(?:\b(?:ln|log\d*|sqrt|exp|a?(?:sin|cos|tan)h?|times|cdot|plus|minus|x"
                   r"|(?:divided|multiplied)\s+by)|%\s*of)")
     _CUT_BEFORE_RE = re.compile(
-        r"(?:[A-Za-z_\d.,)\]}^√]\(*"                       # f(3 + 4), 1.5e3 + 200, 2(3 + 4)
+        r"(?:[A-Za-z_\d.,)\]}^√]\(*|\d:"                   # f(3 + 4), 1.5e3 + 200, 2(3 + 4), 9:30 + 2
         r"|[*/+×÷·^√)\]%]\s*\(*"                          # b * 3 + 4
         r"|[\d)\]%]\s*[-−–—]\s*\(*|\b[A-Za-z]\s+[-−–—]\s*\(*|[-−]\(*"   # 10% - 3 + 4, v - 3 + 4, -3 + 4
-        r"|" + _MATH_WORD + r"\s*\(*)$", re.IGNORECASE)
+        r"|" + _MATH_WORD + r"\s*\(*)(?:(?:[$₹€£]|\b(?:Rs\.?|INR|USD))\s*\(*)?$", re.IGNORECASE)   # 5 + Rs 3 + 4
     _LIST_MARK_RE = re.compile(r"(?:^|\n)\s*[-*+]\s+$")
     _CUT_AFTER_RE = re.compile(
-        r"[\d.]*\d|\s*(?:[x×*/÷·^+\-−]|\*\*)\s*[(\d√]|\s*[√π^]|e[+\-]?\d"
+        r"[\d.]*\d|:\d|\s*[*×·]\s*[A-Za-z]|\s*(?:[x×*/÷·^+\-−]|\*\*)\s*[(\d√]|\s*[√π^]|e[+\-]?\d"
         r"|k\b|\s*(?:bn|thousand|million|billion|lakhs?|crores?)\b", re.IGNORECASE)   # no "m": metres
 
     def _critique_disputes_arithmetic(self, reason, result):
@@ -7886,18 +7894,67 @@ class Orchestrator:
     # them: percent, months, hours, minutes, days.
     _COMMON_CONSTANTS = frozenset({100.0, 12.0, 24.0, 60.0, 365.0})
 
+    class _Written(float):
+        """A result as the text wrote it: "46.70" has two places."""
+        places = 0
+
     @staticmethod
-    def _claim_matches(claimed, value):
-        """PATCH 71. Whether a stated result matches a computed one."""
-        diff = abs(claimed - value)
-        if diff <= max(0.01, 0.005 * abs(value)):
-            return True
-        return (
-            abs(value) >= 10
-            and float(claimed).is_integer()
-            and not float(value).is_integer()
-            and diff <= 0.5
-        )
+    def _percent_values(values, operands, percent):
+        """What a result written with % may be: "5,000 / 45,000 = 11%", or
+        "... x 100 = 11%" when the equation already multiplies by 100."""
+        if not percent:
+            return values
+        return [v * 100 for v in values] + (values if 100.0 in operands else [])
+
+    @classmethod
+    def _claim_right(cls, claim):
+        """J-9. The computed value the stated result equals at the decimals it
+        is written with, else None. Never by more than 0.5% (5% for a
+        percentage, "22 / 180 = 12%"): "1760 / 600 = 3" is a decision to round
+        up, not something code can call right."""
+        _, claimed, operands, values, percent = claim
+        for v in cls._percent_values(values, operands, percent):
+            slack = min(0.5 * 10.0 ** -claimed.places, (0.05 if percent else 0.005) * abs(v))
+            if abs(claimed - v) <= slack + 1e-9 * abs(v):
+                return v
+        return None
+
+    @staticmethod
+    def _claim_false(claim):
+        """J-9. The nearest computed value when the stated result is none of
+        them, else None. Rounding is not a mistake: to the decimals written, a
+        cut-off tail, within 0.5%, or up or down to a whole number ("3 vans")."""
+        _, claimed, _, values, _ = claim
+        if not values:
+            return None
+        for v in values:
+            diff = abs(claimed - v)
+            whole = claimed.places == 0 and not float(v).is_integer() and diff < 1
+            if whole or diff <= max(0.5 * 10.0 ** -claimed.places, 0.005 * abs(v)):
+                return None
+        return min(values, key=lambda v: abs(v - claimed))
+
+    @staticmethod
+    def _show_value(value):
+        from text_utils import _format_figure
+        return _format_figure(float(f"{value:.6g}") if abs(value) < 1e6 else round(value, 2))
+
+    def _false_equation_note(self, result):
+        """J-9. A code note for the first equation of the REPORT that is false,
+        else "". Seen in saved runs: "100 + 200 + 300 + 400 + 500 = 1,000" and
+        "40 / 10 / 10,000 = 0.004", and nothing told the judge."""
+        for claim in self._arith_claims(result):
+            true = self._claim_false(claim)
+            if true is None:
+                continue
+            lhs, claimed, _, _, percent = claim
+            unit = "%" if percent else ""
+            ratio = max(claimed, true) / min(claimed, true) if claimed > 0 and true > 0 else 0
+            scale = any(abs(ratio / k - 1) < 0.005 for k in (10, 100, 1e3, 1e4, 1e5, 1e6, 1e9, 24, 60, 3600))
+            return (f"the OUTPUT writes {lhs} = {self._show_value(claimed)}{unit}, but {lhs} = "
+                    f"{self._show_value(true)}{unit}"
+                    + (" (it is right only if the OUTPUT changes the unit there)" if scale else ""))
+        return ""
 
     def _arith_claims(self, text, unread=None):
         """PATCH 71. (lhs, stated result, operands, computed values,
@@ -7929,7 +7986,8 @@ class Orchestrator:
             if re.search(r"\d-\d", lhs):
                 continue
             percent = re.match(r"\s?%", text[m.end():]) is not None
-            claimed = float(m.group(1).replace(",", ""))
+            claimed = self._Written(m.group(1).replace(",", ""))
+            claimed.places = len(m.group(1).partition(".")[2])
             operands = [float(t.replace(",", "")) for t in re.findall(r"\d[\d,]*(?:\.\d+)?", lhs)]
             if unread is not None and m.start() == chain_at:
                 unread.extend(operands)
@@ -7950,12 +8008,12 @@ class Orchestrator:
         claims = self._arith_claims(reason, unread)
         if not claims:
             return None
-        for lhs, claimed, _, values, percent in claims:
-            if values and not any(self._claim_matches(claimed, v) for v in values):
-                unit = "%" if percent else ""
-                nearest = min(values, key=lambda v: abs(v - claimed))
-                return (f"an earlier review wrote {lhs} = {_format_figure(claimed)}{unit}, "
-                        f"but {lhs} = {_format_figure(round(nearest, 2))}{unit}")
+        for claim in claims:
+            nearest = self._claim_false(claim)
+            if nearest is not None:
+                lhs, claimed, unit = claim[0], claim[1], "%" if claim[4] else ""
+                return (f"an earlier review wrote {lhs} = {self._show_value(claimed)}{unit}, "
+                        f"but {lhs} = {self._show_value(nearest)}{unit}")
         grounded = (set(figure_values(str(result)))
                     | set(figure_values((self.spec or {}).get("raw_text") or "")))
         if task_id:
