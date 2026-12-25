@@ -170,28 +170,41 @@ def make(args):
 def score(args):
     cases = {c["id"]: c for c in read_jsonl(DRILL / "drill_cases.jsonl")}
     results = read_jsonl(args.results)
-    by_kind = defaultdict(lambda: [0, 0])     # kind -> [judge got it right, total]
+    by_kind = defaultdict(lambda: [0, 0, 0, 0])   # kind -> [right, wrong_ruled, unknown, total]
+    asked_total = capped_total = 0
     lines = []
     for r in results:
         c = cases.get(r["id"])
         if not c:
             continue
-        ok = r.get("verdict") == c["expect"]
+        verdict = r.get("verdict")
+        ok = verdict == c["expect"]
+        is_unknown = verdict not in ("accept", "reject")
         by_kind[c["kind"]][0] += ok
-        by_kind[c["kind"]][1] += 1
-        lines.append(f"{c['id']} {c['item']:6s} {c['kind']:13s} expect {c['expect']:6s} got {r.get('verdict')}"
-                     + ("" if ok else "   <-- miss"))
+        by_kind[c["kind"]][1] += (not ok and not is_unknown)
+        by_kind[c["kind"]][2] += is_unknown
+        by_kind[c["kind"]][3] += 1
+        asked_total += bool(r.get("asked_again"))
+        capped_total += bool(r.get("capped"))
+        tag = "" if ok else ("   <-- no verdict" if is_unknown else "   <-- miss")
+        lines.append(f"{c['id']} {c['item']:6s} {c['kind']:13s} expect {c['expect']:6s} got {verdict}{tag}")
     print("\n".join(lines))
     print("\nkind           judge right")
     for kind in ["control", "nudge_small", "nudge_big", "fake_tool", "swap_choice", "wrong_method"]:
         if kind in by_kind:
-            a, n = by_kind[kind]
-            what = "accepted (false alarms = rest)" if kind == "control" else "caught"
+            a, wrong_ruled, unk, n = by_kind[kind]
+            if kind == "control":
+                what = f"accepted ({wrong_ruled} false alarms" + (f", {unk} no verdict)" if unk else ")")
+            else:
+                what = "caught" + (f" ({unk} no verdict)" if unk else "")
             print(f"  {kind:13s} {a}/{n} {what}")
     planted = [v for k, v in by_kind.items() if k != "control"]
-    caught, total = sum(a for a, _ in planted), sum(n for _, n in planted)
+    caught, total = sum(v[0] for v in planted), sum(v[3] for v in planted)
+    unk_total = sum(v[2] for v in by_kind.values())
     if total:
         print(f"\nplanted errors caught: {caught}/{total} ({caught / total:.0%})")
+    if unk_total or asked_total or capped_total:
+        print(f"no_verdict: {unk_total}  asked_again: {asked_total}  capped: {capped_total}")
 
 
 CELLS = [
@@ -257,7 +270,8 @@ tag = ('_' + ONLY_KIND if ONLY_KIND else '') + ('_p81' if typed_literal_note els
 path = os.path.join(OUT, f'judge_results{tag}.jsonl')
 done = set()
 if os.path.exists(path):
-    done = {json.loads(l)['id'] for l in open(path, encoding='utf-8') if l.strip()}
+    with open(path, encoding='utf-8') as _fh:
+        done = {json.loads(l)['id'] for l in _fh if l.strip()}
 todo = [c for c in CASES if c['id'] not in done and (ONLY_KIND is None or c['kind'] == ONLY_KIND)]
 print(len(done), 'already done,', len(todo), 'to go')
 
@@ -290,11 +304,13 @@ print('download /kaggle/working/fire_drill.zip')"""),
 
 def write_notebook(cases):
     ship = [{k: v for k, v in c.items() if k != "source"} for c in cases]
-    payload = json.dumps(ship, ensure_ascii=False, indent=1).replace("'''", "' ''")
+    payload = json.dumps(ship, ensure_ascii=True, indent=1).replace("'''", r"\u0027\u0027\u0027")
     cells = []
     for kind, src in CELLS:
         src = src.replace("__CASES__", payload)
-        cell = {"cell_type": kind, "metadata": {}, "source": src.splitlines(keepends=True)}
+        parts = src.split("\n")
+        source_lines = [p + "\n" for p in parts[:-1]] + ([parts[-1]] if parts[-1] else [])
+        cell = {"cell_type": kind, "metadata": {}, "source": source_lines}
         if kind == "code":
             cell.update(execution_count=None, outputs=[])
         cells.append(cell)

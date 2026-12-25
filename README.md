@@ -96,6 +96,7 @@ thinker.py           think-first solver & shared-plan extractor
 bench_runner.py      resumable benchmark runner & telemetry
 usage.py             real tokens and seconds per kind of call
 fix_check.py         one-prompt check that the orchestrator fixes hold in a real run
+judge_desk.py        made-up answers for the real judge: do the judge fixes hold? (used by fix_check_kaggle.ipynb)
 hive_grader.py       local tolerance & rubric grader
 colony_gates.py      CLI scorer for gates G4/G5/G6/P1/time/judge
 fine_tuning.py       resumable v2 DoRA/LoRA trainer

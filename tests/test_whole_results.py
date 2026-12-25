@@ -40,6 +40,17 @@ def test_the_judge_reads_a_total_worked_out_last():
     chat = "Pick the vans. They cost 84,000 rupees. That is less. This is simple. I hope that helps."
     assert "hope" not in trim_report(chat)                     # closing chat is still trimmed
 
+    # Middle figure sentences are NOT dropped when a short answer comes last
+    with_mid = "Intro one. Intro two. Intro three. Cost is 100 + 200 = 999. The answer is C."
+    got = trim_report(with_mid)
+    assert "100 + 200 = 999" in got and got.endswith("The answer is C.")
+
+    # Many numbered sentences cannot blow past trim_report unboundedly, yet the final total survives
+    many = " ".join(f"Step {i} costs {i * 10} rupees." for i in range(1, 25)) + " Final total is 9,999 rupees."
+    trimmed_many = trim_report(many, max_sentences=3, max_words=60)
+    assert "9,999" in trimmed_many
+    assert len(trimmed_many.split(".")) < 12
+
 
 def test_the_retry_note_keeps_both_questions_of_the_part():
     request = ("Find the doses for the villages. Calculate the total cost of the van, all doses at 20 each, "

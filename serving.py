@@ -194,7 +194,7 @@ def prompt_builder_hash(root=None) -> str:
             ),
             methods=(
                 "_get_format_example", "_get_role_constraint_str", "_goal_referent_str",
-                "_request_str", "_ghost_context_str", "_child_status_block",
+                "_request_str", "_request_part_str", "_ghost_context_str", "_child_status_block",
                 "_decomposer_final_rule", "_build_prompt", "final_only", "final_actions",
                 "_decomposer_spawn_done", "_decomposer_without_completed_child",
                 "_decomposer_awaiting_first_spawn", "receive_tool_result",
@@ -380,6 +380,7 @@ def call_fn(
         if prompt_opened_think and "<think>" not in raw:
             raw = "<think>\n" + raw
         return _strip_think_visible(raw)
+    call.greedy = bool(greedy)
     return call
 
 # Qwen3's generation prompt with thinking off: an empty think block, then the

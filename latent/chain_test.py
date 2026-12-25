@@ -128,7 +128,10 @@ def run_chain_test(model, tok, out_dir, items=None, arms=None, join_specs=None):
     stop = [tok.convert_tokens_to_ids("<|im_end|>"), tok.convert_tokens_to_ids("<|endoftext|>")]
     os.makedirs(out_dir, exist_ok=True)
     path = os.path.join(out_dir, "chain_rows.jsonl")
-    rows = [json.loads(l) for l in open(path, encoding="utf-8") if l.strip()] if os.path.exists(path) else []
+    rows = []
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as _cf:
+            rows = [json.loads(l) for l in _cf if l.strip()]
     _check_chain_stamp(out_dir, _chain_stamp(model, arms, items, specs), resuming=bool(rows))
     done = {(r["id"], r["arm"], r["asked"]) for r in rows}
     ctx = model.disable_adapter() if hasattr(model, "disable_adapter") else nullcontext()

@@ -522,6 +522,7 @@ def coconut_loss_batch(
         raise ValueError(f"unknown loss_mode={loss_mode!r}; expected one of {VALID_LOSS_MODES}")
 
     prepared = []
+    prepared_stages = []
     n_overlong = 0
     for ex_stage in ex_stages:
         prep = _prepare_stage_tokens(tok, ex_stage, max_tokens=max_tokens, skip_overlong=skip_overlong)
@@ -529,6 +530,7 @@ def coconut_loss_batch(
             n_overlong += 1
         else:
             prepared.append(prep)
+            prepared_stages.append(ex_stage)
 
     if not prepared:
         return None, [], n_overlong
@@ -777,6 +779,33 @@ def coconut_loss_batch(
         metrics_list.append(m_b)
         if valid_b:
             valid_losses.append(loss_b)
+
+    if torch.is_grad_enabled() and 0 < len(valid_losses) < B:
+        # In a batched forward pass, any non-finite item contaminates W.grad
+        # through 0.0 * NaN = NaN during backward(). Drop the mixed batch graph
+        # completely and recompute only the valid items cleanly.
+        valid_stages = [prepared_stages[b] for b, m in enumerate(metrics_list) if m["valid"]]
+        del past, out, target_out, all_logits, logits_fp32, per_tok_all, valid_losses
+        clean_losses: list[torch.Tensor] = []
+        for ex_s in valid_stages:
+            l_i, m_i = coconut_loss(
+                model,
+                tok,
+                ex_s,
+                latent_mode=latent_mode,
+                res_proj=res_proj,
+                rms_e=rms_e,
+                loss_mode=loss_mode,
+                answer_weight=answer_weight,
+                tau=tau,
+                max_tokens=max_tokens,
+                skip_overlong=skip_overlong,
+                return_metrics=True,
+            )
+            if l_i is not None and torch.isfinite(l_i) and m_i["nonfinite_logits"] == 0:
+                clean_losses.append(l_i)
+        total_valid_loss = torch.stack(clean_losses).sum() if clean_losses else None
+        return total_valid_loss, metrics_list, n_overlong
 
     del past, out, target_out, all_logits, logits_fp32, per_tok_all
     total_valid_loss = torch.stack(valid_losses).sum() if valid_losses else None
@@ -1043,7 +1072,13 @@ def load_latent_checkpoint(
             kwargs["dtype"] = dtype
         if device_map is not None:
             kwargs["device_map"] = device_map
-        model = AutoModelForCausalLM.from_pretrained(ckpt_dir, **kwargs)
+        try:
+            model = AutoModelForCausalLM.from_pretrained(ckpt_dir, **kwargs)
+        except TypeError:
+            if "dtype" not in kwargs:
+                raise
+            kwargs["torch_dtype"] = kwargs.pop("dtype")
+            model = AutoModelForCausalLM.from_pretrained(ckpt_dir, **kwargs)
         if base_model is not None and device_map is None:
             model = model.to(kv._device(base_model))
 
@@ -2181,12 +2216,16 @@ def train_curriculum(
                 if scaler is not None and valid_micro > 0:
                     scaler.unscale_(optimizer)
                 grad_norm = float(torch.nn.utils.clip_grad_norm_(trainable_params, max_norm=1.0))
+                did_step = False
                 if valid_micro > 0 and math.isfinite(grad_norm):
                     if scaler is not None:
+                        scale_before = scaler.get_scale()
                         scaler.step(optimizer)
                         scaler.update()
+                        did_step = scaler.get_scale() >= scale_before
                     else:
                         optimizer.step()
+                        did_step = True
                     consecutive_nonfinite = 0
                 else:
                     if valid_micro > 0:
@@ -2207,7 +2246,8 @@ def train_curriculum(
                             f"Aborting stage {s}: {consecutive_nonfinite} consecutive non-finite/empty optimizer steps! "
                             "Check parameter dtypes and learning rate."
                         )
-                scheduler.step()
+                if did_step:
+                    scheduler.step()
                 optimizer.zero_grad(set_to_none=True)
 
                 stage_opt_done += 1

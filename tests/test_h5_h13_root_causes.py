@@ -233,12 +233,44 @@ def test_work_someone_else_needs_keeps_running():
     assert status == {"c2": 3, "c3": 1, "leaf": 1}                      # c3 is borrowed, and needs its leaf
 
 
-def test_a_stopped_child_was_not_a_failed_try():
+def test_a_stopped_child_was_not_a_failed_try(monkeypatch):
+    import ghost_extractor
+    recorded = []
+    class _Mem:
+        def write(self, kind, text, record):
+            if kind == "ghost":
+                recorded.append(record["agent_id"])
+    monkeypatch.setattr(ghost_extractor, "extract", lambda agent, verdict=None: {
+        "agent_id": agent.agent_id, "task": getattr(agent, "task_id", "")})
     orch = _orch()
+    orch.memory_store = _Mem()
     _family(orch)
     orch._retire_agent("p", "mid")
     orch._abandon_task("mid", "g", "p", 0)
     assert orch._given_up_on("child 2", None, "mid") is None
+    # Healthy children stopped with their parent must not pollute ghost memory
+    assert recorded == ["p"]
+
+
+def test_non_root_and_unmatched_multi_part_failures_are_not_lumped_as_one_part(monkeypatch):
+    # Non-root decomposer: 2 unrelated failed children in 2 plans do NOT block a 3rd unrelated child
+    orch = _orch()
+    _add(orch, "mid", "Handle logistics", parent="root", agent="p", role="decomposer")
+    for i, text in enumerate(("Calculate fuel cost", "Check weather forecast")):
+        _add(orch, f"f{i}", text, parent="mid", status=3)
+        orch.abandoned_tasks.add(f"f{i}")
+        orch.spawn_plan_of[f"f{i}"] = i + 1
+    assert orch._given_up_on("Book hotel rooms", None, "mid") is None
+
+    # Multi-part root: 2 unrelated unmatched helpers do NOT block a 3rd unmatched helper
+    req = "First, find the total fuel cost. Second, choose the cheapest route."
+    orch2 = _orch(request=req)
+    monkeypatch.setattr(orch2, "_request_part_for", lambda *a: None)
+    for i, text in enumerate(("Confirm driver license", "Inspect spare tires")):
+        _add(orch2, f"u{i}", text, parent="root", status=3)
+        orch2.abandoned_tasks.add(f"u{i}")
+        orch2.spawn_plan_of[f"u{i}"] = i + 1
+    assert orch2._given_up_on("Verify insurance policy", None, "root") is None
 
 
 def test_a_task_that_never_started_may_be_asked_again(monkeypatch):
@@ -273,6 +305,14 @@ def test_a_missing_label_is_not_swapped_for_its_neighbour(monkeypatch, wrote, li
                                       {"task": "third job", "label": "sum", "dependencies": [wrote]}])
     assert next(x for x in s if x["description"] == "third job")["dependencies"] == (
         [s[0]["task_id"]] if linked else [])
+
+
+def test_camelcase_labels_keep_distinct_trailing_letters(monkeypatch):
+    s = _spawn(_orch(), monkeypatch, [
+        {"task": "first job", "label": "partA"},
+        {"task": "second job", "label": "sum", "dependencies": ["partB"]},
+    ])
+    assert next(x for x in s if x["description"] == "second job")["dependencies"] == []
 
 
 # ------------------------------------------------------------------ H-10

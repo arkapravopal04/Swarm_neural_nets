@@ -802,3 +802,82 @@ def test_train_curriculum_micro_batch_parity_and_oom_halving(monkeypatch, tmp_pa
     )
     assert ev4["val_loss"] == pytest.approx(ev1["val_loss"], abs=1e-5)
     assert ev4["val_loss_answer"] == pytest.approx(ev1["val_loss_answer"], abs=1e-5)
+
+
+def test_coconut_loss_batch_isolates_nan_item_without_poisoning_valid_grads(monkeypatch, smoke_tok):
+    """When one item in a batch produces NaN logits, valid items' gradients must stay finite and exact."""
+    ex0 = latent_data.format_stage_example(
+        {"id": "e0", "question": "Q1?", "steps": ["a = 1", "b = 2"], "answer": "3"}, stage=1, c_latent=2
+    )
+    ex1 = latent_data.format_stage_example(
+        {"id": "e1", "question": "Longer question here?", "steps": ["s1", "s2"], "answer": "7"}, stage=1, c_latent=2
+    )
+    m_ref = _make_tiny_qwen3(seed=29)
+    m_batch = _make_tiny_qwen3(seed=29)
+    m_ref.train()
+    m_batch.train()
+
+    # Reference: valid item ex1 alone
+    ref_loss, _ = train_latent.coconut_loss(
+        m_ref, smoke_tok, ex1, latent_mode="rms_match", loss_mode="mask_format", return_metrics=True
+    )
+    ref_loss.backward()
+
+    # Poison item 0's hidden state ONLY on batched calls (batch size > 1)
+    backbone = train_latent._get_backbone(m_batch)
+    orig_fwd = backbone.forward
+
+    def _poison_first_in_batch(*args, **kwargs):
+        out = orig_fwd(*args, **kwargs)
+        if out.last_hidden_state.shape[0] > 1:
+            mask = torch.zeros_like(out.last_hidden_state)
+            mask[0] = float("nan")
+            out.last_hidden_state = out.last_hidden_state + mask
+        return out
+
+    monkeypatch.setattr(backbone, "forward", _poison_first_in_batch)
+    loss_sum, m_list, _ = train_latent.coconut_loss_batch(
+        m_batch, smoke_tok, [ex0, ex1], latent_mode="rms_match", loss_mode="mask_format"
+    )
+    assert loss_sum is not None and torch.isfinite(loss_sum)
+    assert [m["valid"] for m in m_list] == [False, True]
+    loss_sum.backward()
+
+    for (n1, p1), (n2, p2) in zip(m_ref.named_parameters(), m_batch.named_parameters()):
+        if not p1.requires_grad:
+            continue
+        assert p2.grad is not None and torch.isfinite(p2.grad).all(), f"NaN/Inf grad poisoned {n2}"
+        assert float((p1.grad - p2.grad).abs().max().item()) < 1e-5, f"grad mismatch on {n1}"
+
+
+def test_track_c_dtype_fallback_and_fingerprint_tracks_tau_and_lora_alpha(monkeypatch, tmp_path):
+    # _load_fresh_model falls back to torch_dtype= when transformers rejects dtype=
+    seen_kwargs = []
+
+    class _FakeAuto:
+        @staticmethod
+        def from_pretrained(name, **kwargs):
+            seen_kwargs.append(dict(kwargs))
+            if "dtype" in kwargs:
+                raise TypeError("unexpected keyword argument 'dtype'")
+            return "ok-model"
+
+    import transformers
+    monkeypatch.setattr(transformers, "AutoModelForCausalLM", _FakeAuto)
+    assert run_track_c._load_fresh_model("dummy", torch.float16, smoke=False, seed=0) == "ok-model"
+    assert "dtype" in seen_kwargs[0] and seen_kwargs[1].get("torch_dtype") == torch.float16
+    monkeypatch.undo()
+
+    # Fingerprint changes when tau or lora_alpha changes
+    r1 = run_track_c.run_matrix(
+        out_dir=str(tmp_path / "m1"), arms=("latent_rms",), tau=1.0, smoke=True
+    )
+    fp1 = r1["arms"]["latent_rms"]["config_fingerprint"]
+    with pytest.raises(RuntimeError, match="Stale arm_result.json"):
+        run_track_c.run_matrix(
+            out_dir=str(tmp_path / "m1"), arms=("latent_rms",), tau=0.5, smoke=True
+        )
+    r2 = run_track_c.run_matrix(
+        out_dir=str(tmp_path / "m1"), arms=("latent_rms",), tau=0.5, overwrite_stale=True, smoke=True
+    )
+    assert r2["arms"]["latent_rms"]["config_fingerprint"] != fp1

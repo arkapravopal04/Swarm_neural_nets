@@ -85,3 +85,39 @@ def test_rounding_and_unread_equations_are_not_called_false(report):
 def test_rounding_up_in_a_critique_is_not_called_false_either():
     asked = prompts_for("Take 2 vans.", "It needs 1760 / 600 = 3 vans, not 2.\nVERDICT: reject")
     assert len(asked) == 1
+
+
+@pytest.mark.parametrize("report,true", [
+    ("The share is 45 / 900 = 500%.", "5%"),
+    ("The share is 45 / 900 * 100 = 500%.", "5%"),
+    ("The share is 45 / 900 * 100 = 50000%.", "5%"),
+    ("The share is 45 / 900 = 0.05%.", "5%"),
+    ("The share is 45 / 900 = 2%.", "5%"),
+])
+def test_wrong_percent_equations_are_never_vouched_and_report_true_percent(report, true):
+    prompt = prompts_for(report)[0]
+    assert VOUCHED not in prompt
+    assert FALSE in prompt and f"= {true}" in prompt.split(FALSE)[1].split("\n")[0]
+
+
+@pytest.mark.parametrize("report", [
+    "The share is 45 / 900 * 100 = 5%.",
+    "The share is 100 - 35 = 65%.",
+    "Each team gets 100 / 4 = 25%.",
+    "The share is 600 / 1,800 = 33% of the boxes.",
+    "The net is 0.3 - 0.1 - 0.2 = 0.",
+])
+def test_valid_percent_and_near_zero_equations_are_vouched_for(report):
+    prompt = prompts_for(report)[0]
+    assert VOUCHED in prompt and FALSE not in prompt
+    if "33%" in report:
+        assert "rounded from 33.3333%" in prompt
+
+
+@pytest.mark.parametrize("report", [
+    "The fraction is 2 / 3 = 0.66...",
+    "The fraction is 2 / 3 = 0.6...",
+])
+def test_truncated_repeating_decimals_are_not_called_false(report):
+    assert FALSE not in prompts_for(report)[0]
+

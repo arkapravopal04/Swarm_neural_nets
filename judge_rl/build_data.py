@@ -55,13 +55,16 @@ def parse_number(text):
         return None
 
 
-def extract_visible_reply(raw_text):
+def extract_visible_reply(raw_text, prompt_opened_think=False):
     """Extract visible answer text from a thinking-ON model reply.
 
-    Returns '' if <think> was opened and never closed (truncated thinking must
-    never leak into candidate solutions).
+    Returns '' if <think> was opened (in the completion or already in the
+    prompt) and never closed (truncated thinking must never leak into
+    candidate solutions).
     """
     s = str(raw_text or "")
+    if prompt_opened_think and "<think>" not in s:
+        s = "<think>\n" + s
     for sp in ("<|im_end|>", "<|endoftext|>"):
         s = s.replace(sp, "")
     if "</think>" in s:
@@ -434,7 +437,8 @@ def solve_batch_qwen(model, tokenizer, problems, batch_size=8, max_new_tokens=15
         prompt_len = enc["input_ids"].shape[1]
         for j in range(len(chunk)):
             raw = tokenizer.decode(gen[j, prompt_len:], skip_special_tokens=False)
-            vis = extract_visible_reply(raw)
+            opened = "<think>" in texts[j] and "</think>" not in texts[j].rsplit("<think>", 1)[1]
+            vis = extract_visible_reply(raw, prompt_opened_think=opened)
             out_replies.append(vis[:1200] if vis else "")
         if torch.cuda.is_available():
             torch.cuda.empty_cache()

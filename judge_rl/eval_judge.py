@@ -41,7 +41,7 @@ if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
 import serving  # noqa: E402
-from judge_rl.reward import build_judge_prompt, parse_verdict  # noqa: E402
+from judge_rl.reward import build_judge_prompt, parse_verdict, prompt_opens_think  # noqa: E402
 from judge_rl.train_grpo import (  # noqa: E402
     disable_peft_torchao_probe,
     pick_dtype,
@@ -263,7 +263,9 @@ def generate_judge_response(
         if torch.cuda.is_available():
             torch.cuda.manual_seed_all(int(seed))
 
-    prompt_ids = serving.render(tokenizer, prompt, thinking=True)
+    prompt_text = serving.render_text(tokenizer, prompt, thinking=True)
+    opened_think = prompt_opens_think(prompt_text)
+    prompt_ids = tokenizer(prompt_text, add_special_tokens=False)["input_ids"]
     input_ids = torch.tensor([prompt_ids], dtype=torch.long, device=device)
     attn = torch.ones_like(input_ids)
 
@@ -288,13 +290,15 @@ def generate_judge_response(
 
         # Clean closure if the thinking/reasoning budget hit max_new_tokens.
         if capped and fill_tokens > 0:
-            v_check, _, _, think_closed = parse_verdict(raw_text)
+            v_check, _, _, think_closed = parse_verdict(
+                raw_text, prompt_opened_think=opened_think
+            )
             if not think_closed or v_check is None:
-                tail_text = (
-                    "\n</think>\n\n"
-                    if ("<think>" in raw_text and "</think>" not in raw_text)
-                    else ""
+                think_open = (
+                    ("<think>" in raw_text or opened_think)
+                    and "</think>" not in raw_text
                 )
+                tail_text = "\n</think>\n\n" if think_open else ""
                 seq = out
                 if tail_text:
                     tail_ids = tokenizer(
@@ -323,7 +327,9 @@ def generate_judge_response(
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
 
-    verdict, think_text, visible_text, think_closed = parse_verdict(raw_text)
+    verdict, think_text, visible_text, think_closed = parse_verdict(
+        raw_text, prompt_opened_think=opened_think
+    )
     return {
         "verdict": verdict,
         "reasoning": visible_text[:2000],

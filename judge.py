@@ -651,9 +651,18 @@ class Judge:
             critique_text = response[len(prefill):].strip() if response.startswith(prefill) else response.strip()
             if critique_text:
                 verdict = self._ask_for_ruling(safe_output, subtask_spec, _esc_fence(critique_text))
-            else:   # nothing written at all: a bare one-word ruling would rest on no check
+            elif not getattr(self.llm_call_fn, "greedy", False):
+                # nothing written at all: a bare one-word ruling would rest on no check;
+                # skip on deterministic greedy calls where repeating the identical prompt
+                # can only produce the identical empty output.
                 with usage.call("judge"):
                     completion = self.llm_call_fn(prompt)
+                retry_spent = getattr(self.llm_call_fn, "last", None) or {}
+                if retry_spent:
+                    spent = {
+                        "tokens": (spent.get("tokens") or 0) + (retry_spent.get("tokens") or 0),
+                        "capped": retry_spent.get("capped", spent.get("capped")),
+                    }
                 verdict, response = self._read_critique(completion, v2)
         full_critique = response
 

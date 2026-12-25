@@ -63,7 +63,7 @@ def main(argv=None):
     from sentence_transformers import SentenceTransformer
 
     model, tokeniser = hive_main.load_model(cfg["adapter_path"])
-    embedder = SentenceTransformer(hive_main.EMBED_MODEL_NAME)
+    embedder = SentenceTransformer(hive_main.EMBED_MODEL_NAME, device="cpu")
     judge_fn, synth_fn = hive_main.build_call_fns(model, tokeniser)
     out = os.path.join(a.out, f"shard{a.shard}")
     os.makedirs(out, exist_ok=True)

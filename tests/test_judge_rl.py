@@ -800,3 +800,152 @@ class TestEvalAndNotebook:
         assert res["think_closed"] is True
         assert res["verdict"] == "reject"
         assert res["no_verdict"] is False
+
+    def test_preopened_think_prompt_closes_cleanly_and_never_rewards_unclosed_thinking(self, tmp_path, monkeypatch):
+        # Reward/parser/build_data must treat unclosed completion as unclosed thinking
+        # whenever the prompt itself already opened <think>.
+        raw_unclosed = "Wait, maybe VERDICT: reject, let me recheck 2 + 2..."
+        v, think, vis, closed = reward.parse_verdict(raw_unclosed, prompt_opened_think=True)
+        assert v is None and vis == "" and closed is False and "recheck" in think
+        rew, info = reward.compute_reward(raw_unclosed, "reject", capped=True, prompt_opened_think=True)
+        assert rew == pytest.approx(-1.0) and info["outcome"] == "no_verdict" and info["think_closed"] is False
+        assert build_data.extract_visible_reply("still thinking ANSWER: 42", prompt_opened_think=True) == ""
+        assert build_data.extract_visible_reply("done</think>\nANSWER: 42", prompt_opened_think=True) == "ANSWER: 42"
+
+        # Qwen3-style tokenizer whose apply_chat_template(enable_thinking=True) opens <think>\n
+        class _PreOpenTok:
+            eos_token_id = 2
+            pad_token_id = 2
+            unk_token_id = None
+            padding_side = "left"
+
+            def __init__(self):
+                self._v = {"<|im_end|>": 2, "<|endoftext|>": 3}
+                self._inv = {2: "<|im_end|>", 3: "<|endoftext|>"}
+                self._nxt = 10
+
+            def convert_tokens_to_ids(self, tok):
+                return self._v.get(tok)
+
+            def _enc(self, text):
+                ids, i = [], 0
+                for_sp = ("<|im_end|>", "<|endoftext|>", "<think>", "</think>")
+                while i < len(text):
+                    hit = False
+                    for sp in for_sp:
+                        if text.startswith(sp, i):
+                            if sp not in self._v:
+                                self._v[sp] = self._nxt
+                                self._inv[self._nxt] = sp
+                                self._nxt += 1
+                            ids.append(self._v[sp])
+                            i += len(sp)
+                            hit = True
+                            break
+                    if not hit:
+                        ch = text[i]
+                        if ch not in self._v:
+                            self._v[ch] = self._nxt
+                            self._inv[self._nxt] = ch
+                            self._nxt += 1
+                        ids.append(self._v[ch])
+                        i += 1
+                return ids
+
+            def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=True, enable_thinking=True):
+                tail = "<think>\n" if enable_thinking else "<think>\n\n</think>\n\n"
+                return f"USER:{messages[0]['content']}\nASSISTANT:{tail}"
+
+            def __call__(self, text, add_special_tokens=False, return_tensors=None, padding=False):
+                class _Enc(dict):
+                    def to(self, dev):
+                        return _Enc({k: v.to(dev) for k, v in self.items()})
+                if isinstance(text, list):
+                    seqs = [self._enc(t) for t in text]
+                    mx = max(len(s) for s in seqs)
+                    padded = [[self.pad_token_id] * (mx - len(s)) + s for s in seqs]
+                    mask = [[0] * (mx - len(s)) + [1] * len(s) for s in seqs]
+                    return _Enc({
+                        "input_ids": torch.tensor(padded, dtype=torch.long),
+                        "attention_mask": torch.tensor(mask, dtype=torch.long),
+                    })
+                ids = self._enc(text)
+                if return_tensors == "pt":
+                    return _Enc({"input_ids": torch.tensor([ids], dtype=torch.long)})
+                return {"input_ids": ids}
+
+            def decode(self, ids, skip_special_tokens=False):
+                return "".join(self._inv.get(int(t), "") for t in ids)
+
+        tok = _PreOpenTok()
+
+        class _PreOpenModel:
+            device = torch.device("cpu")
+            training = False
+            config = SimpleNamespace(use_cache=True)
+
+            def eval(self):
+                return self
+
+            def train(self):
+                return self
+
+            def __init__(self):
+                self.calls = 0
+                self.seen_inputs = []
+
+            def generate(self, input_ids, **kw):
+                self.calls += 1
+                self.seen_inputs.append(tok.decode(input_ids[0].tolist()))
+                if self.calls == 1:
+                    extra = tok("checking math... VERDICT: reject maybe", add_special_tokens=False)["input_ids"]
+                else:
+                    extra = tok("REASONING: Wrong sum.\nVERDICT: reject<|im_end|>", add_special_tokens=False)["input_ids"]
+                ext = torch.tensor([extra] * input_ids.shape[0], dtype=torch.long)
+                return torch.cat([input_ids, ext], dim=1)
+
+        # 1) eval_judge injects \n</think>\n\n on clean closure when prompt pre-opened <think>
+        m1 = _PreOpenModel()
+        res = eval_judge.generate_judge_response(m1, tok, "check", max_new_tokens=32, fill_tokens=32)
+        assert m1.calls == 2
+        assert "</think>" in m1.seen_inputs[1]
+        assert res["think_closed"] is True and res["verdict"] == "reject"
+
+        # 2) Without fill_tokens, unclosed pre-opened thinking yields verdict=None
+        m2 = _PreOpenModel()
+        res2 = eval_judge.generate_judge_response(m2, tok, "check", max_new_tokens=32, fill_tokens=0)
+        assert res2["verdict"] is None and res2["think_closed"] is False
+
+        # 3) train_grpo evaluate_val also treats unclosed pre-opened thinking as no_verdict
+        m3 = _PreOpenModel()
+        val_m = train_grpo.evaluate_val(
+            m3, tok, [{"prompt": "check", "label": "reject"}], max_new_tokens=32, temperature=0.0
+        )
+        assert val_m["no_verdict_rate"] == 1.0 and val_m["catch_rate"] == 0.0
+
+        # 4) _atomic_swap preserves existing final_dir if FUSE copy fails mid-swap
+        import os as _os
+        import shutil as _shutil
+        final_dir = tmp_path / "best"
+        tmp_dir = tmp_path / "best.tmp"
+        final_dir.mkdir()
+        (final_dir / "weights.txt").write_text("good-old", encoding="utf-8")
+        tmp_dir.mkdir()
+        (tmp_dir / "weights.txt").write_text("new", encoding="utf-8")
+        real_copytree = _shutil.copytree
+        calls = [0]
+
+        def fail_replace(src, dst):
+            raise OSError("FUSE EXDEV")
+
+        def fail_second_copy(src, dst, **kw):
+            calls[0] += 1
+            if calls[0] == 2:
+                raise OSError("disk full mid-copy")
+            return real_copytree(src, dst, **kw)
+
+        monkeypatch.setattr(_os, "replace", fail_replace)
+        monkeypatch.setattr(_shutil, "copytree", fail_second_copy)
+        with pytest.raises(OSError, match="disk full"):
+            train_grpo._atomic_swap(tmp_dir, final_dir)
+        assert (final_dir / "weights.txt").read_text(encoding="utf-8") == "good-old"

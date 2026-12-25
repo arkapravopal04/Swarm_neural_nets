@@ -279,7 +279,12 @@ def run_bench(
         kwargs = {"dtype": w_dtype, "attn_implementation": "sdpa"}
         if torch.cuda.is_available():
             kwargs["device_map"] = "auto" if torch.cuda.device_count() > 1 else {"": 0}
-        model = AutoModelForCausalLM.from_pretrained(model_name, **kwargs).eval()
+        try:
+            model = AutoModelForCausalLM.from_pretrained(model_name, **kwargs).eval()
+        except TypeError:
+            kwargs.pop("dtype", None)
+            kwargs["torch_dtype"] = w_dtype
+            model = AutoModelForCausalLM.from_pretrained(model_name, **kwargs).eval()
         dev = kv._device(model)
         a_txt = (
             "<|im_start|>user\nA tank holds 840 litres and drains at 35 litres per minute. "
@@ -368,7 +373,8 @@ def main() -> None:
             assert os.path.isfile(os.path.join(tmpdir, "track_b_obf_summary.json"))
             assert os.path.isfile(os.path.join(tmpdir, "track_b_obf_report.txt"))
             # Verify exact OBF actually fired on non-drop OBF rows
-            v_rows = [json.loads(l) for l in open(os.path.join(tmpdir, "value_test", "value_rows.jsonl"))]
+            with open(os.path.join(tmpdir, "value_test", "value_rows.jsonl"), encoding="utf-8") as _vf:
+                v_rows = [json.loads(l) for l in _vf]
             assert any(r["arm"] == "l_obf_64" and r["applied_heads"] > 0 for r in v_rows)
             assert all(r["applied_heads"] == 0 for r in v_rows if r["arm"] == "l_drop_64")
         print("PASS bench_obf smoke", flush=True)

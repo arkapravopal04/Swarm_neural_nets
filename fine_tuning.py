@@ -339,7 +339,8 @@ def main(argv=None):
         args.lr = 1e-4 if args.adapter == "dora" else 2e-4
     set_seed(args.seed)
     os.makedirs(args.out, exist_ok=True)
-    manifest = json.load(open(os.path.join(args.data, "MANIFEST.json"), encoding="utf-8"))
+    with open(os.path.join(args.data, "MANIFEST.json"), encoding="utf-8") as _mf:
+        manifest = json.load(_mf)
     train_rows = read_jsonl(os.path.join(args.data, "train.jsonl"))
     dev_rows = read_jsonl(os.path.join(args.data, "dev.jsonl"))
     if args.subset < 1.0:

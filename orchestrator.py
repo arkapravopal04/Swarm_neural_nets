@@ -524,6 +524,14 @@ class Orchestrator:
         self.MAX_DERIVED_REJECTIONS = 3
         self.derived_rejection_counts: Dict[str, int] = {}
 
+        # J-6: a critique that stopped before giving a verdict found no error in
+        # the agent's report, so it gets its own uncounted retry cap instead of
+        # burning MAX_TASK_ATTEMPTS. Track real rejections separately so a task
+        # abandoned solely after missing verdicts is never labelled "rejected".
+        self.MAX_NO_VERDICT_RETRIES = 2
+        self.no_verdict_counts: Dict[str, int] = {}
+        self.task_had_rejection: set = set()
+
         # Energy reservation, admission and the per-task ceiling. Evaluated
         # and calibrated against the real tick loop in
         # sims/reservation_formula (REPORT.md there has the numbers).
@@ -1809,14 +1817,15 @@ class Orchestrator:
         for claim in self._arith_claims(result):
             lhs, claimed, _, _, percent = claim
             exact = self._claim_right(claim)
-            if exact is None:
+            if exact is None or self._claim_false(claim) is not None:
                 continue
-            rounded = ("" if abs(claimed - exact) <= 1e-9 * abs(exact)
-                       else f" (rounded from {self._show_value(exact)})")
+            unit = "%" if percent else ""
+            rounded = ("" if abs(claimed - exact) <= 1e-12 + 1e-9 * abs(exact)
+                       else f" (rounded from {self._show_value(exact)}{unit})")
             parts = re.findall(r"\d[\d,]*(?:\.\d+)?|[x×*/+\-()]", lhs)
             shown = " ".join(show(p) if p[0].isdigit() else ("x" if p in "x×*" else p)
                              for p in parts)
-            out.append(f"{_format_figure(claimed)}{'%' if percent else ''} = {shown}{rounded}")
+            out.append(f"{_format_figure(claimed)}{unit} = {shown}{rounded}")
         return out
 
     def _project_goal_text(self) -> Optional[str]:
@@ -2991,7 +3000,8 @@ class Orchestrator:
         return out
 
     def _subtask_matches(self, desc_a: str, emb_a, desc_b: str, emb_b,
-                         threshold: float = SPAWN_DEDUP_COSINE) -> Optional[float]:
+                         threshold: float = SPAWN_DEDUP_COSINE,
+                         allow_background: bool = False) -> Optional[float]:
         """The match score of two subtask descriptions, or None if they are
         not the same work: 1.0 on normalised-text equality, else the cosine
         when it clears `threshold` (SPAWN_DEDUP_COSINE unless told) and no
@@ -3001,7 +3011,8 @@ class Orchestrator:
         if (self._normalize_for_exemplar_match(desc_a)
                 == self._normalize_for_exemplar_match(desc_b)):
             return 1.0
-        if same_question(desc_a, desc_b):
+        raw_bg = (self.spec or {}).get("raw_text") if allow_background else None
+        if same_question(desc_a, desc_b, background=raw_bg, allow_background=allow_background):
             return 1.0
         cos = _cosine(emb_a, emb_b)
         if cos is None or cos < threshold:
@@ -3043,7 +3054,7 @@ class Orchestrator:
                 threshold = SPAWN_DEDUP_COMPLETED_COSINE
             score = self._subtask_matches(
                 description, embedding, node.description, node.description_embedding,
-                threshold=threshold)
+                threshold=threshold, allow_background=(node.status == 2))
             if score is None:
                 continue
             if (node.status != 2 and spawner_task_id
@@ -3114,6 +3125,14 @@ class Orchestrator:
         def part_of(text, vec):
             return self._request_part_for(text, vec) if spawner_task_id == self.root_task_id else None
         part = part_of(description, embedding)
+        if part is None:
+            raw = (self.spec or {}).get("raw_text") or ""
+            # Only treat part=None as one shared part when the root itself is a
+            # single-part request (where _request_part_for returns None by design).
+            # Never lump unrelated failures under non-root decomposers or
+            # unmatched subtasks of a multi-part root.
+            if spawner_task_id != self.root_task_id or len(request_asks(raw)) >= 2:
+                return None
         same = [n for n in failed if part_of(n.description, n.description_embedding) == part]
         plans = {self.spawn_plan_of.get(n.task_id, n.task_id) for n in same}
         if len(plans) >= self.MAX_FAILED_PLANS:
@@ -4081,7 +4100,8 @@ class Orchestrator:
     @staticmethod
     def _label_marks(label) -> list:
         """The numbers and lone letters that tell one label from the next."""
-        text = str(label).lower().replace("_", " ").replace("-", " ")
+        text = re.sub(r"([a-z])([A-Z])", r"\1 \2", str(label))
+        text = text.lower().replace("_", " ").replace("-", " ")
         return re.findall(r"\d+|(?<![a-z])[a-z](?![a-z])", text)
 
     def _resolve_batch_dependencies(self, prepared: list, label_to_id: dict,
@@ -4776,7 +4796,7 @@ class Orchestrator:
             skip_tier2 = (not is_root or self.root_role == "executor") and (
                 word_count <= self.SHORT_ANSWER_WORD_THRESHOLD or looks_like_code
             )
-            print(f"  [judge-bypass-check] word_count={word_count} "
+            print(f"  [judge-bypass-check] agent={agent_id} word_count={word_count} "
                   f"threshold={self.SHORT_ANSWER_WORD_THRESHOLD} "
                   f"looks_like_code={looks_like_code} "
                   f"will_skip_tier2={skip_tier2} "
@@ -5133,6 +5153,8 @@ class Orchestrator:
                     "SENT BACK BY REVIEW -- your last REPORT was not accepted."
                 )
 
+            if task_id:
+                self.task_had_rejection.add(task_id)
             self.last_warned_report[agent_id] = str(result)
             return
 
@@ -5146,10 +5168,20 @@ class Orchestrator:
                     "verdict, so no error was found in it. Work the task out afresh.")
             role = getattr(agent_node, "role", "worker") if agent_node else "worker"
             parent_id = getattr(agent_node, "parent_id", None) if agent_node else None
-            self._kill_and_respawn(agent_id, task_id, role, parent_id, verdict=verdict)
+            count_attempt = True
+            if task_id:
+                nv = self.no_verdict_counts.get(task_id, 0)
+                if nv < self.MAX_NO_VERDICT_RETRIES:
+                    self.no_verdict_counts[task_id] = nv + 1
+                    self.colony.record_verdict("no_verdict_respawn_uncounted")
+                    count_attempt = False
+            self._kill_and_respawn(agent_id, task_id, role, parent_id, verdict=verdict,
+                                   count_attempt=count_attempt)
             return
 
         if verdict["verdict"] == "execute":
+            if task_id:
+                self.task_had_rejection.add(task_id)
             print(f"Judge EXECUTE on {agent_id}/{task_id}: {verdict['reason']}")
 
             # PATCH 74. The respawn hint and the ghost lesson get the reason
@@ -5513,7 +5545,8 @@ class Orchestrator:
         return (" ".join(kept) or "the reviewer disputed the arithmetic."), dropped
 
     def _retire_agent(self, agent_id: str, task_id: Optional[str],
-                      verdict: Optional[Dict[str, Any]] = None) -> dict:
+                      verdict: Optional[Dict[str, Any]] = None,
+                      record_ghost: bool = True) -> dict:
         """Take an agent off the colony: ghost record, VRAM, registry.
 
         Extracted from _kill_and_respawn so the two ways an agent can be
@@ -5539,7 +5572,7 @@ class Orchestrator:
                 self._gate_description_embeddings.pop(item.get("task_id"), None)
                 self.colony.record_verdict("overflow_dropped_parent_retired")
 
-        if self.memory_store is not None and not (verdict or {}).get("no_verdict"):
+        if self.memory_store is not None and record_ghost and not (verdict or {}).get("no_verdict"):
             try:
                 ghost_source = live_agent if live_agent is not None else self.colony.get_agent(agent_id)
                 if ghost_source is not None:
@@ -5782,6 +5815,11 @@ class Orchestrator:
             print(f"Agent {agent_id} failed. Respawning {role} with ghost context "
                   f"(attempt {attempts + 2} of {self.MAX_TASK_ATTEMPTS + 1} for this task).")
             self.respawn_counts[task_id] = attempts + 1
+        elif (verdict or {}).get("no_verdict"):
+            print(f"Agent {agent_id}'s report received no verdict from review. "
+                  f"Respawning {role} (unreviewed retry "
+                  f"{self.no_verdict_counts.get(task_id, 0)} of "
+                  f"{self.MAX_NO_VERDICT_RETRIES}; not counted as a task attempt).")
         else:
             print(f"Agent {agent_id}'s subtask batch was rejected. Respawning {role} "
                   f"with ghost context (rejection "
@@ -6330,7 +6368,7 @@ class Orchestrator:
         for node in stopping:
             if node.agent_id and (node.agent_id in self.live_agents
                                   or self.colony.get_agent(node.agent_id) is not None):
-                self._retire_agent(node.agent_id, node.task_id)
+                self._retire_agent(node.agent_id, node.task_id, record_ghost=False)
             if self.memory_pool is not None:
                 self.memory_pool.release_children(node.task_id)
                 self.memory_pool.release(node.task_id)
@@ -6376,9 +6414,17 @@ class Orchestrator:
             f"rather than recycled further.]"
         )
         if partial_text:
+            not_reviewed_only = (
+                task_id in getattr(self, "no_verdict_counts", {})
+                and task_id not in getattr(self, "task_had_rejection", ())
+            )
+            detail = (
+                "(unverified -- the reviewer never returned a verdict for it)"
+                if not_reviewed_only else
+                "(unverified -- it was rejected by review at least once)"
+            )
             abandoned_result = (
-                f"{marker}\n{self.REJECTED_PARTIAL_LEAD} "
-                f"(unverified -- it was rejected by review at least once):\n"
+                f"{marker}\n{self.REJECTED_PARTIAL_LEAD} {detail}:\n"
                 f"{partial_text}"
             )
         else:
@@ -7592,22 +7638,27 @@ class Orchestrator:
 
     # PATCH 69. An equation in the critique's own reasoning: "900 * 45 = 40,500".
     _ARITH_CLAIM_RE = re.compile(
-        r"\(?\d[\d,]*(?:\.\d+)?(?:\s*[x×*/+\-]\s*\(?\d[\d,]*(?:\.\d+)?\)?)+\s*=\s*(?:\$|₹|Rs\.?|INR)?\s*(\d[\d,]*(?:\.\d+)?)")
+        r"\(?\d[\d,]*(?:\.\d+)?(?:[ \t]*[x×*/+\-][ \t]*\(?\d[\d,]*(?:\.\d+)?\)?)+"
+        r"[ \t]*=[ \t]*(?:\*{1,2})?(?:\$|₹|€|£|Rs\.?|INR|USD)?[ \t]*(\d[\d,]*(?:\.\d+)?)")
 
     # J-8. What may not touch an equation the pattern above found. It only knows
     # numbers and + - * /, so in "3000 * ln(500/200) = 2748.87" it sees
     # "(500/200) = 2748.87". Then the equation is not read at all.
     _MATH_WORD = (r"(?:\b(?:ln|log\d*|sqrt|exp|a?(?:sin|cos|tan)h?|times|cdot|plus|minus|x"
-                  r"|(?:divided|multiplied)\s+by)|%\s*of)")
+                  r"|(?:divided|multiplied)[ \t]+by)|%[ \t]*of)")
     _CUT_BEFORE_RE = re.compile(
         r"(?:[A-Za-z_\d.,)\]}^√]\(*|\d:"                   # f(3 + 4), 1.5e3 + 200, 2(3 + 4), 9:30 + 2
-        r"|[*/+×÷·^√)\]%]\s*\(*"                          # b * 3 + 4
-        r"|[\d)\]%]\s*[-−–—]\s*\(*|\b[A-Za-z]\s+[-−–—]\s*\(*|[-−]\(*"   # 10% - 3 + 4, v - 3 + 4, -3 + 4
-        r"|" + _MATH_WORD + r"\s*\(*)(?:(?:[$₹€£]|\b(?:Rs\.?|INR|USD))\s*\(*)?$", re.IGNORECASE)   # 5 + Rs 3 + 4
-    _LIST_MARK_RE = re.compile(r"(?:^|\n)\s*[-*+]\s+$")
+        r"|[*/+×÷·^√%][ \t]*\(*"                          # b * 3 + 4, 10% + 5 (not list ") ")
+        r"|[\d)\]%][ \t]*[-−–—][ \t]*\(*|\b[A-Za-z][ \t]+[-−–—][ \t]*\(*|[-−]\(*"   # 10% - 3 + 4, v - 3 + 4, -3 + 4
+        r"|" + _MATH_WORD + r"[ \t]*\(*)(?:(?:[$₹€£]|\b(?:Rs\.?|INR|USD))[ \t]*\(*)?\Z", re.IGNORECASE)   # 5 + Rs 3 + 4
+    _LIST_MARK_RE = re.compile(
+        r"(?:^|\n)[ \t]*(?:[-*+]|(?:\(?[A-Za-z0-9]{1,3}\)|\[[^\]]+\]))[ \t]+\Z"
+        r"|(?:^|[\n \t(\[{\"':;,])(?:\*{1,2}|_{1,2})\Z")
     _CUT_AFTER_RE = re.compile(
-        r"[\d.]*\d|:\d|\s*[*×·]\s*[A-Za-z]|\s*(?:[x×*/÷·^+\-−]|\*\*)\s*[(\d√]|\s*[√π^]|e[+\-]?\d"
-        r"|k\b|\s*(?:bn|thousand|million|billion|lakhs?|crores?)\b", re.IGNORECASE)   # no "m": metres
+        r"[\d.]*\d|:\d"
+        r"|(?![ \t]+\*[A-Za-z][^*\n]*\*(?![A-Za-z\d]))[ \t]*[*×·][ \t]*[A-Za-z]"
+        r"|[ \t]*(?:[x×*/÷·^+\-−]|\*\*)[ \t]*[(\d√]|[ \t]*[√π^]|e[+\-]?\d"
+        r"|k\b|[ \t]*(?:bn|thousand|million|billion|lakhs?|crores?)\b", re.IGNORECASE)   # no "m": metres
 
     def _critique_disputes_arithmetic(self, reason, result):
         """PATCH 69. True when the critique's reason states its own
@@ -7898,13 +7949,28 @@ class Orchestrator:
         """A result as the text wrote it: "46.70" has two places."""
         places = 0
 
-    @staticmethod
-    def _percent_values(values, operands, percent):
-        """What a result written with % may be: "5,000 / 45,000 = 11%", or
-        "... x 100 = 11%" when the equation already multiplies by 100."""
+    _MUL_100_RE = re.compile(r"(?:[x×*]\s*100(?:\.0+)?\b|\b100(?:\.0+)?\s*[x×*])", re.IGNORECASE)
+    _DIV_FROM_100_RE = re.compile(r"\b100(?:\.0+)?\s*/")
+
+    @classmethod
+    def _percent_values(cls, lhs, values, operands, percent):
+        """What a result written with % may be: "5,000 / 45,000 = 11%" scales
+        by 100, while "... x 100 = 11%" already multiplied by 100 and is not
+        scaled again. "100 / 4 = 25%" splits 100% into 4 parts."""
         if not percent:
             return values
-        return [v * 100 for v in values] + (values if 100.0 in operands else [])
+        if cls._MUL_100_RE.search(lhs):
+            return list(values)
+        if "/" in lhs:
+            scaled = [v * 100 for v in values]
+            if cls._DIV_FROM_100_RE.search(lhs):
+                return scaled + [v for v in values if abs(v) >= 1.0]
+            return scaled
+        if operands and all(abs(op) <= 1.0 for op in operands):
+            return [v * 100 for v in values]
+        if 1.0 in operands and any(0 < abs(v) < 1.0 for v in values):
+            return [v * 100 for v in values] + list(values)
+        return list(values)
 
     @classmethod
     def _claim_right(cls, claim):
@@ -7912,27 +7978,30 @@ class Orchestrator:
         is written with, else None. Never by more than 0.5% (5% for a
         percentage, "22 / 180 = 12%"): "1760 / 600 = 3" is a decision to round
         up, not something code can call right."""
-        _, claimed, operands, values, percent = claim
-        for v in cls._percent_values(values, operands, percent):
+        lhs, claimed, operands, values, percent = claim
+        for v in cls._percent_values(lhs, values, operands, percent):
             slack = min(0.5 * 10.0 ** -claimed.places, (0.05 if percent else 0.005) * abs(v))
-            if abs(claimed - v) <= slack + 1e-9 * abs(v):
+            if abs(claimed - v) <= slack + 1e-12 + 1e-9 * abs(v):
                 return v
         return None
 
-    @staticmethod
-    def _claim_false(claim):
+    @classmethod
+    def _claim_false(cls, claim):
         """J-9. The nearest computed value when the stated result is none of
         them, else None. Rounding is not a mistake: to the decimals written, a
         cut-off tail, within 0.5%, or up or down to a whole number ("3 vans")."""
-        _, claimed, _, values, _ = claim
-        if not values:
+        lhs, claimed, operands, values, percent = claim
+        cand = cls._percent_values(lhs, values, operands, percent)
+        if not cand:
             return None
-        for v in values:
+        for v in cand:
             diff = abs(claimed - v)
             whole = claimed.places == 0 and not float(v).is_integer() and diff < 1
-            if whole or diff <= max(0.5 * 10.0 ** -claimed.places, 0.005 * abs(v)):
+            trunc = (claimed.places > 0 and claimed * v >= 0 and abs(claimed) <= abs(v)
+                     and diff < 10.0 ** -claimed.places - 1e-12)
+            if whole or trunc or diff <= max(0.5 * 10.0 ** -claimed.places, 0.005 * abs(v)) + 1e-12:
                 return None
-        return min(values, key=lambda v: abs(v - claimed))
+        return min(cand, key=lambda v: abs(v - claimed))
 
     @staticmethod
     def _show_value(value):
@@ -7956,27 +8025,36 @@ class Orchestrator:
                     + (" (it is right only if the OUTPUT changes the unit there)" if scale else ""))
         return ""
 
-    def _arith_claims(self, text, unread=None):
+    def _arith_claims(self, text, unread=None, chain_operands=None):
         """PATCH 71. (lhs, stated result, operands, computed values,
-        percent) for each equation `text` writes. A result written with %
-        may be a fraction or already x 100 ("45,000 / 60,000 x 100 = 75%"),
-        so both readings are kept. An unspaced hyphen ("10-15", "Day 1-2")
-        is a range, not a subtraction: skipped.
+        percent) for each equation `text` writes. An unspaced hyphen ("10-15",
+        "Day 1-2") is a range, not a subtraction: skipped.
         J-8. Only an equation read whole counts: one that continues to the
         left ("ln(500/200) = ...") or right ("= 2/8") says something else than
-        the piece the pattern saw. Its stated result, and the steps a chain
-        goes on with ("= 1500 + 600 = 2100"), go to the `unread` list."""
+        the piece the pattern saw. Its stated result goes to `unread`; operands
+        carried into the next step of a chain ("= 1500 + 600 = 2100") go to
+        `chain_operands` (not `unread`) so chained corrections are not dropped
+        from ghost lessons."""
         text = str(text or "")
         out = []
         pos, chain_at = 0, -1
         while (m := self._ARITH_CLAIM_RE.search(text, pos)) is not None:
             pos = m.end()
             before = text[:m.start()]
-            if m.group(0)[0] == "(" and ")" in m.group(0):   # not "1600 (420 + 380 = 800)"
-                before = re.sub(r"(\d)\s+$", r"\1", before)   # "2 (3 + 4)" is "2(3 + 4)"
+            list_ok = bool(self._LIST_MARK_RE.search(before))
+            if not list_ok and m.group(0)[0] == "(" and ")" in m.group(0):   # not "1600 (420 + 380 = 800)"
+                before = re.sub(r"([\d)\]])[ \t]+$", r"\1", before)   # "2 (3 + 4)" is "2(3 + 4)"
+            after_pos = m.end()
+            line_up_to_eq = text[text.rfind("\n", 0, m.start()) + 1:m.end()]
+            if text.startswith("**", after_pos) and line_up_to_eq.count("**") % 2 == 1:
+                after_pos += 2
+            elif (text.startswith("*", after_pos) and not text.startswith("**", after_pos)
+                  and re.search(r"(?:^|[\s(\[{\"':;,])\*(?=[^\s*])", line_up_to_eq)
+                  and not re.match(r"\*[A-Za-z\d]", text[after_pos:])):
+                after_pos += 1
             # A comma ends the equation: "= 1600, +10% buffer".
-            more_right = not m.group(1).endswith(",") and self._CUT_AFTER_RE.match(text, m.end())
-            if more_right or (self._CUT_BEFORE_RE.search(before) and not self._LIST_MARK_RE.search(before)):
+            more_right = not m.group(1).endswith(",") and self._CUT_AFTER_RE.match(text, after_pos)
+            if more_right or (self._CUT_BEFORE_RE.search(before) and not list_ok):
                 if more_right:   # "3 x 4 = 5 + 7 = 12": the second equation is whole
                     pos = chain_at = m.start(1)
                 if unread is not None:
@@ -7985,15 +8063,13 @@ class Orchestrator:
             lhs = m.group(0)[:m.group(0).rfind("=")].strip()
             if re.search(r"\d-\d", lhs):
                 continue
-            percent = re.match(r"\s?%", text[m.end():]) is not None
+            percent = re.match(r"[ \t]?%", text[after_pos:]) is not None
             claimed = self._Written(m.group(1).replace(",", ""))
             claimed.places = len(m.group(1).partition(".")[2])
             operands = [float(t.replace(",", "")) for t in re.findall(r"\d[\d,]*(?:\.\d+)?", lhs)]
-            if unread is not None and m.start() == chain_at:
-                unread.extend(operands)
+            if chain_operands is not None and m.start() == chain_at:
+                chain_operands.extend(operands)
             values = self._eval_claim(lhs)
-            if percent:
-                values = values + [v * 100 for v in values]
             out.append((lhs, claimed, operands, values, percent))
         return out
 
@@ -8004,8 +8080,8 @@ class Orchestrator:
         grounded, right equations (900 x 50 vs 900 x 45) are None: code
         cannot say which is meant."""
         from text_utils import _format_figure, _one_op_match
-        unread = []
-        claims = self._arith_claims(reason, unread)
+        unread, chain_operands = [], []
+        claims = self._arith_claims(reason, unread, chain_operands)
         if not claims:
             return None
         for claim in claims:
@@ -8020,7 +8096,7 @@ class Orchestrator:
             grounded |= set(figure_values(self._grounding_for(task_id)))
         if tool_output:
             grounded |= set(figure_values(str(tool_output)))
-        own = {c for _, c, _, _, _ in claims} | set(unread)  # "45 + 5 = 50" then "900 * 50"
+        own = {c for _, c, _, _, _ in claims} | set(unread) | set(chain_operands)  # "45 + 5 = 50" then "900 * 50"
         # Steps only between grounded figures: with its own results in, 46 is
         # 41400 / 900. 0 and 1 make every neighbour one step away (45 + 1).
         pairs = [(a, b) for a in grounded for b in grounded if a != b and a > 1 and b > 1]

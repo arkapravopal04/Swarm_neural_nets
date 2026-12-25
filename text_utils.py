@@ -1077,21 +1077,46 @@ def states_short_answer(sentence) -> bool:
 
 
 def trim_report(text, max_sentences: int = 3, max_words: int = 60):
-    """trim_to_sentences for a REPORT, never losing the stated answer. The
-    trim keeps the FIRST sentences; a model that works first and answers last
-    had "The answer is C." cut off before the judge read it."""
+    """trim_to_sentences for a REPORT, never losing the stated answer or key
+    later figures/totals while keeping appended sentences bounded."""
     trimmed = trim_to_sentences(text, max_sentences=max_sentences, max_words=max_words, marker=False)
-    stated = [s.strip() for s in split_sentences(str(text or "").strip()) if states_short_answer(s)]
-    if stated and stated[-1] not in trimmed:
-        return f"{trimmed} {stated[-1]}".strip()
-    # The same for a total worked out at the end ("... leaving 249,200"). Cut
-    # off, a wrong total was accepted because the judge never saw it.
-    # Every later sentence that states a new figure is kept, not only the last.
-    for sentence in split_sentences(str(text or "").strip()):
-        sentence = sentence.strip()
-        if (sentence not in trimmed and re.search(r"\d", sentence)
-                and set(figure_values(sentence)) - set(figure_values(trimmed))):
-            trimmed = f"{trimmed} {sentence}".strip()
+    all_sents = [s.strip() for s in split_sentences(str(text or "").strip()) if s.strip()]
+    stated = [s for s in all_sents if states_short_answer(s)]
+    tail_answer = stated[-1] if stated and stated[-1] not in trimmed else None
+
+    # Collect later figure-bearing sentences that introduce new values, excluding
+    # tail_answer (which is always appended last if present).
+    seen_vals = set(figure_values(trimmed))
+    extra = []
+    for sentence in all_sents:
+        if sentence == tail_answer or sentence in trimmed:
+            continue
+        if re.search(r"\d", sentence):
+            vals = set(figure_values(sentence))
+            if vals - seen_vals:
+                extra.append(sentence)
+                seen_vals |= vals
+
+    # Bound appended figure sentences so long tables/lists cannot defeat trimming,
+    # always preserving the last new-figure sentence (typically the final total).
+    extra_limit = max(3, int(max_sentences))
+    word_cap = max(int(max_words) * 3, 180)
+    if len(extra) > extra_limit:
+        extra = extra[:extra_limit - 1] + [extra[-1]]
+    if extra:
+        kept_extra = []
+        words_used = len(trimmed.split())
+        last_extra = extra[-1]
+        for s in extra[:-1]:
+            w = len(s.split())
+            if words_used + w + len(last_extra.split()) <= word_cap:
+                kept_extra.append(s)
+                words_used += w
+        kept_extra.append(last_extra)
+        trimmed = f"{trimmed} {' '.join(kept_extra)}".strip()
+
+    if tail_answer and tail_answer not in trimmed:
+        trimmed = f"{trimmed} {tail_answer}".strip()
     return trimmed
 
 
@@ -3641,14 +3666,53 @@ def asked_text(text):
     return " ".join(full for group in groups for _, full in group) or str(text or "")
 
 
-def same_question(new, done):
-    """Whether `new` asks exactly what `done` asks, once the background each
-    quotes is set aside, and brings no figure or name `done` lacks. The root
-    asked a finished part again without the request's opening sentence; at
-    cosine 0.85 it read as new work, and the redo's wrong answer was used."""
+_SCOPED_OPTION_RE = re.compile(
+    r"\b(?:option|plan|case|scenario|route|tier|phase|model|group|team|day|part|version|alternative|variant|method)\s+[A-Za-z0-9]\b",
+    re.IGNORECASE,
+)
+
+
+def same_question(new, done, background=None, allow_background=True):
+    """Whether `new` asks exactly what `done` asks, once shared background is
+    set aside, without silently merging distinct scoped variants (e.g. 'Option A
+    has 5 vans. Find total cost.' vs 'Find total cost.')."""
     a, b = asked_text(new), asked_text(done)
-    return (len(content_stems(a)) >= 4 and redo_key(a) == redo_key(b)
-            and asks_differ(new, done, strict=False) is None)
+    if len(content_stems(a)) < 4 or redo_key(a) != redo_key(b):
+        return False
+    if not allow_background:
+        return asks_differ(new, done, strict=True) is None
+    if asks_differ(new, done, strict=False) is not None:
+        return False
+    # Extra names/identifiers or option/case labels present only in `done`
+    # narrow `done` to a specific variant rather than shared problem background.
+    low_new = str(new or "").lower()
+    names_new = _names_in(str(new or ""))
+    extra_names = {
+        n for n in _names_in(str(done or ""))
+        if n not in names_new and (len(n) < 3 or n.lower() not in low_new)
+    }
+    if extra_names:
+        return False
+    done_scopes = {m.group(0).lower() for m in _SCOPED_OPTION_RE.finditer(str(done or ""))}
+    new_scopes = {m.group(0).lower() for m in _SCOPED_OPTION_RE.finditer(str(new or ""))}
+    if done_scopes - new_scopes:
+        return False
+    if background and len(str(background).strip()) > 20:
+        extra_figs = set(figure_values(done)) - set(figure_values(new))
+        if extra_figs and not extra_figs <= set(figure_values(background)):
+            return False
+    return True
+
+
+def _strip_condition_lead(text):
+    """Drop a leading condition clause ("Using the resident count, find ...")
+    so an unanswered task written without that preamble still matches."""
+    s = str(text or "").strip()
+    if _ASK_CONDITION_RE.match(s) and ", " in s:
+        tail = s.split(", ", 1)[1].strip()
+        if _ASK_OPENER_RE.match(_strip_lead_in(tail)):
+            return tail
+    return s
 
 
 def without_asks(request, unanswered, must_ask=True):
@@ -3657,14 +3721,26 @@ def without_asks(request, unanswered, must_ask=True):
     choose the transport" with the transport given up still put the transport to
     the final writer. Unchanged when that would leave nothing to answer
     (must_ask=False: when it would leave nothing at all)."""
-    gone = [{redo_key(full) for group in request_ask_groups(u) or [[(u, u)]] for _, full in group}
-            for u in map(str, unanswered or ())]
+    gone = set()
+    for u in map(str, unanswered or ()):
+        for group in request_ask_groups(u) or [[(u, u)]]:
+            for _, full in group:
+                k = redo_key(full)
+                if k:
+                    gone.add(k)
+
+    def _is_gone(full):
+        k = redo_key(full)
+        if k in gone:
+            return True
+        stripped = _strip_condition_lead(full)
+        return stripped != full and redo_key(stripped) in gone
 
     def rest(sentence):
         fulls = [full for group in request_ask_groups(sentence) for _, full in group]
-        keys = [redo_key(full) for full in fulls]
-        drop = set().union(*(g for g in gone if g <= set(keys)))
-        cut = [k in drop for k in keys]
+        if not fulls:
+            return sentence
+        cut = [_is_gone(full) for full in fulls]
         if not any(cut):
             return sentence
         if all(cut):
@@ -3689,9 +3765,17 @@ def without_asks(request, unanswered, must_ask=True):
 
     lines = []
     for line in str(request or "").splitlines():
-        if _LIST_ITEM_RE.match(line):
-            if rest(line):
+        m_list = _LIST_ITEM_RE.match(line)
+        if m_list:
+            prefix, body = m_list.group(), line[m_list.end():]
+            if _is_gone(body.strip()):
+                continue
+            sentences = split_sentences(body)
+            kept = [rest(s) for s in sentences]
+            if kept == sentences:
                 lines.append(line)
+            elif any(kept):
+                lines.append(prefix + " ".join(s.strip() for s in kept if s))
             continue
         sentences = split_sentences(line)
         kept = [rest(s) for s in sentences]
@@ -3802,7 +3886,7 @@ def _ask_clauses(sentence):
         if meta:
             continue
         end = found[i + 1][1] if i + 1 < len(found) else len(sentence)
-        full = re.sub(r"(?:[\s,;:.!]|\b(?:and|then|please)\s*$)+$", "", sentence[at:end])
+        full = re.sub(r"(?:[\s,;:.!]|(?:\b(?:and|then|please)\b))+$", "", sentence[at:end], flags=re.IGNORECASE)
         if i == 0:
             lead = _ORDINAL_LEAD_RE.sub("", sentence[:at].strip())
             if _ASK_CONDITION_RE.match(lead):

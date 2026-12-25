@@ -392,6 +392,14 @@ def test_d11_prompt_alignment_ast_hash_and_v1b_abandoned():
         with open(os.path.join(tmp, "text_utils.py"), "a", encoding="utf-8") as fh:
             fh.write("\ndef record_decision_text(text):\n    return 'CHANGED'\n")
         assert serving.prompt_builder_hash(tmp) != h1
+        # _request_part_str shapes prompts and must be tracked by prompt_builder_hash
+        shutil.copy2(os.path.join(ROOT, "text_utils.py"), os.path.join(tmp, "text_utils.py"))
+        with open(os.path.join(tmp, "agent_node.py"), encoding="utf-8") as fh:
+            agent_src = fh.read()
+        patched_agent = agent_src.replace("def _request_part_str(self)", "def _request_part_str(self) -> str", 1)
+        with open(os.path.join(tmp, "agent_node.py"), "w", encoding="utf-8") as fh:
+            fh.write(patched_agent)
+        assert serving.prompt_builder_hash(tmp) != h1
 
     # v1b_spawn runs the real handler: a re-issue of a subtask that was given
     # up on starts nothing (H-7), so the U2 "-redo" gold no longer validates.

@@ -184,6 +184,27 @@ def test_run_ab_arms_and_env_restoration(tmp_path):
     assert "HIVE_LATENT" not in os.environ
 
 
+def test_merge_shards_checks_stamps_joins_traces_cleanly_and_skips_absent_thinker(tmp_path):
+    s0, s1 = tmp_path / "s0", tmp_path / "s1"
+    for sd, iid, seed in ((s0, "T1-03", 24), (s1, "T1-10", 24)):
+        sd.mkdir()
+        (sd / "answers.jsonl").write_text(json.dumps({"id": iid, "answer": "ok"}) + "\n", encoding="utf-8")
+        (sd / "summary.jsonl").write_text(json.dumps({"id": iid, "status": "ok"}) + "\n", encoding="utf-8")
+        (sd / "energy_trace.jsonl").write_text(json.dumps({"item_id": iid}), encoding="utf-8")  # no trailing \n
+        (sd / bench_runner.RUN_STAMP_FILE).write_text(json.dumps({"seed": seed}), encoding="utf-8")
+    out = tmp_path / "merged"
+    assert bench_runner.merge_shards([ITEM, CHOICE], out, [s0, s1]) == []
+    assert not (out / "thinker.jsonl").exists()
+    trace_rows = [json.loads(l) for l in (out / "energy_trace.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert [r["item_id"] for r in trace_rows] == ["T1-03", "T1-10"]
+
+    # Mismatched shard stamps must be refused
+    (s1 / bench_runner.RUN_STAMP_FILE).write_text(json.dumps({"seed": 99}), encoding="utf-8")
+    import pytest
+    with pytest.raises(ValueError, match="mismatch"):
+        bench_runner.merge_shards([ITEM, CHOICE], tmp_path / "bad_merge", [s0, s1])
+
+
 
 def test_run_ab_restores_env_when_an_arm_raises(tmp_path, monkeypatch):
     # run_bench swallows per-item errors, so make the arm itself raise to

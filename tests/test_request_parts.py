@@ -34,6 +34,13 @@ def test_background_and_instructions_about_the_answer_stay_out():
         "decide how to share them", "set a fee of 5, 6 or 7"]
 
 
+def test_trailing_compound_conjunctions_are_stripped_from_full_asks():
+    from text_utils import request_ask_groups
+    text = "Calculate the total cost, and then find the remaining budget."
+    assert [f for g in request_ask_groups(text) for _, f in g] == [
+        "Calculate the total cost", "find the remaining budget"]
+
+
 def _started(monkeypatch, subtasks, request=CAMP, embed=None):
     return [s["description"] for s in _spawn(_orch(embed, request), monkeypatch, subtasks)]
 

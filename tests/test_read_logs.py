@@ -40,7 +40,8 @@ def read(tmp_path, monkeypatch):
         (run / "logs" / "Q.log").write_text("\n".join(lines), encoding="utf-8")
         monkeypatch.setattr(read_logs, "grade_run", lambda d: ({"Q": shipped}, {"Q": KEY}))
         summary = read_logs.read_run(run, "text", tmp_path / "out")
-        rows = [json.loads(l) for l in open(tmp_path / "out" / "run" / "verdicts.jsonl", encoding="utf-8")]
+        with open(tmp_path / "out" / "run" / "verdicts.jsonl", encoding="utf-8") as fh:
+            rows = [json.loads(l) for l in fh]
         return summary, rows
     return go
 
@@ -78,3 +79,28 @@ def test_a_subtask_is_never_scored_only_marked(read):
     s, rows = read(_report("42", "42") + _no("task_9"))
     assert rows[0]["truth"] == "none" and rows[0]["matches_key"] is True
     assert (s["final_checks"], s["false_alarms"]) == (0, 0)
+
+
+def test_stale_judged_and_interleaved_agents_do_not_bleed(read):
+    # Agent 1 gets a tier-2 WARN after [judge-bypass-check]; Agent 2 later gets a
+    # tier-3 accept without its own [judge-bypass-check] -> must read Agent 2's REPORT, not Agent 1's!
+    lines = [
+        "  [execute()] agent=agent_1 role=executor action='REPORT' payload='wrong 7'",
+        "  [judge-bypass-check] agent=agent_1 word_count=2 threshold=12 looks_like_code=False will_skip_tier2=False result='wrong 7'",
+        "Judge WARN on agent_1/task_1: drifted",
+        "  [execute()] agent=agent_2 role=decomposer action='REPORT' payload='42'",
+        'SUBTASK COMPLETE: agent_2/root_task_0 -- "Q" -- verdict=promote (**VERDICT:** ACCEPT)',
+    ]
+    s, rows = read(lines, shipped=1.0)
+    assert len(rows) == 1
+    assert rows[0]["agent"] == "agent_2" and rows[0]["answer"] == "42" and rows[0]["truth"] == "right"
+
+
+def test_no_verdict_reason_is_clean_and_does_not_distort_denominators(read):
+    lines = _report("7", "7") + ["Judge NO VERDICT on agent_1/root_task_0: stopped before ruling"]
+    s, rows = read(lines, shipped=0.0)
+    assert len(rows) == 1
+    assert rows[0]["verdict"] == "unknown"
+    assert rows[0]["reason"] == "stopped before ruling"
+    assert s["no_verdict"] == 1
+    assert (s["final_wrong"], s["final_right"], s["catch_rate"], s["false_alarm_rate"]) == (0, 0, "", "")

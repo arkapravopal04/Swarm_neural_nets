@@ -96,13 +96,27 @@ def build_judge_prompt(
     )
 
 
-def parse_verdict(raw_text: str):
+def prompt_opens_think(prompt_text: str) -> bool:
+    """True when a rendered chat prompt already opened <think> without closing it."""
+    s = str(prompt_text or "")
+    return "<think>" in s and "</think>" not in s.rsplit("<think>", 1)[1]
+
+
+def normalize_think_completion(raw_text: str, prompt_opened_think: bool = False) -> str:
+    """Re-attach an opening <think> tag when the prompt opened it before generation."""
+    s = str(raw_text or "")
+    if prompt_opened_think and "<think>" not in s:
+        return "<think>\n" + s
+    return s
+
+
+def parse_verdict(raw_text: str, *, prompt_opened_think: bool = False):
     """Extract (verdict_or_None, think_text, visible_text, think_closed).
 
     verdict_or_None is 'accept', 'reject', or None if no explicit VERDICT:
     marker was emitted in the visible text.
     """
-    text = str(raw_text or "")
+    text = normalize_think_completion(raw_text, prompt_opened_think=prompt_opened_think)
     for sp in ("<|im_end|>", "<|endoftext|>"):
         text = text.replace(sp, "")
 
@@ -140,6 +154,7 @@ def compute_reward(
     r_false_alarm: float = -0.7,
     r_no_verdict: float = -0.8,
     cap_penalty: float = -0.2,
+    prompt_opened_think: bool = False,
 ):
     """Verifiable binary reward for one judge rollout.
 
@@ -153,7 +168,9 @@ def compute_reward(
     if gold not in ("accept", "reject"):
         raise ValueError(f"label must be 'accept' or 'reject', got {label!r}")
 
-    verdict, think_text, visible, think_closed = parse_verdict(raw_text)
+    verdict, think_text, visible, think_closed = parse_verdict(
+        raw_text, prompt_opened_think=prompt_opened_think
+    )
     if verdict is None:
         base = r_no_verdict
         outcome = "no_verdict"

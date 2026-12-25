@@ -508,29 +508,53 @@ def merge_shards(items, out_dir, shard_dirs):
     if only_here:
         raise ValueError(f"{out} already holds answers no shard has ({only_here[:5]}...): "
                          "merging would drop them. Use a new folder.")
+    # Validate bench_stamp.json consistency across shards before mutating out_dir.
+    stamps = []
+    for d in shard_dirs:
+        sp = Path(d) / RUN_STAMP_FILE
+        if sp.exists():
+            stamps.append((str(d), json.loads(sp.read_text(encoding="utf-8"))))
+    if len(stamps) >= 2:
+        ref_dir, ref_stamp = stamps[0]
+        for other_dir, other_stamp in stamps[1:]:
+            if other_stamp != ref_stamp:
+                raise ValueError(
+                    f"Shard {RUN_STAMP_FILE} mismatch between {ref_dir} and {other_dir}: "
+                    f"{ref_stamp} != {other_stamp}"
+                )
     for name in ("answers.jsonl", "summary.jsonl", "thinker.jsonl"):
-        rows = []
+        rows, found_any = [], False
         for d in shard_dirs:
             if (Path(d) / name).exists():
+                found_any = True
                 rows += _heal_jsonl(Path(d) / name, id_key="id")
+        if name == "thinker.jsonl" and not found_any:
+            continue
         ids = [r["id"] for r in rows]
         if len(ids) != len(set(ids)):
             raise ValueError(f"{name}: the same item is in two shards")
         rows.sort(key=lambda r: order.get(r["id"], len(order)))
-        with open(out / name, "w", encoding="utf-8") as f:
+        tmp_path = out / f"{name}.tmp"
+        with open(tmp_path, "w", encoding="utf-8") as f:
             f.writelines(json.dumps(r, ensure_ascii=False) + "\n" for r in rows)
+        os.replace(tmp_path, out / name)
         if name == "answers.jsonl":
             answered = set(ids)
     traces = [(Path(d) / "energy_trace.jsonl").read_text(encoding="utf-8")
               for d in shard_dirs if (Path(d) / "energy_trace.jsonl").exists()]
     if traces:
-        (out / "energy_trace.jsonl").write_text("".join(traces), encoding="utf-8")
+        joined = "".join(t if t.endswith("\n") else t + "\n" for t in traces if t)
+        tmp_trace = out / "energy_trace.jsonl.tmp"
+        tmp_trace.write_text(joined, encoding="utf-8")
+        os.replace(tmp_trace, out / "energy_trace.jsonl")
     (out / "logs").mkdir(exist_ok=True)
     for d in shard_dirs:
         for log in (Path(d) / "logs").glob("*.log"):
             shutil.copy2(log, out / "logs" / log.name)
-        if (Path(d) / RUN_STAMP_FILE).exists():
-            shutil.copy2(Path(d) / RUN_STAMP_FILE, out / RUN_STAMP_FILE)
+    if stamps:
+        tmp_stamp = out / f"{RUN_STAMP_FILE}.tmp"
+        tmp_stamp.write_text(json.dumps(stamps[0][1], indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        os.replace(tmp_stamp, out / RUN_STAMP_FILE)
     return [i for i in order if i not in answered]
 
 

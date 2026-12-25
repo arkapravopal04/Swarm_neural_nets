@@ -225,6 +225,9 @@ def think_first_split(d):
     crashed = [r["id"] for r in rows if r.get("thinker_error")]
     if crashed:
         print(f"  thinker raised on {crashed}: left out of the comparison below")
+    colony_crashed = [r["id"] for r in rows if r.get("colony_error")]
+    if colony_crashed:
+        print(f"  WARNING: colony raised (fell back to thinker) on {colony_crashed}")
     colony_rows = [r for r in rows if r["resolved_by"] in ("colony", "thinker_fallback")
                    and not r.get("thinker_error")]
     if not colony_rows:
@@ -350,10 +353,9 @@ def _summarize_latent_arm(dirs, *, item_ids=None):
         for r in _latest_summary_rows(Path(d) / "summary.jsonl"):
             if id_filter is not None and r.get("id") not in id_filter:
                 continue
-            if r.get("status") == "error":
-                # Gated by error_rows; an item that raised (often before its
-                # colony existed) has no cost to compare, so it stays out of
-                # the cost means instead of dragging them down or "missing".
+            if r.get("status") == "error" or r.get("colony_error"):
+                # Gated by error_rows; an item that raised (or whose colony crashed
+                # behind thinker_fallback) cannot silently pass the latent A/B gate.
                 error_rows += 1
                 continue
             rows.append(r)

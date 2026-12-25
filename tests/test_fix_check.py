@@ -58,7 +58,7 @@ def make(monkeypatch):
 
 
 def _lines(text):
-    return {l.split()[0]: l.split(None, 1)[1] for l in text.splitlines() if l.startswith(("H-", "PARTS", "RESULTS", "REPEATS", "GAPS"))}
+    return {l.split()[0]: l.split(None, 1)[1] for l in text.splitlines() if l.startswith(("H-", "PARTS", "RESULTS", "REPEATS", "GAPS", "J-"))}
 
 
 def _all(make, out):
@@ -135,8 +135,11 @@ def test_the_notebook_code_is_valid_and_uses_the_shared_colony():
         if not cell.startswith("!"):
             compile(cell, "cell", "exec")
     whole = "\n".join(code)
+    assert len({c.get("id") for c in nb["cells"]}) == len(nb["cells"])
     assert "colony_factory(" in whole and "fix_check.run_one(" in whole
     assert "for name in fix_check.RUNS" in whole
+    for mode in __import__("judge_desk").MODES:
+        assert f"'{mode}'" in whole
 
 
 def test_the_repeats_and_gaps_rows_see_their_bug(make, tmp_path):
@@ -151,3 +154,37 @@ def test_the_repeats_and_gaps_rows_see_their_bug(make, tmp_path):
     for prompt, status in (("PROBLEM: Name the maker of the green crane.", "FAIL"), ("PROBLEM: Weigh it.", "PASS")):
         run["watch"].final_prompts = [prompt]
         assert fix_check._judge_one(run)["GAPS"][0] == status
+
+
+def test_j6_counts_asked_critiques_per_critique_and_leftovers_and_sort_are_safe(make, tmp_path, monkeypatch):
+    import builtins
+    run = fix_check.run_one("normal", "Count the valves.", make, tmp_path)
+    run["watch"].rulings = [{
+        "critiques": [
+            {"asked_again": True, "verdict": "reject", "critique": "Partial critique 1"},
+            {"asked_again": True, "verdict": "accept", "critique": "Partial critique 2"},
+        ],
+        "recheck_note": None,
+        "prompts": [""],
+    }]
+    run["watch"].orch.colony.verdict_counts["tier3_asked_again"] = 2
+    assert fix_check._judge_one(run)["J-6"][0] == "PASS"
+
+    real_import = builtins.__import__
+    def no_psutil(name, *a, **k):
+        if name == "psutil":
+            raise ImportError("no psutil")
+        return real_import(name, *a, **k)
+    monkeypatch.setattr(builtins, "__import__", no_psutil)
+    lines_out, pids = fix_check.leftovers()
+    assert isinstance(lines_out, list) and pids == set()
+    monkeypatch.undo()
+
+    orig_judge_one = fix_check._judge_one
+    monkeypatch.setattr(
+        fix_check, "_judge_one",
+        lambda r: {**orig_judge_one(r), "X": ("PASS", "short key"), "X-1": ("PASS", "unknown prefix")},
+    )
+    out = fix_check.report([run])
+    rows = [l.split()[0] for l in out.splitlines() if l.startswith(("H-", "J-", "X"))]
+    assert rows.index("H-1") < rows.index("J-6") < rows.index("X-1")

@@ -74,7 +74,17 @@ def test_a_right_equation_is_never_called_wrong(right):
 
 @pytest.mark.parametrize("wrong", [
     "3000 * 500 = 1600000", "500 + 200 = 800 m", "- 500 + 200 = 800", "1500 (3 * 200 + 500 = 1200)",
-    "a gain of 3000 / 500 = 7 m/s", "500 + 200 = 800, +10% spare"])
+    "a gain of 3000 / 500 = 7 m/s", "500 + 200 = 800, +10% spare",
+    "- 500 + 200 = 800\n- 3000 - 500 = 2600",
+    "* Gain: 500 + 200 = 800\n* Fuel: 3000 - 500 = 2600",
+    "**500 + 200 = 800** (m/s)",
+    "*500 + 200 = 800* m/s",
+    "500 + 200 = 800 *m/s*",
+    "1) 500 + 200 = 800",
+    "(a) 500 + 200 = 800",
+    "[Step 1] 500 + 200 = 800",
+    "Discount is 10%\n500 + 200 = 800",
+    "Cost (in m/s)\n500 + 200 = 800"])
 def test_a_wrong_equation_still_is(wrong):
     asked, _ = reject(ROCKET, "The speed gained is 2500 m/s.", f"The figure is wrong:\n{wrong}")
     assert len(asked) == 2 and "A code check found: an earlier review wrote" in asked[1]
@@ -83,6 +93,12 @@ def test_a_wrong_equation_still_is(wrong):
 def test_a_right_correction_reaches_the_next_agent():
     _, lesson = reject(FAIR, "The total is 800 people.",
                        "The total should be 420 + 380 + 510 = 1310, not 800. The sum leaves out Sunday.")
+    assert "1310" in lesson and "leaves out Sunday" in lesson
+
+
+def test_a_chained_right_correction_reaches_the_next_agent():
+    _, lesson = reject(FAIR, "The total is 800 people.",
+                       "The total should be 420 + 380 + 510 = 800 + 510 = 1310, not 800. The sum leaves out Sunday.")
     assert "1310" in lesson and "leaves out Sunday" in lesson
 
 

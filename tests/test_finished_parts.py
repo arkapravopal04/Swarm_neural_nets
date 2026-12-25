@@ -28,6 +28,23 @@ def test_a_different_figure_or_question_is_still_new_work(monkeypatch):
         assert task in started
 
 
+def test_scoped_option_or_non_background_figure_in_done_is_not_merged(monkeypatch):
+    req = "Option A has 5 vans and Option B has 3 vans. Find the total transport cost for the camp."
+    orch = _orch(request=req)
+    _add(orch, "done_a", "Option A has 5 vans. Find the total transport cost for the camp.", status=2).result = "50"
+    started = [s["description"] for s in _spawn(orch, monkeypatch, [{"task": "Find the total transport cost for the camp."}])]
+    assert "Find the total transport cost for the camp." in started
+
+    # Same-batch siblings with different leading figures are not asymmetrically merged either
+    orch2 = _orch(request=CAMP)
+    batch = [
+        {"task": "Use 5 extra vans. Find the total transport cost for the camp."},
+        {"task": "Find the total transport cost for the camp."},
+    ]
+    started2 = [s["description"] for s in _spawn(orch2, monkeypatch, batch)]
+    assert all(b["task"] in started2 for b in batch)
+
+
 def _write(not_completed, problem=CAMP):
     seen = []
     synth = Synthesizer(llm_call_fn=lambda p: seen.append(p) or "You need 165 doses.")
@@ -86,3 +103,26 @@ def test_without_asks_cuts_one_ask_and_keeps_the_rest_readable():
     # an answer that only mentions the topic is not the question
     assert without_asks("Choose the blue van. It is cheaper.", ["Choose the van."], must_ask=False) \
         == "Choose the blue van. It is cheaper."
+
+
+def test_without_asks_handles_list_edits_multi_ask_unanswered_and_condition_leads():
+    # Partial cut inside a bulleted list item keeps the edited item, not the raw line
+    bulleted = "Plan the camp:\n- Find the doses. Choose the van.\n- Set the fee."
+    assert without_asks(bulleted, ["Choose the van."]) == "Plan the camp:\n- Find the doses.\n- Set the fee."
+    bulleted_pair = "Plan the camp:\n- Find the doses, and choose the van.\n- Set the fee."
+    assert without_asks(bulleted_pair, ["Choose the van."]) == "Plan the camp:\n- Find the doses.\n- Set the fee."
+
+    # Multi-sentence unanswered task removes each individual ask across separate sentences
+    multi = "First, find the doses. Second, choose the cheaper van. Third, pick the venue."
+    assert without_asks(multi, ["Find the doses. Choose the cheaper van."]) == "Third, pick the venue."
+
+    # Unanswered ask without leading condition clause still strips the conditioned ask,
+    # without touching a differently conditioned sibling ask.
+    cond = "First, find the doses. Second, using the resident count, find how many hours the nurses work."
+    assert "nurses work" not in without_asks(cond, ["Find how many hours the nurses work."])
+    both_cond = "If sunny, find the cost. If rainy, find the cost."
+    assert without_asks(both_cond, ["If sunny, find the cost."]) == "If rainy, find the cost."
+
+    # Synthesizer prompt keeps the defense-in-depth instruction against fabricating missing parts
+    prompt, _ = _write([HOURS])
+    assert "do not work it out yourself" in prompt

@@ -41,11 +41,14 @@ REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 import hive_grader  # noqa: E402
 
-ACCEPT = re.compile(r"^SUBTASK COMPLETE: (agent_\w+)/(\w+) -- .* -- verdict=promote \((?:VERDICT: accept|REASONING:)")
-REJECT = re.compile(r"^Judge EXECUTE on (agent_\w+)/(\w+): (?:VERDICT: reject|REASONING:)")
+_T3_ACCEPT_MARK = r"[*_`#>\-\s]*(?:verdict[*_`]*\s*:\s*[*_`'\[\(\"]*\s*accept(?:ed)?\b|reasoning[*_`]*\s*:)"
+_T3_REJECT_MARK = r"[*_`#>\-\s]*(?:verdict[*_`]*\s*:\s*[*_`'\[\(\"]*\s*reject(?:ed)?\b|reasoning[*_`]*\s*:)"
+ACCEPT = re.compile(rf"^SUBTASK COMPLETE: (agent_\w+)/(\w+) -- .* -- verdict=promote \({_T3_ACCEPT_MARK}", re.IGNORECASE)
+REJECT = re.compile(rf"^Judge EXECUTE on (agent_\w+)/(\w+): {_T3_REJECT_MARK}", re.IGNORECASE)
 NO_VERDICT = re.compile(r"^Judge NO VERDICT on (agent_\w+)/(\w+): ")   # J-6: neither yes nor no
+ANY_JUDGE_OUTCOME = re.compile(r"^(?:Judge (?:WARN|EXECUTE) on|SUBTASK COMPLETE:) (agent_\w+)/")
 REPORT = re.compile(r"agent=(agent_\w+) role=\w+ action='REPORT' payload=(.*)$")
-JUDGED = re.compile(r"^\s*\[judge-bypass-check\] .*? result=(.*)$")   # the REPORT as trimmed for the judge
+JUDGED = re.compile(r"^\s*\[judge-bypass-check\] (?:agent=(agent_\w+) )?.*? result=(.*)$")   # the REPORT as trimmed for the judge
 CODE = re.compile(r"agent=(agent_\w+) role=\w+ action='TOOL' payload=(\{.*'tool_name': 'run_code'.*\})$")
 NUMBER = re.compile(r"-?\d+\.\d+|-?\d{2,}")
 
@@ -76,7 +79,17 @@ def code_numbers(payload):
 def judge_reason(lines, i):
     """The judge's words: rest of the verdict line plus its continuation lines."""
     line = lines[i]
-    text = line.split("REASONING:", 1)[-1] if "REASONING:" in line else line.split("VERDICT:", 1)[-1]
+    m_rea = re.search(r"reasoning[*_`]*\s*:", line, re.IGNORECASE)
+    m_ver = re.search(r"verdict[*_`]*\s*:", line, re.IGNORECASE)
+    m_nv = NO_VERDICT.match(line)
+    if m_rea:
+        text = line[m_rea.end():]
+    elif m_ver:
+        text = line[m_ver.end():]
+    elif m_nv:
+        text = line[m_nv.end():]
+    else:
+        text = line
     for nxt in lines[i + 1:i + 8]:
         if text.rstrip().endswith(")") or nxt.startswith(("  [", "SUBTASK", "Judge ", "Agent ", "Executing", "[")):
             break
@@ -86,19 +99,25 @@ def judge_reason(lines, i):
 
 def read_item_log(path):
     """Tier-3 verdicts in one item log, each with the answer the judge saw."""
-    last_report, typed = {}, {}
+    last_report, typed, judged_by_agent = {}, {}, {}
     judged = None
     rows = []
     lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
     for i, line in enumerate(lines):
         m = REPORT.search(line)
         if m:
-            last_report[m.group(1)] = unquote(m.group(2))
+            agent_r = m.group(1)
+            last_report[agent_r] = unquote(m.group(2))
+            judged_by_agent.pop(agent_r, None)
             judged = None   # a check that never reached a verdict must not lend its text on
             continue
         m = JUDGED.match(line)
         if m:
-            judged = unquote(m.group(1))
+            val = unquote(m.group(2))
+            if m.group(1):
+                judged_by_agent[m.group(1)] = val
+            else:
+                judged = val
             continue
         m = CODE.search(line)
         if m:
@@ -107,8 +126,11 @@ def read_item_log(path):
         m = ACCEPT.match(line) or REJECT.match(line) or NO_VERDICT.match(line)
         if m:
             agent, task = m.groups()
-            answer = last_report.get(agent, "") if judged is None else judged
+            j_text = judged_by_agent.pop(agent, None)
+            if j_text is None:
+                j_text = judged
             judged = None
+            answer = last_report.get(agent, "") if j_text is None else j_text
             nums = set(NUMBER.findall(answer))
             rows.append(dict(agent=agent, task=task,
                              level="final" if task.startswith("root_task") else "subtask",
@@ -117,6 +139,13 @@ def read_item_log(path):
                              answer=answer,
                              reason=judge_reason(lines, i),
                              launder=bool(nums & typed.get(agent, set()))))
+            continue
+        m_other = ANY_JUDGE_OUTCOME.match(line)
+        if m_other:
+            # Non-tier-3 judge lines (WARN, tier-1/2 EXECUTE, non-tier-3 promote)
+            # consume the pending [judge-bypass-check] so it cannot bleed onto a later agent.
+            judged_by_agent.pop(m_other.group(1), None)
+            judged = None
     return rows
 
 
@@ -168,10 +197,13 @@ def by_question(rows):
             q["truths"].append(r["truth"])
     for q in out.values():
         pairs = list(zip(q["verdicts"], q["truths"]))
-        accepted = [t for v, t in pairs if v == "accept"]
+        ruled = [(v, t) for v, t in pairs if v in ("accept", "reject")]
+        accepted = [t for v, t in ruled if v == "accept"]
         q.update(first=q["verdicts"][0], last=q["verdicts"][-1],
-                 wrong_seen="wrong" in q["truths"], caught=("reject", "wrong") in pairs,
-                 right_seen="right" in q["truths"], false_alarm=("reject", "right") in pairs,
+                 wrong_seen=any(t == "wrong" for _, t in ruled),
+                 caught=("reject", "wrong") in ruled,
+                 right_seen=any(t == "right" for _, t in ruled),
+                 false_alarm=("reject", "right") in ruled,
                  rescued=any(p == ("reject", "wrong") and ("accept", "right") in pairs[i + 1:]
                              for i, p in enumerate(pairs)),
                  rewrite_broke=accepted[-1:] == ["right"] and q["shipped"] == "wrong",

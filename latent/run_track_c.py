@@ -102,7 +102,12 @@ def _load_fresh_model(model_name: str, weight_dtype: torch.dtype, *, smoke: bool
     kwargs = {"dtype": weight_dtype, "attn_implementation": "sdpa"}
     if torch.cuda.is_available():
         kwargs["device_map"] = {"": 0}
-    return AutoModelForCausalLM.from_pretrained(model_name, **kwargs)
+    try:
+        return AutoModelForCausalLM.from_pretrained(model_name, **kwargs)
+    except TypeError:
+        kwargs.pop("dtype", None)
+        kwargs["torch_dtype"] = weight_dtype
+        return AutoModelForCausalLM.from_pretrained(model_name, **kwargs)
 
 
 def _pick_dev_best_core_arm(results_by_arm: dict[str, dict]) -> tuple[str | None, str]:
@@ -425,7 +430,9 @@ def run_matrix(
             "replay_prob": replay_prob,
             "loss_mode": arm_loss_mode,
             "answer_weight": answer_weight,
+            "tau": tau,
             "lora_r": lora_r if is_lora else 0,
+            "lora_alpha": lora_alpha if is_lora else 0,
             "n_train": len(train_examples),
             "n_dev": len(dev_examples),
             "n_test": len(test_examples),

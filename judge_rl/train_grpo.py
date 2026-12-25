@@ -33,7 +33,7 @@ if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
 import serving  # noqa: E402
-from judge_rl.reward import compute_reward  # noqa: E402
+from judge_rl.reward import compute_reward, normalize_think_completion, prompt_opens_think  # noqa: E402
 
 DEFAULT_TARGET_MODULES = [
     "q_proj",
@@ -533,11 +533,15 @@ def generate_group_rollouts(
             model.train()
 
     prompt_len = len(prompt_ids)
+    opened_think = prompt_opens_think(prompt_text)
     comp_ids_list, texts, capped_list = [], [], []
     for i in range(group_size):
         raw_comp = gen[i, prompt_len:].tolist()
         trimmed, capped = trim_completion_ids(raw_comp, stops, pad_token_id=pad_id)
-        text = tokenizer.decode(trimmed, skip_special_tokens=False)
+        text = normalize_think_completion(
+            tokenizer.decode(trimmed, skip_special_tokens=False),
+            prompt_opened_think=opened_think,
+        )
         comp_ids_list.append(trimmed)
         texts.append(text)
         capped_list.append(capped)
@@ -637,7 +641,12 @@ def evaluate_val(
                 )
                 tokens_sum += len(trimmed)
                 raw = tokenizer.decode(trimmed, skip_special_tokens=False)
-                rew, info = compute_reward(raw, row["label"], capped=capped)
+                rew, info = compute_reward(
+                    raw,
+                    row["label"],
+                    capped=capped,
+                    prompt_opened_think=prompt_opens_think(prompt_texts[j]),
+                )
                 rewards_sum += rew
                 verdict = info["verdict"]
                 if verdict is None:
@@ -705,19 +714,36 @@ def _rmtree_retry(path: Path, retries: int = 5, delay: float = 0.5) -> None:
 
 
 def _atomic_swap(tmp_dir: Path, final_dir: Path) -> None:
-    """Swap tmp_dir into final_dir safely across POSIX, Windows, and Google Drive FUSE."""
+    """Swap tmp_dir into final_dir safely across POSIX, Windows, and Google Drive FUSE.
+
+    When os.replace() fails on FUSE, back up final_dir to old_dir BEFORE removing
+    final_dir, and restore old_dir if copying tmp_dir into final_dir fails.
+    """
     old_dir = final_dir.parent / (final_dir.name + ".old")
     _rmtree_retry(old_dir)
+    backed_up = False
     if final_dir.exists():
         try:
             os.replace(final_dir, old_dir)
+            backed_up = True
         except OSError:
+            shutil.copytree(final_dir, old_dir)
+            backed_up = True
             _rmtree_retry(final_dir)
     try:
-        os.replace(tmp_dir, final_dir)
-    except OSError:
-        shutil.copytree(tmp_dir, final_dir, dirs_exist_ok=True)
-        _rmtree_retry(tmp_dir)
+        try:
+            os.replace(tmp_dir, final_dir)
+        except OSError:
+            shutil.copytree(tmp_dir, final_dir, dirs_exist_ok=True)
+            _rmtree_retry(tmp_dir)
+    except Exception:
+        if backed_up and old_dir.exists():
+            _rmtree_retry(final_dir)
+            try:
+                os.replace(old_dir, final_dir)
+            except OSError:
+                shutil.copytree(old_dir, final_dir, dirs_exist_ok=True)
+        raise
     _rmtree_retry(old_dir)
 
 
@@ -1052,9 +1078,12 @@ def train(args) -> dict[str, Any]:
                 top_k=args.top_k,
                 dtype=dtype,
             )
+            opened_think = prompt_opens_think(prompt_text)
             rewards = []
             for text, capped, cids in zip(texts, capped_list, comp_ids_list):
-                rew, info = compute_reward(text, row["label"], capped=capped)
+                rew, info = compute_reward(
+                    text, row["label"], capped=capped, prompt_opened_think=opened_think
+                )
                 rewards.append(rew)
                 all_rewards.append(rew)
                 all_comp_lens.append(len(cids))

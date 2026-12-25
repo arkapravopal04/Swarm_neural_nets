@@ -18,11 +18,26 @@ from contextlib import contextmanager
 from pathlib import Path
 
 import bench_runner
+import judge_desk
 from text_utils import ask_coverage, asked_text, content_stems, figure_values, redo_key, request_ask_groups, request_asks, same_question
 
 RUNS = ("normal", "repeat", "refuse")
 ITEM_ID = "prompt"            # one id, so every run gets the same seed (bench_runner.item_seed)
 REFUSAL = "This answer was checked against the request and it is wrong. Work it out again."
+
+
+class _Kept:
+    """The judge's call fn, with every prompt it is given kept."""
+
+    def __init__(self, fn, prompts):
+        self._fn, self._prompts = fn, prompts
+
+    def __call__(self, prompt):
+        self._prompts.append(str(prompt))
+        return self._fn(prompt)
+
+    def __getattr__(self, name):      # .last, .verdict_call
+        return getattr(self._fn, name)
 
 
 class Watch:
@@ -35,6 +50,7 @@ class Watch:
         self.refused_task, self.refusals = None, 0
         self.links, self.lost_in_link = 0, []
         self.final_prompts = []
+        self.rulings, self.judge_prompts = [], []
 
     def attach(self, orch, refuse=False):
         self.orch = orch
@@ -75,6 +91,18 @@ class Watch:
                 self.final_prompts.append(str(prompt))
                 return write(prompt, *a, **k)
             synth.llm_call_fn = watched_write
+        judge = orch.judge
+        if getattr(judge, "llm_call_fn", None) is not None:
+            judge.llm_call_fn = _Kept(judge.llm_call_fn, self.judge_prompts)
+            rule = judge.decide
+
+            def kept_decide(*a, **k):
+                at = len(self.judge_prompts)
+                verdict = rule(*a, **k)
+                self.rulings.append({"critiques": verdict.get("critiques") or [], "prompts": self.judge_prompts[at:],
+                                     "recheck_note": (verdict.get("arith_recheck") or {}).get("note")})
+                return verdict
+            judge.decide = kept_decide
         if refuse:
             decide = orch.judge.decide
 
@@ -238,12 +266,54 @@ def _judge_one(run):
     told = [d for d in unanswered for p in watch.final_prompts if redo_key(asked_text(d)) in redo_key(p)]
     put("GAPS", told, unanswered and watch.final_prompts,
         f"{len(unanswered)} unfinished parts, {len(told)} still put to the final writer")
+    j = judge_desk.check(watch.rulings)
+    unruled = counts.get("tier3_no_verdict", 0)
+    asked_critiques = sum(bool(c.get("asked_again")) for r in watch.rulings for c in r["critiques"])
+    put("J-6", j["slipped"] or asked_critiques != counts.get("tier3_asked_again", 0), asked_critiques,
+        f"{asked_critiques} critiques ended without a verdict and were asked again, {unruled} stayed unknown, "
+        f"{len(j['slipped'])} slipped through")
+    put("J-8", j["misread"], j["hard"], f"{j['hard']} texts with ln, roots, powers or fractions, "
+                                        f"{len(j['misread'])} misread as false")
+    put("J-9", j["vouched"], j["told"] or any("These steps are right" in p for p in watch.judge_prompts),
+        f"{len(j['vouched'])} wrong sums vouched for, {len(j['told'])} false sums reported to the judge"
+        + (f": {j['vouched'][:3]}" if j["vouched"] else ""))
     cost = row.get("usage") or {}
     silent = [k for k, v in cost.items() if k != "tool" and v["calls"] and not v["tokens_out"]]
     share = 100 * sum(v["seconds"] for v in cost.values()) / max(row["seconds"], 0.1)
     put("H-13", not cost or silent, cost,
         f"{share:.0f}% of the run's time accounted for" + (f"; no tokens for {', '.join(silent)}" if silent else ""))
     return out
+
+
+def leftovers(before=()):
+    """What is still running or still on the GPUs: (lines, process ids).
+    `before`: the process ids seen when the model had just loaded."""
+    import gc
+    gc.collect()
+    now, lines = {}, []
+    try:
+        import psutil
+        now = {p.pid: p for p in psutil.Process().children(recursive=True)}
+        for pid, p in now.items():
+            if pid in before:
+                continue
+            try:
+                lines.append(f"LEFT RUNNING: {pid} {' '.join(p.cmdline())[:120]}")
+            except psutil.Error:      # ended while we looked
+                pass
+    except ImportError:
+        pass
+    try:
+        import torch
+        for gpu in range(torch.cuda.device_count()):
+            with torch.cuda.device(gpu):
+                torch.cuda.empty_cache()
+            total = torch.cuda.get_device_properties(gpu).total_memory / 2 ** 20
+            lines.append(f"GPU {gpu}: {torch.cuda.memory_allocated(gpu) / 2 ** 20:.0f} MB in use, "
+                         f"peak {torch.cuda.max_memory_reserved(gpu) / 2 ** 20:.0f} of {total:.0f} MB")
+    except ImportError:
+        pass
+    return lines, set(now)
 
 
 def compare(first, second):
@@ -283,7 +353,12 @@ def report(runs, expected=()):
     table["H-4"] = [("NOT SEEN", "-", "the thinker is off here; CPU tests only")]
     lines.append("")
     rank = ("FAIL", "PASS", "NOT SEEN")
-    for fix in sorted(table, key=lambda f: int(f[2:]) if f.startswith("H-") else 99):
+    def _fix_key(f):
+        parts = f.split("-", 1)
+        if len(parts) == 2 and parts[0] in ("H", "J") and parts[1].isdigit():
+            return (0 if parts[0] == "H" else 1, int(parts[1]), f)
+        return (9, 0, f)
+    for fix in sorted(table, key=_fix_key):
         status, name, seen = min(table[fix], key=lambda r: rank.index(r[0]))
         lines.append(f"{fix:<8}{status:<9} {name:<7} {seen}")
     lines += ["", "PASS: came up and held. NOT SEEN: never came up in these runs (CPU tests cover it)."]

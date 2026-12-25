@@ -141,3 +141,17 @@ def test_the_gate_split_and_the_paired_comparison(tmp_path, monkeypatch, capsys)
     assert "colony 1 vs the thinker's own best answer 2" in capsys.readouterr().out
     colony_gates.main(["p1", str(tmp_path)])                    # p1 skips the settled item
     assert "3/3 items passed down whole" in capsys.readouterr().out
+
+    # colony_error behind thinker_fallback is surfaced in think_first_split and counted in error_rows
+    crashed_dir = tmp_path / "crashed"
+    crashed_dir.mkdir()
+    _write(crashed_dir / "summary.jsonl", [
+        {"id": "B", "status": "ok", "resolved_by": "thinker_fallback",
+         "colony_error": "RuntimeError: boom", "fallback_answer": "ANSWER: 7",
+         "root_children": []},
+    ])
+    _write(crashed_dir / "answers.jsonl", [{"id": "B", "answer": "7"}])
+    colony_gates.think_first_split(crashed_dir)
+    assert "colony raised (fell back to thinker) on ['B']" in capsys.readouterr().out
+    stats = colony_gates._summarize_latent_arm([crashed_dir])
+    assert stats["error_rows"] == 1

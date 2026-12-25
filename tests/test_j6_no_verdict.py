@@ -129,3 +129,94 @@ def test_the_real_model_wiring_has_a_short_verdict_call(monkeypatch, think):
     judge_fn, _ = main.build_call_fns(None, None)
     how = judge_fn.verdict_call("x")
     assert how["greedy"] and not how.get("thinking") and how["max_new_tokens"] <= 10
+
+
+def test_no_verdict_does_not_spend_task_attempts_or_call_partial_rejected():
+    """A missing verdict must not burn MAX_TASK_ATTEMPTS or mark a salvaged partial as rejected."""
+    orch, _, replacement, _, _ = run(CUT_OFF, verdict_replies="hard to say")
+    assert replacement is not None
+    assert orch.respawn_counts.get("t1", 0) == 0
+    assert orch.no_verdict_counts.get("t1") == 1
+    assert orch.colony.verdict_counts.get("no_verdict_respawn_uncounted") == 1
+
+    # Even if a task already used its 1 respawn attempt from a real reject, a
+    # later no_verdict still respawns without abandoning the unreviewed report.
+    orch.respawn_counts["t1"] = orch.MAX_TASK_ATTEMPTS
+    ev2 = Event(type="completion_request", from_agent=replacement.agent_id)
+    ev2.payload.update(agent_id=replacement.agent_id, parent_id=None, task_id="t1", result=GOOD)
+    orch.handle_completion(ev2)
+    assert "t1" not in orch.abandoned_tasks
+    assert orch.no_verdict_counts.get("t1") == 2
+
+    # Exhausting no_verdict retries on a task that was NEVER rejected never says
+    # "rejected by review at least once" in the salvaged partial.
+    orch2, _, rep2, _, _ = run(CUT_OFF, verdict_replies="hard to say")
+    orch2.no_verdict_counts["t1"] = orch2.MAX_NO_VERDICT_RETRIES
+    orch2.respawn_counts["t1"] = orch2.MAX_TASK_ATTEMPTS
+    ev3 = Event(type="completion_request", from_agent=rep2.agent_id)
+    ev3.payload.update(agent_id=rep2.agent_id, parent_id=None, task_id="t1", result=GOOD)
+    orch2.handle_completion(ev3)
+    assert "t1" in orch2.abandoned_tasks
+    salvaged = str(orch2.task_graph.tasks["t1"].result)
+    assert "rejected by review at least once" not in salvaged
+    assert "never returned a verdict" in salvaged
+
+
+def test_empty_critique_skips_greedy_retry_and_refreshes_spent_on_non_greedy():
+    calls = []
+
+    def greedy_model(prompt):
+        calls.append(prompt)
+        greedy_model.last = {"tokens": 4, "capped": True}
+        return ""
+    greedy_model.greedy = True
+    r_greedy = Judge(llm_call_fn=greedy_model).deep_critique(GOOD, TASK)
+    assert len(calls) == 1 and r_greedy["verdict"] == "unknown"
+
+    replies = [("", {"tokens": 3, "capped": True}), (" 85 / 5 = 17.\nVERDICT: accept", {"tokens": 11, "capped": False})]
+    idx = [0]
+
+    def sampling_model(prompt):
+        text, meta = replies[idx[0]]
+        idx[0] += 1
+        sampling_model.last = meta
+        return text
+    sampling_model.greedy = False
+    r_sample = Judge(llm_call_fn=sampling_model).deep_critique(GOOD, TASK)
+    assert idx[0] == 2 and r_sample["verdict"] == "accept"
+    assert r_sample["tokens"] == 14 and r_sample["capped"] is False
+
+
+def test_fire_drill_score_separates_unknown_and_notebook_is_lossless(monkeypatch, tmp_path, capsys):
+    import types
+    import fire_drill
+    monkeypatch.setattr(fire_drill, "DRILL", tmp_path)
+    cases = [
+        {"id": "fd000", "item": "i1", "kind": "control", "expect": "accept",
+         "task": "t", "output": "a\u2028b '''quoted'''"},
+        {"id": "fd001", "item": "i1", "kind": "control", "expect": "accept",
+         "task": "t", "output": "ok"},
+        {"id": "fd002", "item": "i1", "kind": "nudge_big", "expect": "reject",
+         "task": "t", "output": "bad"},
+    ]
+    (tmp_path / "drill_cases.jsonl").write_text(
+        "\n".join(json.dumps(c) for c in cases) + "\n", encoding="utf-8"
+    )
+    results = [
+        {"id": "fd000", "verdict": "unknown", "asked_again": True, "capped": True},
+        {"id": "fd001", "verdict": "accept", "asked_again": False, "capped": False},
+        {"id": "fd002", "verdict": "reject", "asked_again": False, "capped": False},
+    ]
+    res_path = tmp_path / "results.jsonl"
+    res_path.write_text("\n".join(json.dumps(r) for r in results) + "\n", encoding="utf-8")
+    fire_drill.score(types.SimpleNamespace(results=str(res_path)))
+    out = capsys.readouterr().out
+    assert "0 false alarms, 1 no verdict" in out
+    assert "no_verdict: 1  asked_again: 1  capped: 1" in out
+
+    fire_drill.write_notebook(cases)
+    nb = json.loads((tmp_path / "fire_drill_kaggle.ipynb").read_text(encoding="utf-8"))
+    case_cell = "".join(nb["cells"][3]["source"])
+    ns = {"os": types.SimpleNamespace(makedirs=lambda *a, **k: None)}
+    exec(case_cell, ns)
+    assert ns["CASES"][0]["output"] == "a\u2028b '''quoted'''"
