@@ -5458,19 +5458,44 @@ class Orchestrator:
                                count_attempt=count_attempt,
                                converting_to_decomposer=converting_to_decomposer)
 
+    def _judge_equation_holds(self, claim, stated, report_claims):
+        """J-8. True when a judge's own equation may go into a lesson: the
+        arithmetic is right, every operand is the request's or the REPORT's,
+        none is a per-person rate (code cannot see who was left out: "900 * 45"
+        without the 5 teachers, run 23), and the REPORT has no right equation of its own on the same numbers
+        (then code cannot say which one is meant)."""
+        _, claimed, operands, values, _ = claim
+        if not any(self._claim_matches(claimed, v) for v in values):
+            return False
+        request = (getattr(self, "spec", None) or {}).get("raw_text") or ""
+        if not set(operands) <= stated | set(figure_values(request)):
+            return False
+        labels = request_figure_labels(request)
+        if any(self._PER_PERSON_RATE_RE.search(labels.get(v, "")) for v in operands):
+            return False
+        return not any(set(operands) & set(ops) and any(self._claim_matches(c, v) for v in vals)
+                       for _, c, ops, vals, _ in report_claims)
+
     def _drop_unverified_judge_equations(self, reason, report):
         """PATCH 74. (reason without its unverified equations, number dropped).
         A sentence goes when it states an equation whose result the REPORT
         does not: "900*46=41400" against 45,000 is the judge's own arithmetic,
-        and as a ghost lesson it taught the next agent the wrong figure."""
+        and as a ghost lesson it taught the next agent the wrong figure.
+        J-8. Unless code can vouch for it (see _judge_equation_holds): "the
+        sum of 420 + 380 + 510 + 290 = 1600" against 800 is the correction
+        the next agent needs."""
         text = str(reason or "")
         stated = set(figure_values(str(report or "")))
+        report_claims = self._arith_claims(report)
         kept, dropped = [], 0
         # Abbreviation-aware ("= Rs. 40,500" is one sentence), per line.
         sentences = [s for line in text.strip().split("\n") for s in split_sentences(line)]
         for sentence in sentences:
-            unverified = sum(1 for _, c, _, _, _ in self._arith_claims(sentence)
-                             if c not in stated)
+            unread = []
+            claims = self._arith_claims(sentence, unread)
+            unverified = sum(1 for c in unread if c not in stated) + sum(
+                1 for claim in claims if claim[1] not in stated
+                and not self._judge_equation_holds(claim, stated, report_claims))
             if unverified:
                 dropped += unverified
                 continue
@@ -7561,6 +7586,21 @@ class Orchestrator:
     _ARITH_CLAIM_RE = re.compile(
         r"\(?\d[\d,]*(?:\.\d+)?(?:\s*[x×*/+\-]\s*\(?\d[\d,]*(?:\.\d+)?\)?)+\s*=\s*(?:\$|₹|Rs\.?|INR)?\s*(\d[\d,]*(?:\.\d+)?)")
 
+    # J-8. What may not touch an equation the pattern above found. It only knows
+    # numbers and + - * /, so in "3000 * ln(500/200) = 2748.87" it sees
+    # "(500/200) = 2748.87". Then the equation is not read at all.
+    _MATH_WORD = (r"(?:\b(?:ln|log\d*|sqrt|exp|a?(?:sin|cos|tan)h?|times|cdot|plus|minus|x"
+                  r"|(?:divided|multiplied)\s+by)|%\s*of)")
+    _CUT_BEFORE_RE = re.compile(
+        r"(?:[A-Za-z_\d.,)\]}^√]\(*"                       # f(3 + 4), 1.5e3 + 200, 2(3 + 4)
+        r"|[*/+×÷·^√)\]%]\s*\(*"                          # b * 3 + 4
+        r"|[\d)\]%]\s*[-−–—]\s*\(*|\b[A-Za-z]\s+[-−–—]\s*\(*|[-−]\(*"   # 10% - 3 + 4, v - 3 + 4, -3 + 4
+        r"|" + _MATH_WORD + r"\s*\(*)$", re.IGNORECASE)
+    _LIST_MARK_RE = re.compile(r"(?:^|\n)\s*[-*+]\s+$")
+    _CUT_AFTER_RE = re.compile(
+        r"[\d.]*\d|\s*(?:[x×*/÷·^+\-−]|\*\*)\s*[(\d√]|\s*[√π^]|e[+\-]?\d"
+        r"|k\b|\s*(?:bn|thousand|million|billion|lakhs?|crores?)\b", re.IGNORECASE)   # no "m": metres
+
     def _critique_disputes_arithmetic(self, reason, result):
         """PATCH 69. True when the critique's reason states its own
         equations and none of their results appears in the output: it
@@ -7859,21 +7899,40 @@ class Orchestrator:
             and diff <= 0.5
         )
 
-    def _arith_claims(self, text):
+    def _arith_claims(self, text, unread=None):
         """PATCH 71. (lhs, stated result, operands, computed values,
         percent) for each equation `text` writes. A result written with %
         may be a fraction or already x 100 ("45,000 / 60,000 x 100 = 75%"),
         so both readings are kept. An unspaced hyphen ("10-15", "Day 1-2")
-        is a range, not a subtraction: skipped."""
+        is a range, not a subtraction: skipped.
+        J-8. Only an equation read whole counts: one that continues to the
+        left ("ln(500/200) = ...") or right ("= 2/8") says something else than
+        the piece the pattern saw. Its stated result, and the steps a chain
+        goes on with ("= 1500 + 600 = 2100"), go to the `unread` list."""
         text = str(text or "")
         out = []
-        for m in self._ARITH_CLAIM_RE.finditer(text):
+        pos, chain_at = 0, -1
+        while (m := self._ARITH_CLAIM_RE.search(text, pos)) is not None:
+            pos = m.end()
+            before = text[:m.start()]
+            if m.group(0)[0] == "(" and ")" in m.group(0):   # not "1600 (420 + 380 = 800)"
+                before = re.sub(r"(\d)\s+$", r"\1", before)   # "2 (3 + 4)" is "2(3 + 4)"
+            # A comma ends the equation: "= 1600, +10% buffer".
+            more_right = not m.group(1).endswith(",") and self._CUT_AFTER_RE.match(text, m.end())
+            if more_right or (self._CUT_BEFORE_RE.search(before) and not self._LIST_MARK_RE.search(before)):
+                if more_right:   # "3 x 4 = 5 + 7 = 12": the second equation is whole
+                    pos = chain_at = m.start(1)
+                if unread is not None:
+                    unread.append(float(m.group(1).replace(",", "")))
+                continue
             lhs = m.group(0)[:m.group(0).rfind("=")].strip()
             if re.search(r"\d-\d", lhs):
                 continue
             percent = re.match(r"\s?%", text[m.end():]) is not None
             claimed = float(m.group(1).replace(",", ""))
             operands = [float(t.replace(",", "")) for t in re.findall(r"\d[\d,]*(?:\.\d+)?", lhs)]
+            if unread is not None and m.start() == chain_at:
+                unread.extend(operands)
             values = self._eval_claim(lhs)
             if percent:
                 values = values + [v * 100 for v in values]
@@ -7887,7 +7946,8 @@ class Orchestrator:
         grounded, right equations (900 x 50 vs 900 x 45) are None: code
         cannot say which is meant."""
         from text_utils import _format_figure, _one_op_match
-        claims = self._arith_claims(reason)
+        unread = []
+        claims = self._arith_claims(reason, unread)
         if not claims:
             return None
         for lhs, claimed, _, values, percent in claims:
@@ -7902,7 +7962,7 @@ class Orchestrator:
             grounded |= set(figure_values(self._grounding_for(task_id)))
         if tool_output:
             grounded |= set(figure_values(str(tool_output)))
-        own = {c for _, c, _, _, _ in claims}  # "45 + 5 = 50" then "900 * 50"
+        own = {c for _, c, _, _, _ in claims} | set(unread)  # "45 + 5 = 50" then "900 * 50"
         # Steps only between grounded figures: with its own results in, 46 is
         # 41400 / 900. 0 and 1 make every neighbour one step away (45 + 1).
         pairs = [(a, b) for a in grounded for b in grounded if a != b and a > 1 and b > 1]
