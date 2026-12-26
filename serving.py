@@ -383,6 +383,27 @@ def call_fn(
     call.greedy = bool(greedy)
     return call
 
+
+def continue_fn(model, tokenizer):
+    """J-6. go_on(prompt, written, max_new_tokens) -> the text the model adds to
+    its own unfinished reply `written`: same prompt, adapter off, greedy, thinking off."""
+    import torch
+
+    def go_on(prompt, written, max_new_tokens):
+        inputs = encode(tokenizer, prompt, _model_device(model), prefill=written)
+        pad_id = tokenizer.pad_token_id if getattr(tokenizer, "pad_token_id", None) is not None else tokenizer.eos_token_id
+        with torch.no_grad(), adapter_off(model):
+            out = model.generate(**inputs, max_new_tokens=max_new_tokens,
+                                 min_new_tokens=min(1, max_new_tokens),
+                                 do_sample=False, temperature=None,
+                                 top_p=None, top_k=None, eos_token_id=stop_ids(tokenizer),
+                                 pad_token_id=pad_id)
+        n_in = inputs["input_ids"].shape[1]
+        usage.tokens(n_in, len(out[0]) - n_in)
+        return tokenizer.decode(out[0][n_in:], skip_special_tokens=True)
+    return go_on
+
+
 # Qwen3's generation prompt with thinking off: an empty think block, then the
 # answer. Training and serving must both end the prompt exactly here.
 EMPTY_THINK_TAIL = "<|im_start|>assistant\n<think>\n\n</think>\n\n"

@@ -23,7 +23,7 @@ def fake(critique, ruling="accept"):
     def judge(prompt):
         judge.last = {"tokens": 9, "capped": False}
         return critique
-    judge.verdict_call = lambda prompt: ruling
+    judge.go_on = lambda prompt, written, n: ruling
     return judge
 
 
@@ -55,9 +55,68 @@ def test_a_critique_without_a_verdict_is_asked_again(tmp_path, ruling, verdict):
 
 
 def test_j6_missing_is_called_out(tmp_path, monkeypatch):
-    monkeypatch.setattr(Judge, "_ask_for_ruling", lambda *a, **k: "")
+    monkeypatch.setattr(Judge, "_finish_critique", lambda self, p, critique, capped: (None, critique, []))
     got, text = lines(rows_of(["sum-right", "sum-short"], "The first figure is", tmp_path, "cut"))
     assert got["J-6"] == "FAIL", text
+
+
+def test_a_ruling_that_differs_from_the_full_judge_is_called_out(tmp_path):
+    ids = ["sum-right", "root-right"]
+    full = rows_of(ids, "It follows.\nVERDICT: accept", tmp_path)
+    for ruling, result in (("accept", "PASS"), ("reject", "FAIL")):
+        for mode in ("cut", "no_line"):
+            got, text = lines(full + rows_of(ids, "It follows", tmp_path, mode, ruling))
+            assert got["J-6"] == result, text
+
+
+def test_the_no_line_judge_loses_only_its_verdict(monkeypatch):
+    from _helpers import install_fake_ml_modules
+    install_fake_ml_modules(monkeypatch)
+    import main
+    for sample in (
+        "It follows.\n\nVERDICT: accept",
+        "It follows.\n> VERDICT: accept",
+        "It follows.\n- **VERDICT**: accept",
+        "It follows.\n`VERDICT: accept`",
+        "It follows. VERDICT: accept",
+    ):
+        fn = fake(sample)
+        monkeypatch.setattr(main, "build_call_fns", lambda *a, _f=fn: (_f, None))
+        judge = desk.judge_for("no_line", None, None)
+        assert judge("x") == "It follows." and judge.last["capped"] is False and judge.go_on is fn.go_on
+    # fn.last = None must not crash no_line
+    def fn_none(p):
+        return "It follows.\nVERDICT: accept"
+    fn_none.last, fn_none.go_on = None, lambda p, w, n: " accept"
+    monkeypatch.setattr(main, "build_call_fns", lambda *a: (fn_none, None))
+    judge_none = desk.judge_for("no_line", None, None)
+    assert judge_none("x") == "It follows." and judge_none.last == {"capped": False}
+
+
+def test_unstripped_no_line_and_lost_near_miss_are_called_out(tmp_path, monkeypatch):
+    # If no_line fails to strip verdicts (asked_again=False), J-6 must FAIL even if cut passed.
+    full = rows_of(["sum-right"], "It follows.\nVERDICT: accept", tmp_path, "full")
+    cut_ok = rows_of(["sum-right"], "It follows", tmp_path, "cut", "accept")
+    no_line_bad = rows_of(["sum-right"], "It follows.\nVERDICT: accept", tmp_path, "no_line")
+    got, text = lines(full + cut_ok + no_line_bad)
+    assert got["J-6"] == "FAIL" and "did not strip" in text, text
+
+    # A caught near-miss that loses its correction must also fail J-8.
+    nm_crit = "The OUTPUT claims 2,000 x 0.51 = 1,025, which is slightly off. The true total is 2,000 x 0.51 = 1,020.\nVERDICT: reject"
+    got_ok, text_ok = lines(rows_of(["near-miss", "ln-right"], nm_crit, tmp_path, "think"))
+    assert got_ok["J-8"] == "PASS", text_ok
+    monkeypatch.setattr(Orchestrator, "_checked_correction", lambda *a: "")
+    got_bad, text_bad = lines(rows_of(["near-miss", "ln-right"], nm_crit, tmp_path, "think"))
+    assert got_bad["J-8"] == "FAIL", text_bad
+
+
+def test_a_correction_that_is_lost_is_called_out(tmp_path, monkeypatch):
+    says = "The OUTPUT adds the five weekly orders of boxes and claims that the total comes to 1,400, which is not what they add up to.\nVERDICT: reject"
+    got, text = lines(rows_of(["false-sum", "ln-right"], says, tmp_path))
+    assert got["J-8"] == "PASS", text
+    monkeypatch.setattr(Orchestrator, "_checked_correction", lambda *a: "")
+    got, text = lines(rows_of(["false-sum", "ln-right"], says, tmp_path))
+    assert got["J-8"] == "FAIL", text
 
 
 def test_j8_missing_is_called_out(tmp_path, monkeypatch):

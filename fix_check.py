@@ -36,7 +36,7 @@ class _Kept:
         self._prompts.append(str(prompt))
         return self._fn(prompt)
 
-    def __getattr__(self, name):      # .last, .verdict_call
+    def __getattr__(self, name):      # .last, .go_on, .greedy
         return getattr(self._fn, name)
 
 

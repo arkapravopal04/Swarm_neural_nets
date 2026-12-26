@@ -45,10 +45,10 @@ def run(*replies, verdict_replies=None):
         asked.append(prompt)
         return replies[min(len(asked), len(replies)) - 1]
     if verdict_replies is not None:
-        def verdict_call(prompt):
-            short.append(prompt)
+        def go_on(prompt, written, max_new_tokens):
+            short.append(prompt + written)
             return verdict_replies
-        model.verdict_call = verdict_call
+        model.go_on = go_on
     memory = Memory()
     orch = Orchestrator(ColonyState(initial_budget=1000, goal_embedding=None), TaskGraph(), Messenger(),
                         judge=Judge(llm_call_fn=model), memory_store=memory)
@@ -116,19 +116,87 @@ def test_a_real_reject_still_teaches():
 
 
 @pytest.mark.parametrize("think", ["0", "1"])
-def test_the_real_model_wiring_has_a_short_verdict_call(monkeypatch, think):
+def test_the_real_model_wiring_can_go_on(monkeypatch, think):
     monkeypatch.setenv("HIVE_JUDGE_THINK", think)
     install_fake_ml_modules(monkeypatch)
     import main
-    made = []
+    monkeypatch.setattr(serving, "call_fn", lambda *a, **k: lambda prompt: k)
+    monkeypatch.setattr(serving, "continue_fn", lambda model, tokeniser: "go on")
+    assert main.build_call_fns(None, None)[0].go_on == "go on"
 
-    def call_fn(model, tokeniser, **k):
-        made.append(k)
-        return lambda prompt: k
-    monkeypatch.setattr(serving, "call_fn", call_fn)
-    judge_fn, _ = main.build_call_fns(None, None)
-    how = judge_fn.verdict_call("x")
-    assert how["greedy"] and not how.get("thinking") and how["max_new_tokens"] <= 10
+
+def judged(first, capped, *more):
+    """deep_critique on a judge that writes `first`, then `more` when it goes on."""
+    asked, more = [], list(more)
+
+    def model(prompt):
+        asked.append((prompt, None, None))
+        model.last = {"tokens": 40, "capped": capped}
+        return first
+
+    def go_on(prompt, written, n):
+        asked.append((prompt, written, n))
+        return more.pop(0)
+    model.go_on = go_on
+    return Judge(llm_call_fn=model).deep_critique(GOOD, TASK), asked
+
+
+def test_a_cut_critique_is_finished_not_started_again():
+    got, asked = judged(CUT_OFF, True, " 17.\n\nVERDICT: reject")
+    prompt, written, _ = asked[1]
+    assert len(asked) == 2 and prompt + "REASONING:" == asked[0][0]    # the same prompt it was given
+    assert written == "REASONING:" + CUT_OFF                           # and its own words so far
+    assert got["verdict"] == "reject" and got["critique"].endswith("correctly states 17.\n\nVERDICT: reject")
+    assert got["added"] == [" 17.\n\nVERDICT: reject"]
+
+
+def test_only_the_verdict_is_asked_for_when_the_critique_is_whole():
+    got, asked = judged(" 85 / 5 = 17. Right.", False, " accept")
+    assert asked[1][1] == "REASONING: 85 / 5 = 17. Right.\n\nVERDICT:" and asked[1][2] <= 10
+    assert got["verdict"] == "accept" and len(asked) == 2
+
+
+def test_a_judge_that_rambles_on_is_unknown_and_what_it_said_is_kept():
+    import usage
+    u = usage.start_run()
+    got, asked = judged(CUT_OFF, True, " and on and on", " The output is")
+    assert got["verdict"] == "unknown" and len(asked) == 3
+    assert got["added"] == [" and on and on", " The output is"]
+    assert u.summary()["judge"]["calls"] == 3
+    for dangling in (" Right.\n**VERDICT:**", " Right.\n### VERDICT:", " Right.\n> VERDICT:", " Right.\n- **VERDICT**:"):
+        got, asked = judged(dangling, False, " accept")
+        assert asked[1][1] == "REASONING: Right.\n\nVERDICT:" and got["verdict"] == "accept"
+        assert got["critique"].endswith("\n\nVERDICT: accept")
+
+
+@pytest.mark.parametrize("bare", ["VERDICT:", "**VERDICT:**", "### VERDICT:", "REASONING: **VERDICT:**"])
+def test_bare_dangling_verdict_is_treated_as_empty_not_accepted_blindly(bare, tmp_path):
+    """A reply containing only a bare VERDICT: header has zero reasoning and must
+    never go to go_on for a blind one-word accept (nor vanish from read_logs)."""
+    calls = []
+
+    def greedy_model(prompt):
+        calls.append(("call", prompt))
+        greedy_model.last = {"tokens": 3, "capped": False}
+        return bare
+
+    greedy_model.greedy = True
+    greedy_model.go_on = lambda p, w, n: calls.append(("go_on", w)) or " accept"
+    res = Judge(llm_call_fn=greedy_model).deep_critique(GOOD, TASK)
+    assert res["verdict"] == "unknown" and all(k == "call" for k, _ in calls)
+
+    # Non-greedy retries the full critique from scratch instead of asking go_on.
+    orch, _, _, asked, short = run(bare, " 85 / 5 = 17.\nVERDICT: accept", verdict_replies=" accept")
+    assert len(asked) == 2 and short == []
+    assert orch.task_graph.tasks["t1"].status == 2
+
+
+def test_malformed_verdict_header_still_keeps_reasoning_prefix_for_read_logs(tmp_path):
+    got, _ = judged("VERDICT: maybe", False, " accept")
+    assert got["verdict"] == "accept" and got["reasoning"].startswith("REASONING:")
+    p = tmp_path / "m.log"
+    p.write_text(f'SUBTASK COMPLETE: agent_a1/t1 -- "{TASK}" -- verdict=promote ({got["reasoning"]})\n', encoding="utf-8")
+    assert [r["verdict"] for r in read_logs.read_item_log(p)] == ["accept"]
 
 
 def test_no_verdict_does_not_spend_task_attempts_or_call_partial_rejected():

@@ -296,3 +296,32 @@ def test_decide_v2_vs_legacy_fake_tok(monkeypatch):
     action2, payload2 = agent2.decide()
     assert (action2, payload2) == ("REPORT", "42")
     assert model2.calls[0]["ids"] == ftok(prompt2)["input_ids"]
+
+
+def test_serving_continue_fn_prefill_min_tokens_and_usage(v2):
+    import usage
+    ftok = _FakeChatTokenizer()
+    model = FakeModel(ftok, " accept<|im_end|>")
+    go_on = serving.continue_fn(model, ftok)
+    u = usage.start_run()
+    with usage.call("judge"):
+        added = go_on("Critique.\n", "REASONING: Looks right.\n\nVERDICT:", 8)
+    rec = model.calls[0]
+    assert rec["off"] is True and rec["do_sample"] is False
+    assert rec["max_new_tokens"] == 8 and rec["min_new_tokens"] == 1
+    assert rec["eos_token_id"] == serving.stop_ids(ftok)
+    assert rec["ids"] == serving.render(ftok, "Critique.\n", prefill="REASONING: Looks right.\n\nVERDICT:")
+    # Leading space must NOT be stripped (needed to join cleanly with mid-sentence/word cuts)
+    assert added == " accept"
+    assert u.summary()["judge"]["tokens_in"] == len(rec["ids"])
+    assert u.summary()["judge"]["tokens_out"] > 0
+
+
+@needs_tok
+def test_serving_continue_fn_matches_qwen3_prefix_tokens(tok, v2):
+    prompt = "Check 1,600 x 1.1 = 1,616.\n"
+    full = "REASONING: The correct result of 1,600 x 1.1 is 1,760.\n\nVERDICT: reject"
+    cut = "REASONING: The correct result of 1,600 x 1.1 is 1,76"
+    ids_cut = serving.render(tok, prompt, prefill=cut)
+    ids_full = serving.render(tok, prompt, prefill=full)
+    assert ids_full[:len(ids_cut)] == ids_cut

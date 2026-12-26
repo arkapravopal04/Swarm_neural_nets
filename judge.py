@@ -179,6 +179,10 @@ class Judge:
     _VERDICT_LINE_RE = re.compile(
         r"^[\s*#>\-_`]*verdict[*_`]*\s*:", re.IGNORECASE
     )
+    _RULING_LINE_RE = re.compile(
+        r"^[\s*#>\-_`]*verdict[*_`]*\s*:[\s*'\"_`\[\(*]*(?:accept(?:ed)?|reject(?:ed)?)\b",
+        re.IGNORECASE,
+    )
     _INVENTED_CONTINUATION_RE = re.compile(
         r"^[\s*#>\-_`]*(?:example(?:\s*\d+)?[*_`]*\s*:|verdict[*_`]*\s*:)", re.IGNORECASE
     )
@@ -203,11 +207,7 @@ class Judge:
         lines = text.splitlines()
         if not lines:
             return text
-        saw_ruling = bool(re.match(
-            r"^[\s*#>\-_`]*verdict[*_`]*\s*:[\s*'\"_`\[\(*]*(?:accept(?:ed)?|reject(?:ed)?)\b",
-            lines[0],
-            re.IGNORECASE,
-        ))
+        saw_ruling = bool(cls._RULING_LINE_RE.match(lines[0]))
         for i, line in enumerate(lines[1:], start=1):
             if cls._INVENTED_CONTINUATION_RE.match(line):
                 if not saw_ruling:
@@ -418,7 +418,7 @@ class Judge:
                 raw_completion,
                 flags=re.IGNORECASE,
             )
-            if cls._VERDICT_LINE_RE.match(cleaned_completion):
+            if cls._RULING_LINE_RE.match(cleaned_completion):
                 assembled = cleaned_completion
             else:
                 assembled = f"{cls.REASONING_PREFILL} {cleaned_completion}".rstrip()
@@ -480,11 +480,48 @@ class Judge:
         r"^[\s*_`'\"#>\[(-]*(?:verdict[\s*_`]*:)?[\s*_`'\"\[(]*(accept|reject)(?:ed)?\b(?!\s*(?:or\b|/))",
         re.IGNORECASE,
     )
+    # A trailing dangling verdict header with no ruling after it ("VERDICT:", "**VERDICT:**", "### VERDICT:", "> VERDICT:", "- **VERDICT**:").
+    _DANGLING_VERDICT_RE = re.compile(
+        r"(?:(?:\n|^)[\s*#>\-_`]*|[\s*_`]+)\bverdict[\s*_`]*:[\s*_`]*$",
+        re.IGNORECASE,
+    )
+
+    FINISH_TOKENS = 300     # for the rest of a critique that ran out of tokens
+    RULING_TOKENS = 8
+
+    def _finish_critique(self, prompt, critique, capped):
+        """J-6. The judge goes on with its own critique: same prompt, its text so
+        far, then the rest of it if it ran out of tokens, then the verdict line.
+        A new prompt asking for one word does not work: the real model gave no
+        ruling to it 15 times of 17. Returns (verdict or None, critique,
+        [what it added])."""
+        if prompt.endswith(self.REASONING_PREFILL):
+            prompt = prompt[:-len(self.REASONING_PREFILL)]
+        added = []
+        if capped:
+            with usage.call("judge"):
+                added.append(str(self.llm_call_fn.go_on(prompt, critique, self.FINISH_TOKENS) or ""))
+            verdict, critique = self._read_critique(critique + added[-1], True)
+            if verdict:
+                return verdict, critique, added
+        # "VERDICT:" left dangling at the end is written again, once
+        critique = self._DANGLING_VERDICT_RE.sub("", critique).rstrip()
+        body = (critique[len(self.REASONING_PREFILL):].strip()
+                if critique.startswith(self.REASONING_PREFILL) else critique.strip())
+        if not body:
+            return None, critique, added
+        with usage.call("judge"):
+            added.append(str(self.llm_call_fn.go_on(
+                prompt, f"{critique}\n\n{self.VERDICT_PREFILL}", self.RULING_TOKENS) or ""))
+        match = self._RULING_REPLY_RE.match(added[-1])
+        ruling = match.group(1).lower() if match else None
+        if ruling:
+            critique = f"{critique}\n\n{self.VERDICT_PREFILL} {ruling}"
+        return ruling, critique, added
 
     def _ask_for_ruling(self, safe_output, subtask_spec, critique_text):
-        """J-6. One short call for the ruling an unfinished critique left out.
-        Uses llm_call_fn.verdict_call (greedy, thinking off, a few tokens) when
-        main.build_call_fns attached one. Returns "accept", "reject" or None."""
+        """J-6. One short call for the ruling an unfinished critique left out,
+        for a model with no go_on (legacy serving). Returns "accept", "reject" or None."""
         prompt = (
             "You are the judge for an AI agent colony. You wrote the critique below but "
             "stopped before giving the verdict.\n\n"
@@ -494,9 +531,8 @@ class Judge:
             "Give the verdict this critique supports. If it found an error, the verdict is "
             "reject. Write one word, accept or reject, and nothing else.\n"
             + self.VERDICT_PREFILL)
-        ask = getattr(self.llm_call_fn, "verdict_call", None) or self.llm_call_fn
         with usage.call("judge"):
-            reply = str(ask(prompt) or "")
+            reply = str(self.llm_call_fn(prompt) or "")
         if "</think>" in reply:
             reply = reply.rsplit("</think>", 1)[1]
         match = self._RULING_REPLY_RE.match(reply)
@@ -521,7 +557,8 @@ class Judge:
             - is the output actually on-topic relative to the subtask?
 
         Returns {"verdict": "accept" | "reject" | "unknown", "reasoning": str,
-        "critique": the uncut text, "asked_again": bool, "capped", "tokens"}.
+        "critique": the uncut text, "asked_again": bool, "added": what the judge
+        wrote when asked again, "capped", "tokens"}.
         "unknown" (J-6): the model gave no ruling, even when asked once more.
         capped/tokens describe the first call; None if the call fn does not say.
         """
@@ -646,10 +683,13 @@ class Judge:
         # J-6: a critique with no ruling (cut off before its last line) used to
         # come back as "reject", and nothing said so. Ask once more; if there is
         # still no ruling the verdict is "unknown", never an accept.
-        asked_again = verdict is None
+        asked_again, added = verdict is None, []
         if asked_again:
             critique_text = response[len(prefill):].strip() if response.startswith(prefill) else response.strip()
-            if critique_text:
+            critique_text = self._DANGLING_VERDICT_RE.sub("", critique_text).strip()
+            if critique_text and v2 and getattr(self.llm_call_fn, "go_on", None):
+                verdict, response, added = self._finish_critique(prompt, response, spent.get("capped"))
+            elif critique_text:
                 verdict = self._ask_for_ruling(safe_output, subtask_spec, _esc_fence(critique_text))
             elif not getattr(self.llm_call_fn, "greedy", False):
                 # nothing written at all: a bare one-word ruling would rest on no check;
@@ -693,7 +733,7 @@ class Judge:
         response = _dedupe_and_cap(response)
 
         return {"verdict": verdict or "unknown", "reasoning": response,
-                "critique": full_critique, "asked_again": asked_again,
+                "critique": full_critique, "asked_again": asked_again, "added": added,
                 "capped": spent.get("capped"), "tokens": spent.get("tokens")}
 
     # ------------------------------------------------------------------

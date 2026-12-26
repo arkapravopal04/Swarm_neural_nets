@@ -4943,7 +4943,7 @@ class Orchestrator:
                     self.colony.record_verdict("tier3_asked_again")
                 # One line, uncut: the shown reason is capped and can lose the ruling.
                 print(f"  [judge-full] {agent_id}/{task_id}: " + json.dumps(
-                    {k: c.get(k) for k in ("verdict", "asked_again", "capped", "tokens", "critique")},
+                    {k: c.get(k) for k in ("verdict", "asked_again", "added", "capped", "tokens", "critique")},
                     ensure_ascii=False))
 
             if literal_note and verdict.get("tier") == 3:   # PATCH 81: the critique saw it
@@ -5184,6 +5184,10 @@ class Orchestrator:
                 self.task_had_rejection.add(task_id)
             print(f"Judge EXECUTE on {agent_id}/{task_id}: {verdict['reason']}")
 
+            # Compute code-verified correction before PATCH 74 drops sentences that
+            # happen to mention an unverified intermediate step in the same sentence.
+            correction = self._checked_correction(verdict, result) if agent_node is not None else ""
+
             # PATCH 74. The respawn hint and the ghost lesson get the reason
             # without the critique's own equations that the REPORT does not
             # bear out (run 23: "900*45=40,500" spread into the final
@@ -5204,13 +5208,8 @@ class Orchestrator:
                 # reasoning -- so the model did not act on it as a verdict, it
                 # continued it as thought. One clause, prefixed as a verdict,
                 # cannot be read that way.
-                critique_text = _dedupe_repeated_sentences(str(verdict.get("reason", "")))
-                critique_text = first_clause(critique_text, max_chars=120)
-                agent_node.fail_reason = (
-                    f"REJECTED BY REVIEW -- {critique_text}"
-                    if critique_text else
-                    "REJECTED BY REVIEW -- output did not satisfy the subtask."
-                )
+                agent_node.fail_reason = self._format_reject_fail_reason(
+                    verdict.get("reason", ""), correction)
 
             role = getattr(agent_node, "role", "worker") if agent_node else "worker"
             parent_id = getattr(agent_node, "parent_id", None) if agent_node else None
@@ -5515,6 +5514,107 @@ class Orchestrator:
         if any(self._PER_PERSON_RATE_RE.search(labels.get(v, "")) for v in operands):
             return False
         return not any(set(operands) & set(c[2]) and self._claim_right(c) is not None for c in report_claims)
+
+    @staticmethod
+    def _format_reject_fail_reason(reason, correction=""):
+        """Build agent_node.fail_reason for a tier-3 reject so `Checked by code:`
+        never gets silently dropped by Agent.GHOST_REASON_MAX_CHARS (300)."""
+        budget = Agent.GHOST_REASON_MAX_CHARS
+        raw = _dedupe_repeated_sentences(str(reason or ""))
+        critique_text = first_clause(raw, max_chars=120)
+        head = "REJECTED BY REVIEW -- "
+        base = (
+            f"{head}{critique_text}"
+            if critique_text else
+            "REJECTED BY REVIEW -- output did not satisfy the subtask."
+        )
+        corr = " ".join(str(correction or "").split()).rstrip(".")
+        if not corr:
+            return base
+        suffix = f"Checked by code: {corr}."
+
+        def _join(prefix_text):
+            p = prefix_text.rstrip(". ")
+            sep = " " if p.endswith(("!", "?")) else ". "
+            return f"{p}{sep}{suffix}"
+
+        full = _join(base)
+        if len(full) <= budget:
+            return full
+        room = budget - len(head) - 2 - len(suffix)
+        if room >= 20 and raw:
+            short = first_clause(raw, max_chars=room).rstrip(". ")
+            if len(short) > room:
+                short = short[:room].rsplit(" ", 1)[0].rstrip(",;:-. ") or short[:room].rstrip(". ")
+            if short:
+                full = _join(f"{head}{short}")
+                if len(full) <= budget:
+                    return full
+        short_full = f"{head}{suffix}"
+        if len(short_full) <= budget:
+            return short_full
+        # Extremely long equation: drop the repeated wrong LHS before dropping the true value.
+        if ", but " in corr:
+            tail = corr.split(", but ", 1)[1]
+            cand = f"{head}Checked by code: {tail}."
+            if len(cand) <= budget:
+                return cand
+            corr = tail
+        if " = " in corr:
+            rhs = corr.rsplit(" = ", 1)[1]
+            keep = f" = {rhs}."
+            lhs_room = budget - len(head) - len("Checked by code: ") - len("...") - len(keep)
+            if lhs_room > 0:
+                lhs = corr.rsplit(" = ", 1)[0][:lhs_room].rstrip()
+                return f"{head}Checked by code: {lhs}...{keep}"
+            return f"{head}Checked by code: result is {rhs}."[:budget]
+        return short_full[:budget - 3].rstrip() + "..."
+
+    @classmethod
+    def _redoes_claim(cls, report_claim, judge_claim):
+        """True when judge_claim evaluates the same expression (operand multiset,
+        percent mode, and computed value) as report_claim."""
+        if sorted(report_claim[2]) != sorted(judge_claim[2]) or bool(report_claim[4]) != bool(judge_claim[4]):
+            return False
+        rv = cls._percent_values(report_claim[0], report_claim[3], report_claim[2], report_claim[4])
+        jv = cls._percent_values(judge_claim[0], judge_claim[3], judge_claim[2], judge_claim[4])
+        return any(abs(a - b) <= 1e-9 * max(1.0, abs(a), abs(b)) for a in rv for b in jv)
+
+    @classmethod
+    def _is_whole_rounding(cls, claim):
+        """True when a non-integer calculation was rounded to a whole number
+        within < 1 (e.g. '1,760 / 600 = 3 vans') -- a rounding choice, not a sum error."""
+        lhs, claimed, operands, values, percent = claim
+        if claimed.places != 0:
+            return False
+        return any(
+            not float(v).is_integer() and abs(claimed - v) < 1
+            for v in cls._percent_values(lhs, values, operands, percent)
+        )
+
+    def _checked_correction(self, verdict, report):
+        """J-8. The right figure for a rejected REPORT, or "". The one clause the
+        next agent gets usually stops before it ("...claims the sum is 1,400").
+        Only what code computed: a false equation of the REPORT, else the judge's
+        own equation if it redoes a non-right, non-whole-rounded sum of the REPORT
+        and _judge_equation_holds. A true step of a wrong argument ("90 - 30 = 60")
+        must not look vouched for."""
+        if verdict.get("tier") != 3 or not (self.spec or {}).get("supplies_data"):
+            return ""
+        note = self._false_equation_note(str(report))
+        if note:
+            return note.replace("the OUTPUT", "the REPORT")
+        stated = set(figure_values(str(report or "")))
+        report_claims = self._arith_claims(report)
+        for claim in self._arith_claims(verdict.get("reason")):
+            matched = [c for c in report_claims if self._redoes_claim(c, claim)]
+            if not matched:
+                continue
+            if any(self._claim_right(c) is not None or self._is_whole_rounding(c) for c in matched):
+                continue
+            if claim[1] not in stated and self._judge_equation_holds(claim, stated, matched):
+                return f"{claim[0]} = {self._show_value(claim[1])}" + ("%" if claim[4] else "")
+        return ""
 
     def _drop_unverified_judge_equations(self, reason, report):
         """PATCH 74. (reason without its unverified equations, number dropped).

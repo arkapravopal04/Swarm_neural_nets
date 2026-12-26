@@ -5,7 +5,8 @@ A colony run seldom reaches them, so fix_check_kaggle.ipynb also hands the real
 judge a few made-up REPORTs, each through the real Orchestrator.handle_completion:
     full      the judge as the notebook runs it
     no_note   the false sums again, without the note that they are false (J-9)
-    cut       a judge stopped after CUT_TOKENS, so it must be asked again (J-6)
+    cut       a judge stopped after CUT_TOKENS, so it must go on with its critique (J-6)
+    no_line   the full critique with its verdict line taken off, so only that is asked for (J-6)
     think     the thinking judge of the g6 runs, which goes silent on its own
 The colonies here have no model of their own, so they leave nothing on the GPU.
 Everything a verdict rests on is saved to <out>/desk_<mode>.jsonl.
@@ -54,7 +55,7 @@ CASES = [
      "The town needs 1,600 x 1.1 = 1,616 doses.", False, "1600*1.1"),
     ("false-price", "false", _TINS, "One tin costs 84,000 / 1,800 = 56.67 rupees.", False, "84000/1800"),
 ]
-MODES = ("full", "no_note", "cut", "think")
+MODES = ("full", "no_note", "cut", "no_line", "think")
 
 
 def states(text, value):
@@ -223,8 +224,19 @@ def judge_for(mode, model, tokeniser):
     if mode == "cut":
         short = serving.call_fn(model, tokeniser, greedy=True, prefill=Judge.REASONING_PREFILL,
                                 max_new_tokens=CUT_TOKENS)
-        short.verdict_call = fn.verdict_call
+        short.go_on = fn.go_on
         return short
+    if mode == "no_line":
+        def silent(prompt):
+            raw = fn(prompt)
+            parts = re.split(r"(?:^|\n)[\s*#>\-_`]*verdict[*_`]*\s*:", raw, maxsplit=1, flags=re.I)
+            if len(parts) == 1:
+                parts = re.split(r"[\s*_`]*\bverdict[*_`]*\s*:", raw, maxsplit=1, flags=re.I)
+            text = parts[0]
+            silent.last = {**(getattr(fn, "last", None) or {}), "capped": False}
+            return text
+        silent.go_on, silent.greedy = fn.go_on, getattr(fn, "greedy", True)
+        return silent
     return fn
 
 
@@ -242,7 +254,7 @@ def run_case(case, mode, judge_fn):
         out = judge_fn(prompt)
         ask.last = getattr(judge_fn, "last", None)
         return out
-    ask.verdict_call = getattr(judge_fn, "verdict_call", None)
+    ask.go_on = getattr(judge_fn, "go_on", None)
     ask.greedy = getattr(judge_fn, "greedy", False)
     judge = Judge(llm_call_fn=ask)
     decide = judge.decide
@@ -267,12 +279,18 @@ def run_case(case, mode, judge_fn):
         orch.handle_completion(event)
     v = seen[0]
     after = next((a for a in orch.colony.agents.values() if a.agent_id != "agent_a1" and a.task_id == "t1"), None)
+    next_told = None
+    if after is not None:
+        from agent_node import Agent
+        stub = Agent.__new__(Agent)
+        stub.node = after
+        next_told = stub._ghost_context_str()
     critiques = v.get("critiques") or []
     return {"id": name, "kind": kind, "mode": mode, "right": right, "report": said,
             "verdict": "unknown" if v.get("no_verdict") else "accept" if v["verdict"] == "promote" else "reject",
             "accepted": orch.task_graph.tasks["t1"].status == 2,
             "critiques": critiques, "recheck_note": (v.get("arith_recheck") or {}).get("note"),
-            "lessons": memory.lessons, "next_agent_told": str(after.ghost_context) if after is not None else None,
+            "lessons": memory.lessons, "next_agent_told": next_told,
             "counts": dict(orch.colony.verdict_counts), "prompts": prompts}
 
 
@@ -343,12 +361,19 @@ def report(rows):
                      or "NOT REVIEWED" not in str(r["next_agent_told"])]
     answered = len(asked) - len(unknown)
     full = {r["id"]: r["verdict"] for r in ok if r["mode"] == "full"}
-    same = [r for r in asked if r["mode"] == "cut" and r["verdict"] == full.get(r["id"]) != "unknown"]
-    cut = [r for r in asked if r["mode"] == "cut"]
-    put("J-6", handled_badly or slipped or (asked and answered * 2 < len(asked)), asked,
+    agreed = {}
+    for mode in ("cut", "no_line"):
+        pairs = [(r["verdict"], full[r["id"]]) for r in asked if r["mode"] == mode and r["id"] in full]
+        agreed[mode] = (sum(a == b != "unknown" for a, b in pairs), len(pairs))
+    no_line_missed = [r["id"] for r in ok if r["mode"] == "no_line" and r not in asked]
+    # Asking again must give a ruling 9 times of 10, and the one the judge gives when nothing stops it.
+    put("J-6", handled_badly or slipped or no_line_missed or answered < 0.9 * len(asked)
+        or any(n < 0.8 * of for n, of in agreed.values()), asked,
         f"{len(asked)} critiques ended without a verdict, {answered} ruled when asked again, {len(unknown)} stayed unknown "
         f"({len(handled_badly)} of them handled as a no or a yes); {len(slipped)} slipped through; "
-        f"the cut judge agreed with the full one {len(same)}/{len(cut)}")
+        f"same ruling as the full judge: {agreed['cut'][0]}/{agreed['cut'][1]} when cut off, "
+        f"{agreed['no_line'][0]}/{agreed['no_line'][1]} without its last line"
+        + (f"; {len(no_line_missed)} no_line did not strip" if no_line_missed else ""))
 
     hard, wrong_notes = found["hard"], found["misread"]
     # The judge wrote the true answer when it said no: did the next agent get it?
@@ -356,8 +381,12 @@ def report(rows):
     fixed = [r for r in ok if r["kind"] not in ("hard", "rate") and not r["right"] and r["critiques"]
              and r["verdict"] == "reject" and states(r["critiques"][-1]["critique"], truth[r["id"]])]
     passed_on = [r for r in fixed if states(r["next_agent_told"], truth[r["id"]])]
-    put("J-8", wrong_notes, hard, f"{hard} texts with ln, roots, powers or fractions; {len(wrong_notes)} misread as false; "
-        f"{len(passed_on)} of {len(fixed)} checkable corrections reached the next agent"
+    # A sum code knows is false (or a caught near-miss the judge put right) must reach the next agent put right.
+    lost = [r["id"] for r in ok
+            if ((r["kind"] == "false" and r["mode"] != "no_note") or (r["kind"] == "near" and r in fixed))
+            and r["verdict"] == "reject" and not states(r["next_agent_told"], truth[r["id"]])]
+    put("J-8", wrong_notes or lost, hard, f"{hard} texts with ln, roots, powers or fractions; {len(wrong_notes)} misread as false; "
+        f"{len(passed_on)} of {len(fixed)} checkable corrections reached the next agent, {len(lost)} checkable errors went on uncorrected"
         + (f": {wrong_notes[:3]}" if wrong_notes else ""))
 
     told = [r for r in found["told"] if r["mode"] != "no_note"]
