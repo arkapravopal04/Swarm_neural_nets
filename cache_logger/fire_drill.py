@@ -861,7 +861,18 @@ for p in (REPO_DIR, os.path.join(REPO_DIR, 'cache_logger')):
         sys.path.insert(0, p)
 print('synced to:', run(['git', '-C', REPO_DIR, 'log', '-1', '--format=%h %s']).stdout.strip())
 assert 'def before_after' in open('cache_logger/fire_drill.py', encoding='utf-8').read(), 'commit and push first'"""),
-    ("code", "!pip -q install transformers==5.22.2 peft==0.21.3 accelerate==1.15.0 sentence-transformers faiss-cpu sympy"),
+    ("code", """!pip -q install transformers==5.22.2 peft==0.21.3 accelerate==1.15.0 sentence-transformers faiss-cpu sympy
+# Python keeps a library it has already loaded, so a session that loaded the old one would mix the two.
+import sys
+from importlib.metadata import version
+for _name, _want in (('transformers', '5.22.2'), ('peft', '0.21.3'), ('accelerate', '1.15.0')):
+    assert version(_name) == _want, f'{_name} is {version(_name)}, not {_want}: the install failed (is Internet on?)'
+    _loaded = getattr(sys.modules.get(_name), '__version__', _want)
+    assert _loaded == _want, f'this session had already loaded {_name} {_loaded}: Run > Restart session, then Run All'
+_dynamo = sys.modules.get('torch._dynamo')
+assert hasattr(_dynamo, 'decorators') or not any(m.startswith('torch._dynamo.') for m in sys.modules), \\
+    'an earlier import stopped half-way: Run > Restart session, then Run All'
+print('libraries ok')"""),
     ("code", """import json
 CASES = json.loads(r'''__CASES__''')
 OUT = '/kaggle/working/fire_drill'
@@ -875,11 +886,6 @@ ADAPTER_DIR_NAME = 'v2.1-lora-full-lr0.0002-s0/best'
 hits = sorted(h for h in glob.glob(f'/kaggle/input/**/{ADAPTER_DIR_NAME}/adapter_model.safetensors', recursive=True)
               if '/adapters_pack/' not in h)
 assert hits, f'attach the adapter-v2 dataset (needs {ADAPTER_DIR_NAME})'
-try:
-    import peft.tuners.lora.torchao as _lora_torchao
-    _lora_torchao.is_torchao_available = lambda: False  # Kaggle's torchao is too old for this peft; not used here
-except (ImportError, AttributeError):
-    pass
 import main, judge_desk, fire_drill, fix_check
 
 model, tokeniser = main.load_model(os.path.dirname(hits[0]))   # loaded as the hive loads it; the judge turns it off
