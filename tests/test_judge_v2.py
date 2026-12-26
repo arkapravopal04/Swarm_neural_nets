@@ -93,11 +93,12 @@ def _prompt_with_built_on():
 
 
 def test_v2_critique_sees_what_the_output_builds_on(v2):
-    assert "RESULTS THIS OUTPUT BUILDS ON" in _prompt_with_built_on()
+    prompt = _prompt_with_built_on()
+    assert "EARLIER RESULTS THE OUTPUT USES" in prompt and "Count the badges: 246 badges." in prompt
 
 
 def test_legacy_critique_ignores_built_on(legacy):
-    assert "RESULTS THIS OUTPUT BUILDS ON" not in _prompt_with_built_on()
+    assert "Count the badges" not in _prompt_with_built_on()
 
 
 def _prompt_with_code():

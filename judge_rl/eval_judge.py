@@ -1,6 +1,9 @@
 """Honest evaluation of a trained Judge LoRA (or base Qwen3-4B) on the untouched
 54-case fire drill (cache_logger/drill/drill_cases.jsonl).
 
+This is NOT the live judge: its prompt has no project goal and its token budget differs
+(J-3). For the judge the hive runs, use the notebook of cache_logger/fire_drill.py.
+
 Writes results in the exact JSONL schema scored by:
     python cache_logger/fire_drill.py score <out.jsonl>
 

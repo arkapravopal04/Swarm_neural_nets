@@ -60,6 +60,7 @@ from text_utils import (
     normalize_identifier,
     normalize_words,
     trim_to_sentences,
+    complaint_clause,
     first_clause,
     degeneracy_cut,
     drop_incomplete_tail,
@@ -91,7 +92,7 @@ from text_utils import (
 # not constructed here. Imported so a run that produced nothing usable says so
 # in the same words whichever guard caught it.
 from synthesizer import Synthesizer, keep_root_answer
-from judge import typed_literal_note
+from judge import _code_without_comments_or_asserts, typed_literal_note
 import ghost_extractor
 
 # Software-framing interventions, all on by default (see Orchestrator.__init__).
@@ -1707,14 +1708,65 @@ class Orchestrator:
                 out.append(t)
         return out
 
-    def _built_on_results(self, task_id, excerpt=600):
+    def _built_on_results(self, task_id, excerpt=600, output=None):
         """The accepted results a task builds on -- its dependencies, its
-        own children, and borrowed reused tasks."""
+        own children, and borrowed reused tasks. J-4: given the `output`, not
+        the one it only repeats: seeing its own claim a second time, the judge
+        took it for proof."""
         out = []
         for t in self._supporting_completed_tasks(task_id):
+            if output is not None and self._only_repeats(output, t.result):
+                continue
             text = " ".join(str(t.result).split())
             out.append(f"{t.description}: {text[:excerpt]}{'...' if len(text) > excerpt else ''}")
         return out
+
+    _REPEAT_STOP_WORDS = frozenset({"answer", "the", "is", "an"})
+    _REPEAT_NEG_RE = re.compile(
+        r"\b(?:not|no|never|none|neither|cannot|without)\b|\b\w+n['’]t\b",
+        re.IGNORECASE,
+    )
+
+    @classmethod
+    def _repeat_tokens(cls, text):
+        raw = str(text or "")
+        # Drop English indefinite article lowercase "a" before a word, but keep
+        # choice letter "A" (or a trailing bare "a" as in "ANSWER: a").
+        cleaned = re.sub(r"\ba(?=\s+[a-z])", " ", raw)
+        return set(re.findall(r"\w+", cleaned.lower())) - cls._REPEAT_STOP_WORDS
+
+    def _only_repeats(self, output, earlier):
+        """J-4. True when `output` claims nothing `earlier` does not: every figure
+        the request does not give is there or, without such figures, nearly every word."""
+        given = set(figure_values((self.spec or {}).get("raw_text") or ""))
+        own = set(figure_values(str(output))) - given
+        if own:
+            return own <= set(figure_values(str(earlier)))
+        out_s, ear_s = str(output or ""), str(earlier or "")
+        if bool(self._REPEAT_NEG_RE.search(out_s)) != bool(self._REPEAT_NEG_RE.search(ear_s)):
+            return False
+        words, before = self._repeat_tokens(out_s), self._repeat_tokens(ear_s)
+        return bool(words) and len(words & before) >= 0.8 * len(words)
+
+    def _self_proved_figures(self, result, task_id):
+        """J-4. Figures given in the request/task or proven directly from them by
+        the REPORT's own verified arithmetic equations (including multi-op steps)."""
+        req = (self.spec or {}).get("raw_text") or ""
+        task = self.task_graph.tasks.get(task_id)
+        proved = set(figure_values(req)) | set(figure_values(str(getattr(task, "description", "") or "")))
+        claims = self._arith_claims(result)
+        for _ in range(3):
+            added = False
+            for claim in claims:
+                val = float(claim[1])
+                if val in proved:
+                    continue
+                if self._claim_right(claim) is not None and set(claim[2]) <= proved:
+                    proved.add(val)
+                    added = True
+            if not added:
+                break
+        return proved
 
     def _given_text_for_literals(self, task_id):
         """PATCH 81. Text whose figures an agent may type into code as inputs:
@@ -1727,17 +1779,19 @@ class Orchestrator:
         parts += [str(t.result) for t in self._supporting_completed_tasks(task_id)]
         return chr(10).join(p for p in parts if p)
 
-    def _ungrounded_figures(self, result, task_id, estimates_out=None, tool_output=None):
+    def _ungrounded_figures(self, result, task_id, estimates_out=None, tool_output=None,
+                            earlier=True):
         """PATCH 62. Figures `result` states that are neither in the request,
         the task's own description or an accepted result, nor simple
-        arithmetic on theirs."""
+        arithmetic on theirs. earlier=False: an accepted result is no source (J-4)."""
         spec = self.spec or {}
         request = spec.get("raw_text") or ""
         if not request or not spec.get("supplies_data"):
             return []
         task = self.task_graph.tasks.get(task_id)
         parts = [request, str(getattr(task, "description", "") or "")]
-        parts += [str(t.result) for t in self._supporting_completed_tasks(task_id)]
+        if earlier:
+            parts += [str(t.result) for t in self._supporting_completed_tasks(task_id)]
         if tool_output and serving.is_v2():
             parts.append(str(tool_output))
         try:
@@ -4837,6 +4891,50 @@ class Orchestrator:
                                                tool_output=self._clean_tool_output(tool_holder))
             figures_follow = (figures == [] and supplies_data and not estimates
                               and any(v > 10 for v in figure_values(str(result))))
+            # J-4. Figures only an earlier result supplies (directly or derived from it).
+            # They passed the check above, so the judge was told every figure was found.
+            earlier_figures = []
+            support = self._supporting_completed_tasks(task_id) if serving.is_v2() else []
+            if support and supplies_data:
+                from text_utils import compact_figure
+                said = {v for t in support for v in figure_values(str(t.result))}
+                # An earlier figure typed into the code and printed is still only an earlier figure.
+                # Ignore small integers (<= 10) such as loop counters or `total = 0`, matching typed_literal_note.
+                args = getattr(tool_holder, "last_tool_args", None)
+                code = str((args.get("code_string") if isinstance(args, dict) else None) or "")
+                typed = set(figure_values(_code_without_comments_or_asserts(code))) & said
+                typed -= set(figure_values((self.spec or {}).get("raw_text") or ""))
+                typed = {v for v in typed if not (float(v).is_integer() and abs(v) <= 10)}
+                clean_tool = self._clean_tool_output(tool_holder)
+                alone = self._ungrounded_figures(
+                    result, task_id, earlier=False,
+                    tool_output=None if typed else clean_tool)
+                self_proved = self._self_proved_figures(result, task_id)
+                tool_computed = set(figure_values(clean_tool)) if (clean_tool and not typed) else set()
+                unproved_alone = [
+                    f for f in (alone or [])
+                    if not (set(figure_values(f.split(" = ", 1)[0])) <= self_proved)
+                ]
+                # Any non-small earlier figure echoed in the REPORT that neither the request,
+                # the REPORT's own verified arithmetic, nor non-cheating tool code proved is
+                # unproven (even if unrelated request figures coincidentally combine to it).
+                direct = []
+                for v in dict.fromkeys(figure_values(str(result))):
+                    if float(v).is_integer() and abs(v) <= 10:
+                        continue
+                    if v in said and v not in self_proved and v not in tool_computed:
+                        direct.append(compact_figure(v))
+                only_from_earlier = [
+                    f for f in unproved_alone
+                    if " = " not in f and f not in (figures or [])
+                ]
+                earlier_figures = (direct or only_from_earlier)[:self.MAX_UNGROUNDED_FIGURES]
+                if alone is None or unproved_alone or earlier_figures:
+                    figures_follow = False
+            if earlier_figures:
+                self.colony.record_verdict("report_on_unproven_figures")
+                print(f"  [earlier-figures] {agent_id}/{task_id}: {', '.join(earlier_figures)} "
+                      f"only from an earlier result (told to the critique).")
             tool_out_critique = self._tool_output_for_critique(
                 tool_holder, result, agent_id, task_id)
             tool_code_critique = self._tool_code_for_critique(tool_holder)
@@ -4923,8 +5021,8 @@ class Orchestrator:
                 # P3 (v2): what the output builds on, shown to the critique,
                 # and the code behind a printout (gate run T4-01 shipped a
                 # printed 706 from code that set p, q = 3, 5 for 3/5, 2/5).
-                **({"built_on": self._built_on_results(task_id),
-                    "tool_code": tool_code_critique}
+                **({"built_on": self._built_on_results(task_id, output=result),
+                    "earlier_figures": earlier_figures, "tool_code": tool_code_critique}
                    if serving.is_v2() else {}),
             )
 
@@ -5192,7 +5290,13 @@ class Orchestrator:
             # without the critique's own equations that the REPORT does not
             # bear out (run 23: "900*45=40,500" spread into the final
             # answer). The copy goes down to _retire_agent's ghost write.
+            told = verdict.get("reason", "")
             if verdict.get("tier") == 3:
+                # J-15: the note is picked from the whole critique, same filter.
+                told, hidden = self._drop_unverified_judge_equations(
+                    verdict.get("full_reason") or verdict.get("reason"), result)
+                if hidden and not complaint_clause(told):
+                    told = "the reviewer disputed the arithmetic."
                 lesson, dropped = self._drop_unverified_judge_equations(
                     verdict.get("reason"), result)
                 if dropped:
@@ -5207,9 +5311,10 @@ class Orchestrator:
                 # and register is indistinguishable from the agent's own
                 # reasoning -- so the model did not act on it as a verdict, it
                 # continued it as thought. One clause, prefixed as a verdict,
-                # cannot be read that way.
+                # cannot be read that way. J-15: the clause that says what is
+                # wrong, not the opening one.
                 agent_node.fail_reason = self._format_reject_fail_reason(
-                    verdict.get("reason", ""), correction)
+                    told, correction, tier3=(verdict.get("tier") == 3))
 
             role = getattr(agent_node, "role", "worker") if agent_node else "worker"
             parent_id = getattr(agent_node, "parent_id", None) if agent_node else None
@@ -5516,12 +5621,16 @@ class Orchestrator:
         return not any(set(operands) & set(c[2]) and self._claim_right(c) is not None for c in report_claims)
 
     @staticmethod
-    def _format_reject_fail_reason(reason, correction=""):
-        """Build agent_node.fail_reason for a tier-3 reject so `Checked by code:`
-        never gets silently dropped by Agent.GHOST_REASON_MAX_CHARS (300)."""
+    def _format_reject_fail_reason(reason, correction="", tier3=True):
+        """Build agent_node.fail_reason for a reject so `Checked by code:`
+        never gets silently dropped by Agent.GHOST_REASON_MAX_CHARS (300).
+        Tier-3 prose critiques go through complaint_clause (J-15); Tier-1/2
+        machine error strings keep their first clause verbatim."""
         budget = Agent.GHOST_REASON_MAX_CHARS
-        raw = _dedupe_repeated_sentences(str(reason or ""))
-        critique_text = first_clause(raw, max_chars=120)
+        raw = str(reason or "")
+        raw = _dedupe_repeated_sentences(raw, max_chars=len(raw) + 1)   # uncut: J-15
+        pick = complaint_clause if tier3 else first_clause
+        critique_text = pick(raw)
         head = "REJECTED BY REVIEW -- "
         base = (
             f"{head}{critique_text}"
@@ -5530,7 +5639,7 @@ class Orchestrator:
         )
         corr = " ".join(str(correction or "").split()).rstrip(".")
         if not corr:
-            return base
+            return base if critique_text else base[:-1] + "; the reviewer did not say why."
         suffix = f"Checked by code: {corr}."
 
         def _join(prefix_text):
@@ -5543,7 +5652,7 @@ class Orchestrator:
             return full
         room = budget - len(head) - 2 - len(suffix)
         if room >= 20 and raw:
-            short = first_clause(raw, max_chars=room).rstrip(". ")
+            short = pick(raw, max_chars=room).rstrip(". ")
             if len(short) > room:
                 short = short[:room].rsplit(" ", 1)[0].rstrip(",;:-. ") or short[:room].rstrip(". ")
             if short:

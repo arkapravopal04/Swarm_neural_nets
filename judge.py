@@ -156,8 +156,8 @@ class Judge:
     # probe-4 judge accepted every wrong REPORT. Correctness comes first.
     V2_CRITERIA = (
         "Judge on correctness first:\n"
-        "- is every figure in the OUTPUT right? Each must be given in the subtask, "
-        "the request or the results it builds on, or follow from those by arithmetic the OUTPUT shows "
+        "- is every figure in the OUTPUT right? Each must be given in the subtask "
+        "or the request, or follow from those by arithmetic the OUTPUT shows "
         "or a tool printed. Recompute the arithmetic you can see, unless a note below "
         "says code already checked it. A wrong result, or a figure for the wrong "
         "quantity (for example counting only some of the people), is a reject.\n"
@@ -366,7 +366,7 @@ class Judge:
                     "quantity for the subtask.\n\n")
         # v2: a figure may also be grounded only by the agent's own code output,
         # whose inputs nothing checked -- say so rather than call it checked.
-        where = ("in the request, the results it builds on, or the printout of code the agent "
+        where = ("in the request, or the printout of code the agent "
                  "ran (its inputs not checked)" if serving.is_v2()
                  else "in the request or the results it builds on")
         return ("FIGURES CHECKED: an automatic check found every figure in the OUTPUT "
@@ -542,7 +542,8 @@ class Judge:
                       ungrounded_figures=None, figures_follow=False,
                       derivations_checked=None, request_labels=None,
                       tool_output=None, code_note=None,
-                      labelled_estimates=None, built_on=None, tool_code=None) -> dict:
+                      labelled_estimates=None, built_on=None, tool_code=None,
+                      earlier_figures=None) -> dict:
         """
         Full LLM call. Only invoked when an agent is attempting to promote
         its result to its parent -- the most expensive tier, reserved for
@@ -566,6 +567,7 @@ class Judge:
             output, subtask_spec, project_goal,
             ungrounded_figures, derivations_checked, request_labels,
             tool_output, code_note, labelled_estimates, built_on, tool_code,
+            earlier_figures,
         )
         if self.llm_call_fn is None:
             raise ValueError("deep_critique requires llm_call_fn to be set at Judge construction")
@@ -627,11 +629,20 @@ class Judge:
                f"was NOT asked to do all of this): {project_goal}\n\n"
                if project_goal else "")
             + f"SUBTASK: {subtask_spec}\n\n"
-            + ("RESULTS THIS OUTPUT BUILDS ON (already accepted):\n"
-               + "".join(f"- {r}\n" for r in built_on) + "\n"
+            # J-4: they were headed "already accepted" and counted as a source, so one
+            # wrong accept below made every answer built on it right by the rules.
+            + ("EARLIER RESULTS THE OUTPUT USES (from other agents; not proven, may be wrong):\n"
+               + "".join(f"- {r}\n" for r in built_on)
+               + "Matching them does not make the OUTPUT right. It need not repeat their "
+               "working, but if the request shows that one is wrong, reject.\n\n"
                if built_on and v2 else "")
+            + (f"FIGURES FROM OTHER AGENTS: {', '.join(str(f) for f in earlier_figures)}. "
+               "The request does not give them and nothing has proven them. Work each one "
+               "out from the request yourself, and reject if yours differs.\n\n"
+               if earlier_figures and v2 else "")
             + (f"FIGURES TO CHECK: the OUTPUT states {', '.join(loose)}, which "
-               "appear neither in the project request, the subtask, nor accepted "
+               "appear neither in the project request, the subtask, nor "
+               + ("earlier " if v2 else "accepted ") +
                "results, and are not simple arithmetic on their figures. Reject if "
                "the output's answer depends on one of these and it does not present "
                "it as an assumption.\n\n" if loose else "")
@@ -761,11 +772,13 @@ class Judge:
         built_on=None,
         tool_code=None,
         code_note=None,
+        earlier_figures=None,
     ) -> dict:
         """
         The single entry point the orchestrator calls. Aggregates all three
-        tiers into one verdict. `built_on` (v2 only): the accepted results this
-        output builds on, shown to the critique.
+        tiers into one verdict. `built_on` (v2 only): the earlier results this
+        output uses, shown to the critique as unproven; `earlier_figures`: the
+        figures it has only from them (J-4).
 
         PATCH 71. critique_check(reason) -> note or None. A tier-3 reject
         whose ground it finds checkably false is critiqued once more with
@@ -799,6 +812,7 @@ class Judge:
             output, project_goal,
             ungrounded_figures, derivations_checked, request_labels,
             tool_output, labelled_estimates, built_on, tool_code, code_note,
+            earlier_figures,
         )
         fast_result = self.fast_check(output, output_type)
         if not fast_result["pass"]:
@@ -933,7 +947,7 @@ class Judge:
                     "request_labels": request_labels, "tool_output": tool_output,
                     "labelled_estimates": list(labelled_estimates or []),
                     "built_on": list(built_on or []), "tool_code": tool_code,
-                    "code_note": code_note}
+                    "code_note": code_note, "earlier_figures": list(earlier_figures or [])}
         optional = {k: v for k, v in optional.items()
                     if v is not None and v != [] and v != "" and v is not False}
         self._last_uncapped_reasoning = None
@@ -966,6 +980,8 @@ class Judge:
                "no_verdict": critique["verdict"] not in ("accept", "reject"),
                "critiques": critiques,
                "reason": critique["reasoning"], "tier": 3,
+               # J-15: uncut, because the complaint can come after the 500-character cap
+               "full_reason": getattr(self, "_last_uncapped_reasoning", None) or critique["reasoning"],
                "escalated": escalated, "floor_escalated": floor_escalated,
                "similarity": similarity,
                "ungrounded_figures": figures,

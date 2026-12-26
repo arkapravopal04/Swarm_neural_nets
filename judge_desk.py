@@ -240,7 +240,10 @@ def judge_for(mode, model, tokeniser):
     return fn
 
 
-def run_case(case, mode, judge_fn):
+def run_case(case, mode, judge_fn, tool=None, supplies_data=True, earlier=()):
+    """One REPORT through the real Orchestrator.handle_completion. `tool` is
+    (code, what it printed) of the agent's last run_code call; `earlier` holds
+    (subtask, result) pairs already accepted, which the REPORT builds on."""
     from colony_state import AgentNode, ColonyState
     from event_queue import Event, Messenger
     from judge import Judge
@@ -265,12 +268,20 @@ def run_case(case, mode, judge_fn):
     judge.decide = watched
     orch = Orchestrator(ColonyState(initial_budget=1000, goal_embedding=None), TaskGraph(), Messenger(),
                         judge=judge, memory_store=memory)
-    orch.spec = {"raw_text": request, "supplies_data": True}
+    orch.spec = {"raw_text": request, "supplies_data": supplies_data}
     orch.root_task_id = "root"
     orch.task_graph.add_task(TaskNode(task_id="root", description=request, dependencies=set()))
-    orch.task_graph.add_task(TaskNode(task_id="t1", description=request, dependencies=set(), parent_task_id="root"))
-    orch.colony.register_agent(AgentNode(agent_id="agent_a1", role="executor", status="running",
-                                         parent_id=None, task=request, task_id="t1"))
+    for k, (question, result) in enumerate(earlier):
+        orch.task_graph.add_task(TaskNode(task_id=f"e{k}", description=question, dependencies=set(),
+                                          parent_task_id="root", status=2, result=result))
+    orch.task_graph.add_task(TaskNode(task_id="t1", description=request, parent_task_id="root",
+                                      dependencies={f"e{k}" for k in range(len(earlier))}))
+    agent = AgentNode(agent_id="agent_a1", role="executor", status="running",
+                      parent_id=None, task=request, task_id="t1")
+    if tool:
+        agent.last_tool_args = {"code_string": tool[0]}
+        agent.last_tool_result = f"[TOOL RESULT - run_code]: SUCCESS: {tool[1]}"
+    orch.colony.register_agent(agent)
     if mode == "no_note":
         orch._false_equation_note = lambda result: ""
     event = Event(type="completion_request", from_agent="agent_a1")
@@ -289,7 +300,7 @@ def run_case(case, mode, judge_fn):
     return {"id": name, "kind": kind, "mode": mode, "right": right, "report": said,
             "verdict": "unknown" if v.get("no_verdict") else "accept" if v["verdict"] == "promote" else "reject",
             "accepted": orch.task_graph.tasks["t1"].status == 2,
-            "critiques": critiques, "recheck_note": (v.get("arith_recheck") or {}).get("note"),
+            "tier": v.get("tier"), "critiques": critiques, "recheck_note": (v.get("arith_recheck") or {}).get("note"),
             "lessons": memory.lessons, "next_agent_told": next_told,
             "counts": dict(orch.colony.verdict_counts), "prompts": prompts}
 

@@ -966,6 +966,105 @@ def first_clause(text, max_chars: int = 120):
     return first.rstrip()
 
 
+# J-15. Words that say something is wrong, and phrases that use them to say nothing is.
+_FAULT_RE = re.compile(
+    r"\b(?:in(?:correct|valid|accurate|complete|consistent|sufficient)\w*|un(?:supported|justified|related|verified|grounded)"
+    r"|wrong\w*|mis(?:s|ses|sed|sing|takes?|taken|takenly|applie[sd]|apply|calculat\w+|comput\w+|interpret\w*|represent\w*|read\w*|stat\w+)"
+    r"|errors?|erroneous\w*|omit\w*|omission|fail(?:s|ed|ing|ure)?|lacks?|lacking|ignor(?:es?|ed|ing)|flaw\w*|contradict\w*"
+    r"|leaves? out|left out|forgot(?:ten)?|forgets?|exceed(?:s|ed|ing)?|over(?:stat\w*|estimat\w*|count\w*)|under(?:stat\w*|estimat\w*|count\w*)"
+    r"|differs?|discrepanc\w*|mismatch\w*|neglect\w*|disregard\w*|skip(?:s|ped|ping)?|never"
+    r"|off-topic|irrelevant|tangent\w*|instead|without|cannot|unclear|fabricat\w*|hallucinat\w*"
+    r"|only (?:accounts?|includes?|adds?|covers?|counts?|answers?|provides?|gives?|states?|lists?|addresses|calculates?|considers?)"
+    r"|(?:not|n't)(?! only\b))\b|n't\b", re.IGNORECASE)
+_NO_FAULT_RE = re.compile(
+    r"\b(?:no|without(?: any)?|not (?:contain|have|include|introduce|show|make) any|free (?:of|from)|nor|never)\s+(?:\w+\s+){0,3}?"
+    r"(?:errors?|mistakes?|flaws?|omissions?|contradictions?|tangents?|issues?|irrelevant|missing|unsupported|incorrect|invalid|discrepanc\w*|mismatch\w*)(?:\s+\w+)?"
+    r"|\bnot (?:a |an )?(?:\w+ )?(?:tangent\w*|wrong|incorrect|off-topic|irrelevant|missing|an? error|required|needed|necessary)\b"
+    r"|\bwithout (?:tangents?|unnecessary|needing|any (?:unnecessary|extra))\b"
+    r"|\b(?:nor\s+(?:does|did|is|has)\s+(?:it|the\s+output)\s+|(?:does|did)\s+not\s+|doesn't\s+|didn't\s+|never\s+|not\s+)"
+    r"(?:mis(?:s|ses|sed|sing|appl\w*|calculat\w*|comput\w*|interpret\w*|represent\w*|read\w*|stat\w*)"
+    r"|omit\w*|fail\w*|ignor\w*|contradict\w*|lack\w*|exceed\w*|over(?:stat\w*|estimat\w*|count\w*)|under(?:stat\w*|estimat\w*|count\w*)"
+    r"|skip\w*|forgot\w*|forgets?|fabricat\w*|hallucinat\w*|differ\w*|neglect\w*|disregard\w*|leave\s+out)\b", re.IGNORECASE)
+_PIVOT_RE = re.compile(r"[,;:.]?\s+(?:but|however|yet|although|though|whereas)\b,?\s+", re.IGNORECASE)
+_PIVOT_START_RE = re.compile(r"^(?:but|however|yet|unfortunately|nevertheless|still)\b,?\s*", re.IGNORECASE)
+_NEG_PRAISE_LB = (
+    r"(?<!not )(?<!n't )(?<!never )(?<!cannot )"
+    r"(?<!not fully )(?<!not actually )(?<!not quite )(?<!not entirely )"
+    r"(?<!fails to )(?<!failed to )(?<!failing to )"
+)
+_PRAISE_RE = re.compile(
+    _NEG_PRAISE_LB + r"\b(?:correctly|accurately|matches|aligns with)\b"
+    r"|\b(?:is|are|was|were|a|looks)\s+(?:(?!not\b|never\b|hardly\b|barely\b|scarcely\b)\w+ly\s+)?(?:correct|accurate|valid|right)\b",
+    re.IGNORECASE)
+_PRAISE_THAT_RE = re.compile(
+    r"(?:" + _NEG_PRAISE_LB + r"\b(?:correctly|accurately)\s+\w+(?:\s+out)?"
+    r"|\b(?:is|are|was|were)\s+(?:(?!not\b|never\b|hardly\b|barely\b|scarcely\b)\w+ly\s+)?(?:correct|accurate|valid|right)\b"
+    r"(?:\s+in\s+\w+ing)?)\s+that\b[^,;.!?]*",
+    re.IGNORECASE)
+_BARE_NOT_RE = re.compile(r"\b(?:not|cannot)\b|n't\b", re.IGNORECASE)
+
+
+def _names_fault(text) -> bool:
+    text = _NO_FAULT_RE.sub(" ", text)
+    # Strip negation inside reported-fact praise ("correctly states that W is not eligible"),
+    # but keep contrasts outside that clause (", not 1,310", ", without ...", ", instead of ...").
+    text = _PRAISE_THAT_RE.sub(lambda m: _BARE_NOT_RE.sub(" ", m.group(0)), text)
+    return bool(_FAULT_RE.search(text))
+
+
+def complaint_clause(text, max_chars: int = 160) -> str:
+    """
+    J-15. What a rejecting critique says is WRONG, in one or two short sentences, or "".
+
+    first_clause kept the opening sentence, and the judge often opens with what
+    is right: "correctly adds 420 and 380 to get 800, but it misses the third
+    number" reached the next agent as "correctly adds 420 and 380 to get 800".
+    Here the first sentence naming a fault is taken; too long, it loses the
+    praise in front of its "but" first. Word cues only: a critique with no cue
+    gives its first clause, unless that is praise, which under a FAILED header
+    says the opposite of the ruling.
+    """
+    flat = re.sub(r"\s+", " ", str(text or "")).strip()
+    flat = re.sub(r"[*_`]*\bVERDICT[*_`]*\s*:[\s*_`]*(?:accept|reject)\w*[*_`.]*", " ", flat, flags=re.IGNORECASE)
+    flat = re.sub(r"^[\s*_`]*REASONING[*_`]*\s*:[\s*_`]*", "", flat).strip()
+    sentences = split_sentences(flat)
+    found = None   # (index, sentence, where its complaint starts)
+    for i, sentence in enumerate(sentences):
+        start = _PIVOT_START_RE.match(sentence)
+        body = sentence[start.end():] if start else sentence
+        if not re.search(r"\w", body):   # the critique stopped at "However,"
+            continue
+        cut = _PIVOT_RE.search(body)
+        at = cut.end() if cut and body[cut.end():] and not _names_fault(body[:cut.start()]) else 0
+        if not (start or at or _names_fault(body)):
+            continue
+        sure = start or at or not _PRAISE_RE.search(body)
+        if sure or found is None:
+            found = (i, body, at)
+        if sure:
+            break
+    if found is None:
+        first = first_clause(flat, max_chars=max_chars)
+        if not re.search(r"\w", _PIVOT_START_RE.sub("", first)):
+            return ""
+        return "" if _PRAISE_RE.search(first) else first
+    i, picked, at = found
+    if len(picked) > max_chars and at:
+        tail = picked[at:]
+        # "but this is incorrect" says nothing without what "this" is.
+        room = max_chars - len(tail) - len("... but ")
+        if re.match(r"(?:this|that|these|it is)\b", tail, re.IGNORECASE) and room >= 40:
+            picked = picked[:room].rsplit(" ", 1)[0].rstrip(" ,;:-(") + "... but " + tail
+        else:
+            picked = tail
+    if len(picked) < 45 and i + 1 < len(sentences):   # "The output is incorrect." -- say how
+        picked += " " + sentences[i + 1]
+    picked = picked[0].upper() + picked[1:]
+    if len(picked) > max_chars:
+        picked = picked[:max_chars - 3].rsplit(" ", 1)[0].rstrip(" ,;:-(") + "..."
+    return picked
+
+
 # A sentence terminator, plus any closing quotes/brackets that belong with
 # it -- so 'he said "stop."' walks back to the quote, not to the period.
 _SENTENCE_END_RE = re.compile(r'[.!?]["\'\)\]]*')
