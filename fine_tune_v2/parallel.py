@@ -38,7 +38,7 @@ def run_jobs(jobs, stagger_timeout=1800, sink=None, ready_marker=READY_MARKER):
         env = dict(os.environ, CUDA_VISIBLE_DEVICES=str(job["gpu"]), PYTHONUNBUFFERED="1")
         sink(f"[{job['name']}] starting on GPU {job['gpu']}: {' '.join(job['cmd'])}\n")
         proc = subprocess.Popen(job["cmd"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                text=True, bufsize=1, env=env)
+                                text=True, encoding="utf-8", errors="replace", bufsize=1, env=env)
         ready = threading.Event()
         t = threading.Thread(target=_pump, args=(job["name"], proc, ready, sink, ready_marker), daemon=True)
         t.start()

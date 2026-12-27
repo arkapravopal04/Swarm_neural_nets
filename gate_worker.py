@@ -17,9 +17,10 @@ import sys
 import uuid
 
 
-def colony_factory(cfg, out, model, tokeniser, embedder, judge_fn, synth_fn):
+def colony_factory(cfg, out, model, tokeniser, embedder, judge_fn, synth_fn, thinker=None):
     """The notebook's new_colony(): fresh memory per item, so no item reuses
-    another's answers and results do not depend on item order."""
+    another's answers and results do not depend on item order. `thinker`: one
+    to use instead of building it from cfg."""
     from colony_state import ColonyState
     from event_queue import Messenger
     from judge import Judge
@@ -40,8 +41,9 @@ def colony_factory(cfg, out, model, tokeniser, embedder, judge_fn, synth_fn):
             synthesizer=Synthesizer(llm_call_fn=synth_fn),
             model=model, tokeniser=tokeniser, embed_model=embedder,
             energy_trace_path=os.path.join(out, "energy_trace.jsonl"), root_role=cfg["root_role"],
-            thinker=(Thinker(model, tokeniser, n=cfg["think_n"], settle=cfg["run"] != "g5")
-                     if cfg["think_first"] else None),
+            thinker=(thinker if thinker is not None else
+                     (Thinker(model, tokeniser, n=cfg["think_n"], settle=cfg["run"] != "g5")
+                      if cfg["think_first"] else None)),
             think_plan=cfg["think_plan"])
     return new_colony
 

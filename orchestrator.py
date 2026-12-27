@@ -5324,6 +5324,8 @@ class Orchestrator:
                 # wrong, not the opening one.
                 agent_node.fail_reason = self._format_reject_fail_reason(
                     told, correction, tier3=(verdict.get("tier") == 3))
+                if verdict.get("tier") == 3:
+                    print(f"  [retry-note] {agent_id}/{task_id}: {agent_node.fail_reason}")
 
             role = getattr(agent_node, "role", "worker") if agent_node else "worker"
             parent_id = getattr(agent_node, "parent_id", None) if agent_node else None
