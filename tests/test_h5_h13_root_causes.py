@@ -92,14 +92,9 @@ def test_a_refused_task_gets_two_agents(monkeypatch):
 
 
 def test_the_second_agent_is_still_heard(monkeypatch):
-    seen = []
-
-    def first_only(prompt):
-        if "answer is 4711" in prompt:
-            seen.append(1)
-        return "answer is 4711" in prompt and len(seen) == 1
-    w = _World(monkeypatch, VALVES, [("a", "Count the valves on the drawing", [], "4711"),
-                                     ("b", "Name the pump maker", [], "35")], refused=first_only)
+    """With an answer of its own: the refused one word for word is not judged again (J-10)."""
+    w = _World(monkeypatch, VALVES, [("a", "Count the valves on the drawing", [], ["4711", "4712"]),
+                                     ("b", "Name the pump maker", [], "35")], refused=["4711"])
     assert w.task("Count the valves on").status == 2 and _agents_on(w, "Count the valves on") == 2
 
 

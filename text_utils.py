@@ -1004,6 +1004,33 @@ _PRAISE_THAT_RE = re.compile(
 _BARE_NOT_RE = re.compile(r"\b(?:not|cannot)\b|n't\b", re.IGNORECASE)
 
 
+# "The agent's output of 3378.63 m/s is incorrect." -- a ruling without its reason.
+_BARE_COPULA_RE = re.compile(
+    r"\b(?:is|are|was|were)\s+(?:\w+ly\s+)?(?:incorrect|wrong|invalid|inaccurate|not\s+(?:correct|right|valid|accurate))"
+    r"(?:\s+(?:for|based on|given|under|according to)\b[^,;:]*)?[.!]?$", re.IGNORECASE)
+_BARE_MISMATCH_RE = re.compile(
+    r"\b(?:does|do|did)\s+not\s+(?:match|align\s+with)\s+(?:the\s+)?(?:correct|expected|required|subtask'?s|given|derived)?\s*"
+    r"(?:calculation|result|value|answer|parameters?|figures?|requirements?|computation)s?"
+    r"(?:\s+(?:derived|based|given|from|for|in)\b[^,;:]*)?[.!]?$", re.IGNORECASE)
+_REASON_RE = re.compile(
+    r"\b(?:because|since|due to|instead|rather than|exceed\w*|must|should|which means|so\s+(?:the|it|this|that)\b)\b",
+    re.IGNORECASE)
+_BARE_PREFIX_FAULT_RE = re.compile(
+    r"\b(?:not\s+achiev\w*|omit\w*|omission|leaves?\s+out|left\s+out|miss(?:es|ed|ing)?|forgot(?:ten)?|forgets?"
+    r"|without\b|only\s+(?:accounts?|includes?|adds?|covers?|counts?)|ignor\w*|fail(?:s|ed|ing)?|contradict\w*|lacks?|lacking)\b",
+    re.IGNORECASE)
+
+
+def _is_bare_fault(sentence) -> bool:
+    s = str(sentence or "").strip()
+    if not s or len(split_sentences(s)) > 1 or ";" in s or ": " in s:
+        return False
+    m = _BARE_COPULA_RE.search(s) or _BARE_MISMATCH_RE.search(s)
+    if not m or _REASON_RE.search(s):
+        return False
+    return not _BARE_PREFIX_FAULT_RE.search(s[:m.start()])
+
+
 def _names_fault(text) -> bool:
     text = _NO_FAULT_RE.sub(" ", text)
     # Strip negation inside reported-fact praise ("correctly states that W is not eligible"),
@@ -1012,7 +1039,7 @@ def _names_fault(text) -> bool:
     return bool(_FAULT_RE.search(text))
 
 
-def complaint_clause(text, max_chars: int = 160) -> str:
+def complaint_clause(text, max_chars: int = 160, joined_chars=None) -> str:
     """
     J-15. What a rejecting critique says is WRONG, in one or two short sentences, or "".
 
@@ -1023,6 +1050,11 @@ def complaint_clause(text, max_chars: int = 160) -> str:
     praise in front of its "but" first. Word cues only: a critique with no cue
     gives its first clause, unless that is praise, which under a FAILED header
     says the opposite of the ruling.
+
+    "The output of 3378 is incorrect." names the fault and not the reason: 34 of
+    154 notes in the GPU run of 26 December stopped there. Such a sentence, or one
+    after a "but" that names no fault, brings the next one that says more, up to
+    joined_chars together.
     """
     flat = re.sub(r"\s+", " ", str(text or "")).strip()
     flat = re.sub(r"[*_`]*\bVERDICT[*_`]*\s*:[\s*_`]*(?:accept|reject)\w*[*_`.]*", " ", flat, flags=re.IGNORECASE)
@@ -1057,11 +1089,18 @@ def complaint_clause(text, max_chars: int = 160) -> str:
             picked = picked[:room].rsplit(" ", 1)[0].rstrip(" ,;:-(") + "... but " + tail
         else:
             picked = tail
-    if len(picked) < 45 and i + 1 < len(sentences):   # "The output is incorrect." -- say how
-        picked += " " + sentences[i + 1]
+    limit = max_chars
+    if len(picked) < 45 or _is_bare_fault(picked) or not _names_fault(picked):
+        more = next((s for s in sentences[i + 1:i + 3]
+                     if re.search(r"\w", _PIVOT_START_RE.sub("", s))
+                     and not _is_bare_fault(s)
+                     and (_names_fault(s) or not _PRAISE_RE.search(s))), None)
+        if more:
+            picked += " " + more
+            limit = joined_chars if joined_chars is not None else (240 if max_chars == 160 else max_chars)
     picked = picked[0].upper() + picked[1:]
-    if len(picked) > max_chars:
-        picked = picked[:max_chars - 3].rsplit(" ", 1)[0].rstrip(" ,;:-(") + "..."
+    if len(picked) > limit:
+        picked = picked[:limit - 3].rsplit(" ", 1)[0].rstrip(" ,;:-(") + "..."
     return picked
 
 

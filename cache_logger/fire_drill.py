@@ -861,7 +861,7 @@ for p in (REPO_DIR, os.path.join(REPO_DIR, 'cache_logger')):
         sys.path.insert(0, p)
 print('synced to:', run(['git', '-C', REPO_DIR, 'log', '-1', '--format=%h %s']).stdout.strip())
 assert 'def before_after' in open('cache_logger/fire_drill.py', encoding='utf-8').read(), 'commit and push first'"""),
-    ("code", """!pip -q install transformers==5.22.2 peft==0.21.3 accelerate==1.15.0 sentence-transformers faiss-cpu sympy
+    ("code", """!pip -q install transformers==5.22.2 peft==0.21.3 accelerate==1.15.0 sentence-transformers faiss-cpu sympy psutil
 # Python keeps a library it has already loaded, so a session that loaded the old one would mix the two.
 import sys
 from importlib.metadata import version

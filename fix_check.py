@@ -298,7 +298,10 @@ def leftovers(before=()):
             if pid in before:
                 continue
             try:
-                lines.append(f"LEFT RUNNING: {pid} {' '.join(p.cmdline())[:120]}")
+                cmd = " ".join(p.cmdline())
+                if "multiprocessing.resource_tracker" in cmd:
+                    continue
+                lines.append(f"LEFT RUNNING: {pid} {cmd[:120]}")
             except psutil.Error:      # ended while we looked
                 pass
     except ImportError:

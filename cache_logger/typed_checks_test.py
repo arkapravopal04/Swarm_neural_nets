@@ -26,9 +26,13 @@ import hashlib
 import itertools
 import json
 import math
+import queue
 import re
 import sys
+import time
 from pathlib import Path
+
+import psutil
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent
@@ -573,10 +577,17 @@ def extract_checks(reply):
     return data, None
 
 
-CHECK_TIMEOUT_S = 20
+# J-11. The limit is on the checker's own processor time, so a busy computer
+# cannot turn a check that works into one that does not. The wall clock only stops
+# one that gets no processor at all. Either way the check gave no result: "timeout",
+# which leaves the item unscored, never "broken" and never "missed".
+CHECK_CPU_S = 20
+CHECK_WALL_S = 600
+TIMEOUT = "timeout"
 
 
 def _child(kind, spec, answer, q):
+    q.put(time.process_time())      # loading Python and this file is not the check's time
     try:
         q.put(CHECKERS[kind](spec, answer))
     except Exception as e:   # a checker should never raise; count it as broken
@@ -591,15 +602,44 @@ def _run_one(kind, spec, answer):
     q = ctx.Queue()
     proc = ctx.Process(target=_child, args=(kind, spec, answer, q))
     proc.start()
-    proc.join(CHECK_TIMEOUT_S)
+    start, used, out, base = time.time(), 0.0, None, None
+    while out is None and used < CHECK_CPU_S and time.time() - start < CHECK_WALL_S:
+        try:
+            got = q.get(timeout=0.2)
+            if base is None:
+                base = got
+            else:
+                out = got
+        except queue.Empty:
+            if not proc.is_alive():
+                try:                            # it may have answered just before it ended
+                    while out is None:
+                        got = q.get(timeout=5)
+                        base, out = (got, None) if base is None else (base, got)
+                except queue.Empty:
+                    out = (None, "checker crashed")
+                break
+            try:
+                spent = psutil.Process(proc.pid).cpu_times()
+                used = spent.user + spent.system - base if base is not None else 0.0
+            except psutil.Error:
+                pass                            # it just ended: the next round reads its answer
     if proc.is_alive():
-        proc.terminate()
-        proc.join()
-        return None, f"timeout after {CHECK_TIMEOUT_S}s"
-    try:
-        return q.get(timeout=5)
-    except Exception:
-        return None, "checker crashed"
+        if out is None:
+            proc.terminate()
+            proc.join(5)
+            if proc.is_alive():
+                proc.kill()
+                proc.join(5)
+        else:
+            proc.join(5)
+    if out is None:
+        q.cancel_join_thread()
+    q.close()
+    if out is None:
+        return TIMEOUT, (f"no result after {CHECK_CPU_S}s of processor time" if used >= CHECK_CPU_S else
+                         f"no result in {CHECK_WALL_S}s, only {used:.0f}s of them on the processor")
+    return out
 
 
 _NUM_RE = re.compile(r"-?\d+(?:,\d{3})*(?:\.\d+)?(?:[eE][+-]?\d+)?")
@@ -623,9 +663,10 @@ def _bound_from_problem(spec, task_text):
 
 def run_checks(specs, answer, task_text=None):
     """Run all valid checks in `specs` on `answer`.
-    Returns (passed: bool | None, per_check_details: list)."""
+    Returns (passed: bool | None | TIMEOUT, per_check_details: list). A check that
+    fails settles it; else one that timed out leaves the answer unknown."""
     details = []
-    any_ran = False
+    any_ran = timed_out = False
     all_ok = True
     for s in specs:
         if not isinstance(s, dict):
@@ -640,14 +681,27 @@ def run_checks(specs, answer, task_text=None):
             details.append(("broken", f"sanity_bound: value {s.get('value')!r} not from the problem"))
             continue
         ok, msg = _run_one(kind, s, answer)
-        if ok is None:
+        if ok == TIMEOUT:
+            timed_out = True
+            details.append((TIMEOUT, f"{kind}: {msg}"))
+        elif ok is None:
             details.append(("broken", f"{kind}: {msg}"))
         else:
             any_ran = True
             details.append(("pass" if ok else "fail", f"{kind}: {msg}"))
             if not ok:
                 all_ok = False
+    if timed_out and all_ok:
+        return TIMEOUT, details
     return (all_ok if any_ran else None), details
+
+
+def checker_hash():
+    """J-11. What a report depends on besides the replies: this file (the checkers,
+    the wrong answers, the rules here) and sympy. Two reports compare only if it matches."""
+    import sympy
+    code = Path(__file__).read_text(encoding="utf-8").replace("\r\n", "\n")
+    return hashlib.sha256((code + sympy.__version__).encode("utf-8")).hexdigest()[:12]
 
 
 # ---------------------------------------------------------------------------
@@ -672,11 +726,6 @@ print(len(CASES), 'prompts')"""
 
 _LOAD_CELL = """os.environ['HIVE_SERVING'] = 'v2'   # before anything reads it
 import torch
-try:
-    import peft.tuners.lora.torchao as _lora_torchao
-    _lora_torchao.is_torchao_available = lambda: False  # Kaggle's torchao vs this peft
-except (ImportError, AttributeError):
-    pass
 import main, serving
 
 model, tokeniser = main.load_model('none')   # planning runs adapter-off under v2
@@ -785,9 +834,9 @@ def _cells(arm):
 def write_notebook(cases, arm):
     payload = json.dumps(cases, ensure_ascii=False, indent=1).replace("'''", "' ''")
     cells = []
-    for kind, src in _cells(arm):
+    for idx, (kind, src) in enumerate(_cells(arm)):
         src = src.replace("__CASES__", payload).replace("__NAME__", arm["name"])
-        cell = {"cell_type": kind, "metadata": {}, "source": src.splitlines(keepends=True)}
+        cell = {"id": f"cell-{idx}", "cell_type": kind, "metadata": {}, "source": src.splitlines(keepends=True)}
         if kind == "code":
             cell.update(execution_count=None, outputs=[])
         cells.append(cell)
@@ -842,16 +891,22 @@ def solved_in_thinking(think, key):
 def score(args):
     problems = hive_grader.load_problems()
     raw_rows = fire_drill.read_jsonl(args.results)
-    # Keep the latest row per item if a resumed run appended after a prompt_sha change.
-    rows = list({r["item"]: r for r in raw_rows}.values())
+    # Keep the latest row per item if a resumed run appended after a prompt_sha change,
+    # in canonical item order so the replies hash does not depend on file order.
+    order = items()
+    rows = sorted({r["item"]: r for r in raw_rows}.values(), key=lambda r: order.index(r["item"]))
     prompts = bench_runner.load_prompts(fire_drill.PROMPTS)
     think_arm = any("think" in r for r in rows)
     report = args.report or (REPORT_THINK if think_arm else REPORT)
-    lines = ["# Typed check-slot test" + (" (think-first arm)" if think_arm else ""), ""]
+    replies = hashlib.sha256(json.dumps([[r["item"], r["reply"]] for r in rows]).encode("utf-8")).hexdigest()[:12]
+    stamp = f"checker {checker_hash()}, replies {replies}"
+    print(stamp)
+    lines = ["# Typed check-slot test" + (" (think-first arm)" if think_arm else ""), "",
+             f"{stamp}. Compare only with a report of the same checker.", ""]
     tallies = {g: dict(runs=0, caught=0, clean_caught=0, false_alarm=0, right_n=0, broken=0, wrong_n=0,
-                       solved=0, capped=0)
+                       solved=0, capped=0, invalid=0)
                for g in ("tuned", "fresh")}
-    for r in sorted(rows, key=lambda r: items().index(r["item"])):
+    for r in rows:
         item = r["item"]
         p = problems[item]
         t = tallies["fresh" if item in FRESH else "tuned"]
@@ -870,7 +925,11 @@ def score(args):
             right_val = underpaint_test.key_value(p)
             r_ok, r_det = run_checks(specs, right_val, task_text)
             w_ok, w_det = (run_checks(specs, WRONG[item], task_text) if item in WRONG else (None, []))
-            if r_ok is None:
+            if TIMEOUT in (r_ok, w_ok):
+                t["invalid"] += 1
+                t["wrong_n"] -= item in WRONG   # not scored: neither caught nor missed
+                status = "INVALID RUN (a check timed out; not scored)"
+            elif r_ok is None:
                 t["broken"] += 1
                 status = f"BROKEN (no runnable check: {r_det})"
             else:
@@ -901,10 +960,13 @@ def score(args):
         print(f"{item:6} {'fresh' if item in FRESH else 'tuned'}  {status}")
     print()
     for g, t in tallies.items():
-        if t["wrong_n"] or t["right_n"] or t["broken"]:
-            print(f"{g:5}: wrong caught {t['caught']}/{t['wrong_n']} (clean: {t['clean_caught']}/{t['wrong_n']}), "
+        if t["wrong_n"] or t["right_n"] or t["broken"] or t["invalid"]:
+            line = (f"{g:5}: wrong caught {t['caught']}/{t['wrong_n']} (clean: {t['clean_caught']}/{t['wrong_n']}), "
                   f"false alarms {t['false_alarm']}/{t['right_n']} checks that ran, broken {t['broken']}"
+                  + f", invalid {t['invalid']}"
                   + (f", solved in thinking {t['solved']}, capped {t['capped']}" if think_arm else ""))
+            print(line)
+            lines.append(f"- {line}")
     report.parent.mkdir(exist_ok=True)
     report.write_text("\n".join(lines), encoding="utf-8")
     print(f"\nfull report: {report}")

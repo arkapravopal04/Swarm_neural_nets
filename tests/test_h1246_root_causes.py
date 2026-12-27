@@ -75,7 +75,7 @@ class _Words:
 
 class _World:
     """A colony whose root splits the request into `plan`; each child REPORTs
-    its scripted value; the judge refuses any value in `refused` (or what
+    its scripted value (a list: one value per REPORT); the judge refuses any value in `refused` (or what
     `refused(prompt)` says). `replans` are the batches the root asks for each
     time its children are back. Every prompt is kept with its task."""
 
@@ -99,6 +99,8 @@ class _World:
                         for k, t, d, _ in batches.pop(0)]}
                 return "REPORT", "The finished parts are combined here. The answer is 12."
             value = next((v for _, t, _, v in everything if agent.task.startswith(t[:40])), "nothing")
+            if isinstance(value, list):
+                value = value.pop(0)
             return "REPORT", f"The value asked for is {value}. The answer is {value}."
 
         def judge(prompt):

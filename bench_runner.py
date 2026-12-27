@@ -213,6 +213,9 @@ def _summary(item, orch, status, seconds, peak_mb, error=None):
         "tier3_reject": counts.get("tier3_reject", 0),
         "tier3_no_verdict": counts.get("tier3_no_verdict", 0),
         "tier3_asked_again": counts.get("tier3_asked_again", 0),
+        "tier3_second_look": counts.get("tier3_second_look", 0),                  # J-10
+        "tier3_second_look_reject": counts.get("tier3_second_look_reject", 0),
+        "tier3_same_report": counts.get("tier3_same_report", 0),
         "root_gate": counts.get("root_gate_accepted", 0),
         "arith_dispute": counts.get("tier3_arith_dispute", 0),
         "live_agents_at_end": len(getattr(orch, "live_agents", {}) or {}),

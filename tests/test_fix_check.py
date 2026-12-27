@@ -73,7 +73,9 @@ def test_the_fixed_colony_passes_and_the_refused_run_reaches_the_retry_code(make
     for fix in ("H-1", "H-3", "H-5", "H-6", "H-7", "H-9", "H-13"):
         assert got[fix].startswith("PASS"), text
     assert got["H-4"].startswith("NOT SEEN")
-    assert runs[2]["watch"].refusals == 2                       # two agents, both refused
+    # Two agents, both refused: the second handed in the same REPORT, so the judge was not asked again (J-10).
+    assert runs[2]["watch"].refusals == 1
+    assert runs[2]["watch"].orch.colony.verdict_counts["tier3_same_report"] == 1
     assert runs[0]["row"]["abandoned"] == 0
     assert (tmp_path / "refuse" / "logs" / "prompt.log").exists()
     assert len((tmp_path / "normal" / "prompts.jsonl").read_text(encoding="utf-8").splitlines()) > 3
@@ -136,6 +138,7 @@ def test_the_notebook_code_is_valid_and_uses_the_shared_colony():
             compile(cell, "cell", "exec")
     whole = "\n".join(code)
     assert len({c.get("id") for c in nb["cells"]}) == len(nb["cells"])
+    assert "is_torchao_available" not in whole
     assert "colony_factory(" in whole and "fix_check.run_one(" in whole
     assert "for name in fix_check.RUNS" in whole
     for mode in __import__("judge_desk").MODES:

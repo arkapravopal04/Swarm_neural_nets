@@ -531,6 +531,9 @@ class Orchestrator:
         # abandoned solely after missing verdicts is never labelled "rejected".
         self.MAX_NO_VERDICT_RETRIES = 2
         self.no_verdict_counts: Dict[str, int] = {}
+        # J-10: per task, each REPORT tier 3 rejected (its text and the code behind
+        # it) with that verdict. The same one again gets the same verdict.
+        self.rejected_reports: Dict[str, Dict[tuple, Dict[str, Any]]] = {}
         self.task_had_rejection: set = set()
 
         # Energy reservation, admission and the per-task ceiling. Evaluated
@@ -4975,10 +4978,12 @@ class Orchestrator:
                 self.colony.record_verdict("report_equation_false")
                 print(f"  [false-equation] {agent_id}/{task_id}: {false_note} (told to the critique).")
             code_note = "; ".join(n for n in (false_note, entity_note, literal_note) if n)
+            report_key = (" ".join(str(result).split()), str(tool_out_critique or ""), str(tool_code_critique or ""))
             verdict = ({"verdict": "warn", "tier": 2, "resubmission": True,
                         "reason": "identical REPORT resubmitted after a WARN"}
                        if previous_warned is not None and previous_warned == str(result)
-                       else None) or self._root_gate_verdict(task_id) or self.judge.decide(
+                       else None) or self._root_gate_verdict(task_id) or self._same_report_verdict(
+                task_id, report_key) or self.judge.decide(
                 agent_node,
                 output=result,
                 output_type="text",
@@ -5024,6 +5029,7 @@ class Orchestrator:
                 **({"built_on": self._built_on_results(task_id, output=result),
                     "earlier_figures": earlier_figures, "tool_code": tool_code_critique}
                    if serving.is_v2() else {}),
+                **({"second_look": True} if self.rejected_reports.get(task_id) else {}),   # J-10
             )
 
             if task_id == self.root_task_id:
@@ -5036,6 +5042,20 @@ class Orchestrator:
             no_verdict = bool(verdict.get("no_verdict"))
             ruling = ("no verdict" if no_verdict else
                       "accepted" if verdict.get("verdict") == "promote" else "rejected")
+            if verdict.get("second_look"):   # J-10
+                self.colony.record_verdict("tier3_second_look")
+                if ruling == "rejected":
+                    self.colony.record_verdict("tier3_second_look_reject")
+                print(f"  [second-look] {agent_id}/{task_id}: accepted after an earlier reject, "
+                      f"so asked again: {verdict['second_look']} ({ruling}, J-10).")
+                other = verdict["critiques"][-2 if ruling == "rejected" else -1]
+                self.colony.debit_energy(
+                    agent_id, max(1, len(str(other["reasoning"] or "")) // 100),
+                    category="tier3_recheck")
+            if (verdict.get("tier") == 3 and ruling == "rejected" and task_id
+                    and not verdict.get("same_report")):
+                self.rejected_reports.setdefault(task_id, {})[report_key] = {
+                    k: verdict.get(k) for k in ("reason", "full_reason")}
             for c in verdict.get("critiques") or ():
                 if c.get("asked_again"):
                     self.colony.record_verdict("tier3_asked_again")
@@ -5044,7 +5064,7 @@ class Orchestrator:
                     {k: c.get(k) for k in ("verdict", "asked_again", "added", "capped", "tokens", "critique")},
                     ensure_ascii=False))
 
-            if literal_note and verdict.get("tier") == 3:   # PATCH 81: the critique saw it
+            if literal_note and verdict.get("tier") == 3 and not verdict.get("same_report"):   # PATCH 81: the critique saw it
                 self.colony.record_verdict("tool_typed_literal")
                 print(f"  [typed-literal] {agent_id}/{task_id}: {literal_note} "
                       f"({ruling}, PATCH 81).")
@@ -5066,7 +5086,7 @@ class Orchestrator:
             # both sides use derivable numbers (a wrong 900 x 45 against a
             # right 900 x 50) this cannot tell which side is right.
             if (verdict.get("tier") == 3 and verdict.get("verdict") == "execute"
-                    and not no_verdict and figures_follow
+                    and not no_verdict and figures_follow and not verdict.get("same_report")
                     and self._critique_disputes_arithmetic(verdict.get("reason"), result)):
                 self.colony.record_verdict("tier3_arith_dispute")
                 print(f"  [arith-dispute] {agent_id}/{task_id}: every figure in the REPORT "
@@ -5112,7 +5132,7 @@ class Orchestrator:
                       f"the deep critique instead of warning again "
                       f"({ruling}).")
 
-            if verdict.get("tier") == 3:
+            if verdict.get("tier") == 3 and not verdict.get("same_report"):
                 critique_cost = max(1, len(str(verdict.get("reason", ""))) // 100)
                 self.colony.debit_energy(agent_id, critique_cost, category="tier3_critique")
                 print(f"  [judge tier-3 cost] agent={agent_id} deep_critique "
@@ -5652,7 +5672,7 @@ class Orchestrator:
             return full
         room = budget - len(head) - 2 - len(suffix)
         if room >= 20 and raw:
-            short = pick(raw, max_chars=room).rstrip(". ")
+            short = pick(raw, max_chars=room, **({"joined_chars": room} if tier3 else {})).rstrip(". ")
             if len(short) > room:
                 short = short[:room].rsplit(" ", 1)[0].rstrip(",;:-. ") or short[:room].rstrip(". ")
             if short:
@@ -7098,6 +7118,10 @@ class Orchestrator:
                 print(f"    rejects on an unfounded ground, re-critiqued (P71) : "
                       f"{verdicts.get('tier3_arith_recheck', 0)}"
                       f"  (accepted {verdicts.get('tier3_arith_recheck_accept', 0)})")
+                print(f"    accepts after a reject, asked twice (J-10) : "
+                      f"{verdicts.get('tier3_second_look', 0)}"
+                      f"  (rejected {verdicts.get('tier3_second_look_reject', 0)})"
+                      f"; same REPORT again, not asked : {verdicts.get('tier3_same_report', 0)}")
                 print(f"    accept rate : {accepts}/{tier3_total} ({rate:.1f}%)")
             print(f"    root roll-up accepted without critique (P68) : "
                   f"{verdicts.get('root_gate_accepted', 0)}")
@@ -7826,6 +7850,18 @@ class Orchestrator:
             if t.status == 2
         }
         return parts if len(parts) >= 2 and set(parts) <= done else []
+
+    def _same_report_verdict(self, task_id, report_key):
+        """J-10. A REPORT already rejected for this task, handed in again word for
+        word with the same code behind it: the same verdict, without a new
+        critique. The thinking judge samples, so asking again is another draw."""
+        before = self.rejected_reports.get(task_id, {}).get(report_key)
+        if before is None:
+            return None
+        self.colony.record_verdict("tier3_same_report")
+        print(f"  [same-report] {task_id}: this REPORT was already rejected for this task "
+              f"-- same verdict, judge not asked (J-10).")
+        return {"verdict": "execute", "tier": 3, "same_report": True, "critiques": [], **before}
 
     def _root_gate_verdict(self, task_id):
         """PATCH 68. The root's roll-up is accepted without the deep critique

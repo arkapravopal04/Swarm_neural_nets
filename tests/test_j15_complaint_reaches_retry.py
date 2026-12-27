@@ -119,3 +119,49 @@ def test_tier1_reject_keeps_literal_error_even_if_it_contains_a_praise_word(monk
     assert row["tier"] == 1 and row["verdict"] == "reject"
     assert "REPORT ends on a colon" in row["next_agent_told"] and "did not say why" not in row["next_agent_told"]
 
+
+
+# The GPU run of 26 December: 34 of 154 notes named the fault and left out the reason.
+@pytest.mark.parametrize("critique, reason", [
+    ("The agent's output of 800 is incorrect. The question names three days, and Sunday is left out. More.",
+     "Sunday is left out"),
+    ("The output claims the total is 800, but this is incorrect. The Sunday count is missing.", "Sunday count is missing"),
+    ("This value is wrong based on the given parameters. The answer is wrong. It leaves out Sunday.", "leaves out Sunday"),
+    ("The output gives 800, but the subtask asks for all three days. The output covers only two of them.", "only two"),
+])
+def test_a_note_that_only_says_incorrect_brings_the_reason(critique, reason, monkeypatch):
+    assert reason in told("sum-short", critique, monkeypatch)
+
+
+def test_a_bare_ruling_does_not_pull_in_praise(monkeypatch):
+    note = told("sum-short", "The agent's output of 800 people is incorrect. The arithmetic is accurate.", monkeypatch)
+    assert "accurate" not in note
+
+
+def test_a_joined_note_leaves_room_for_the_figure_code_checked(monkeypatch):
+    long = "The question names three days and every one of them has to be counted " * 4
+    row = desk.run_case(BY_ID["false-sum"], "full",
+                        lambda p: f"The agent's output of 1,400 boxes is incorrect. {long}.\n\nVERDICT: reject")
+    note = row["next_agent_told"].split("REJECTED BY REVIEW", 1)[1]
+    assert "Checked by code:" in note and "1,500" in note and len(note) <= 300
+
+
+def test_complaint_clause_respects_explicit_max_chars_and_skips_dangling_pivots():
+    from text_utils import complaint_clause, _is_bare_fault
+    long_crit = "The agent's output of 800 is incorrect. The question names three days and Sunday's 510 visitors must be added too."
+    for lim in (60, 80, 120):
+        out = complaint_clause(long_crit, max_chars=lim)
+        assert len(out) <= lim, (lim, len(out), out)
+    for trail in ("However,", "But...", "Yet, "):
+        assert complaint_clause(f"The output is incorrect. {trail}") == "The output is incorrect."
+    # Informative clauses ending with "is incorrect" / "is wrong" or multi-sentence notes are NOT bare.
+    assert not _is_bare_fault("The output of 10 is not achievable with any valid path, so the answer is incorrect.")
+    assert not _is_bare_fault("The output counts only 45 guests without the 5 helpers, so the total of 40,500 is incorrect.")
+    assert not _is_bare_fault("The output omits Sunday and gives 800, which is incorrect.")
+    assert not _is_bare_fault("The agent computed 420 + 380 = 800. This value is wrong.")
+    # Non-copula bare mismatch rulings pull in the next sentence with the actual reason.
+    mismatch = ("The output states 413.793 W, which does not match the correct calculation derived from the given parameters. "
+                "The heat-transfer rate using series resistances is 275.86 W.")
+    assert _is_bare_fault(mismatch.split(". ")[0] + ".")
+    assert "series resistances" in complaint_clause(mismatch)
+
