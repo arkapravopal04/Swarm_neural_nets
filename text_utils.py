@@ -865,10 +865,20 @@ def _abbreviation_joins(before, after) -> bool:
     return False
 
 
+def _ellipsis_joins(before, after) -> bool:
+    """True when `before` ends in '...' and `after` continues the same sentence
+    (e.g. '7.777... (70/9), but', '2.333... = 7/3', '2.933... ≈ 3')."""
+    if not re.search(r"\.{3,}$", str(before or "").rstrip()):
+        return False
+    nxt = str(after or "").lstrip()[:1]
+    return bool(nxt) and (nxt.islower() or nxt in "(=≈~+-*/×÷<>≤≥0123456789")
+
+
 def split_sentences(text) -> list:
     """`text` split into sentences on '.', '!' or '?' followed by
-    whitespace, except after an abbreviation (PATCH 38): "Rs. 750 per
-    plot." stays one sentence."""
+    whitespace, except after an abbreviation (PATCH 38) or an inline
+    ellipsis continued on the same sentence: "Rs. 750 per plot." and
+    "7.777... (70/9), but..." stay one sentence."""
     if not text:
         return []
     pieces = re.split(r'(?<=[.!?])\s+', str(text).strip())
@@ -876,7 +886,8 @@ def split_sentences(text) -> list:
     for piece in pieces:
         if not piece.strip():
             continue
-        if sentences and _abbreviation_joins(sentences[-1], piece):
+        if sentences and (_abbreviation_joins(sentences[-1], piece)
+                          or _ellipsis_joins(sentences[-1], piece)):
             sentences[-1] = f"{sentences[-1]} {piece}"
         else:
             sentences.append(piece)

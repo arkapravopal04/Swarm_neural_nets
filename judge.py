@@ -773,7 +773,6 @@ class Judge:
         tool_code=None,
         code_note=None,
         earlier_figures=None,
-        second_look=False,
     ) -> dict:
         """
         The single entry point the orchestrator calls. Aggregates all three
@@ -784,12 +783,6 @@ class Judge:
         PATCH 71. critique_check(reason) -> note or None. A tier-3 reject
         whose ground it finds checkably false is critiqued once more with
         the note shown; that second verdict is final ("arith_recheck").
-
-        J-10. second_look: an earlier REPORT for this task was rejected, so an
-        accept must hold twice: the critique is sampled again and a reject then
-        stands ("second_look" in the result). A greedy judge would only repeat
-        itself, so it is not asked. No ruling the second time, or a reject on a
-        ground code finds false ("unfounded"), leaves the accept.
 
         agent: the AgentNode being judged. Must expose `warning_count`
                (int) and `fail_reason` (str) -- decide() mutates both as a
@@ -961,7 +954,6 @@ class Judge:
         critique = self.deep_critique(output, getattr(agent, "task", None),
                                       project_goal=project_goal, **optional)
         critiques = [critique]
-        last_kwargs = optional
         # PATCH 71. One re-critique, never on an accept; code never rules.
         recheck = None
         if critique["verdict"] == "reject" and critique_check is not None:
@@ -976,31 +968,12 @@ class Judge:
                 recheck_kwargs = dict(optional)
                 existing_note = recheck_kwargs.pop("code_note", None)
                 combined_note = f"{existing_note}; {note}" if existing_note else note
-                last_kwargs = dict(recheck_kwargs, code_note=combined_note)
                 critique = self.deep_critique(output, getattr(agent, "task", None),
-                                              project_goal=project_goal, **last_kwargs)
+                                              project_goal=project_goal,
+                                              code_note=combined_note, **recheck_kwargs)
                 critiques.append(critique)
                 recheck = {"note": note, "verdict": critique["verdict"],
                            "first_reason_chars": len(str(first_reason or ""))}
-        second = None
-        if (second_look and critique["verdict"] == "accept"
-                and not getattr(self.llm_call_fn, "greedy", False)):
-            uncapped = self._last_uncapped_reasoning
-            again = self.deep_critique(output, getattr(agent, "task", None),
-                                       project_goal=project_goal, **last_kwargs)
-            critiques.append(again)
-            second = again["verdict"]
-            if second == "reject" and critique_check is not None:
-                # PATCH 71's rule here too: a reject whose ground code finds false does not count.
-                try:
-                    if critique_check(self._last_uncapped_reasoning or again["reasoning"]):
-                        second = "unfounded"
-                except Exception as exc:
-                    print(f"[Judge] WARNING: critique_check failed: {exc}")
-            if second == "reject":
-                critique = again
-            else:
-                self._last_uncapped_reasoning = uncapped
         # Only an explicit accept promotes. "unknown" stops the REPORT too, but
         # carries no_verdict so nobody records it as a reject (J-6).
         out = {"verdict": "promote" if critique["verdict"] == "accept" else "execute",
@@ -1015,6 +988,4 @@ class Judge:
                "labelled_estimates": list(labelled_estimates or [])}
         if recheck:
             out["arith_recheck"] = recheck
-        if second:
-            out["second_look"] = second
         return out

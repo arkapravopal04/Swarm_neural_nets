@@ -119,7 +119,9 @@ def test_every_row_says_what_it_ran_on_and_a_stopped_run_goes_on(tmp_path):
     rows = drill.run_arm("fast", judge, CASES, tmp_path, RUN)
     assert "out of memory" in rows[1]["error"] and all(r["run"] == RUN for r in rows)
     assert "ERRORS: 1 cases" in drill.score_rows(BY_ID, rows)
-    rows = drill.run_arm("fast", judge, CASES, tmp_path, RUN)
+    saved = []
+    rows = drill.run_arm("fast", judge, CASES, tmp_path, RUN, on_save=lambda rs: saved.append(len(rs)), save_every=1)
+    assert saved == [3]
     assert len(calls) == 4 and sorted(r["id"] for r in rows) == ["a0", "a1", "a2"]   # only the failed one again
     assert not any(r.get("error") for r in rows)
     with pytest.raises(RuntimeError, match="another run"):

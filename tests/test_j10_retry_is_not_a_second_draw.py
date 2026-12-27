@@ -56,9 +56,9 @@ def test_the_same_rejected_report_is_not_judged_again(monkeypatch):
 
 
 def test_the_same_words_with_code_behind_them_are_judged(monkeypatch):
-    c = Colony([NO, YES, YES], monkeypatch=monkeypatch)
+    c = Colony([NO, YES], monkeypatch=monkeypatch)
     c.report(RIGHT)
-    assert c.report(RIGHT, tool=("print(420+380+510)", "1310")) and len(c.calls) == 3
+    assert c.report(RIGHT, tool=("print(420+380+510)", "1310")) and len(c.calls) == 2
 
 
 def test_another_task_is_not_touched(monkeypatch):
@@ -67,55 +67,21 @@ def test_another_task_is_not_touched(monkeypatch):
     assert c.report(SHORT, task="t2") and len(c.calls) == 2
 
 
-@pytest.mark.parametrize("second, accepted", [(YES, True), (NO, False)])
-def test_an_accept_after_a_reject_must_hold_twice(second, accepted, monkeypatch):
-    c = Colony([NO, YES, second], monkeypatch=monkeypatch)
-    c.report(SHORT)
-    assert c.report(RIGHT) is accepted
-    assert len(c.calls) == 3 and c.calls[1] == c.calls[2]      # the same question, sampled again
-    assert c.count("tier3_second_look") == 1 and c.count("tier3_second_look_reject") == (not accepted)
-    assert (c.count("tier3_accept"), c.count("tier3_reject")) == ((1, 1) if accepted else (0, 2))
-
-
-def test_a_first_accept_is_asked_once(monkeypatch):
-    c = Colony([YES], monkeypatch=monkeypatch)
-    assert c.report(RIGHT) and len(c.calls) == 1
-
-
-def test_a_greedy_judge_is_not_asked_to_repeat_itself(monkeypatch):
-    c = Colony([NO, YES], greedy=True, monkeypatch=monkeypatch)
+@pytest.mark.parametrize("greedy", [True, False])
+def test_a_new_report_after_a_reject_is_asked_once(greedy, monkeypatch):
+    """Asking twice was tried: on the real model it lost more right answers than it stopped wrong ones."""
+    c = Colony([NO, YES], greedy=greedy, monkeypatch=monkeypatch)
     c.report(SHORT)
     assert c.report(RIGHT) and len(c.calls) == 2
 
 
-def test_no_ruling_the_second_time_leaves_the_accept(monkeypatch):
-    c = Colony([NO, YES, "", ""], monkeypatch=monkeypatch)
+def test_a_repeat_is_free(monkeypatch):
+    c = Colony([NO], monkeypatch=monkeypatch)
+    paid = []
+    debit = c.orch.colony.debit_energy
+    c.orch.colony.debit_energy = lambda a, n, category=None: paid.append(category) or debit(a, n, category=category)
     c.report(SHORT)
-    assert c.report(RIGHT) and not c.count("tier3_second_look_reject")
-
-
-def test_a_second_look_reject_on_false_arithmetic_does_not_count(monkeypatch):
-    false = "REASONING: The answer is wrong because 420 + 380 + 510 = 1,400.\n\nVERDICT: reject"
-    c = Colony([NO, YES, false], monkeypatch=monkeypatch)
+    assert "tier3_critique" in paid
+    del paid[:]
     c.report(SHORT)
-    assert c.report(RIGHT) and c.count("tier3_second_look") == 1 and not c.count("tier3_second_look_reject")
-
-
-def test_each_look_is_paid_for_and_a_repeat_is_free(monkeypatch):
-    def spent(*says):
-        c = Colony(says, monkeypatch=monkeypatch)
-        paid = []
-        debit = c.orch.colony.debit_energy
-        c.orch.colony.debit_energy = lambda a, n, category=None: paid.append((category, n)) or debit(a, n, category=category)
-        c.report(SHORT)
-        del paid[:]
-        c.report(SHORT if len(says) == 1 else RIGHT)
-        return [(cat, n) for cat, n in paid if cat and cat.startswith("tier3")]
-    assert [cat for cat, _ in spent(NO, YES, NO)] == ["tier3_recheck", "tier3_critique"]
-    assert spent(NO) == []
-    # When the second look accepts (or is unknown/unfounded), it must bill Call 2's length, not Call 1 twice.
-    short_yes = "REASONING: " + "A" * 50 + "\n\nVERDICT: accept"
-    long_yes = "REASONING: " + "B" * 450 + "\n\nVERDICT: accept"
-    long_no = "REASONING: " + "B" * 450 + "\n\nVERDICT: reject"
-    assert spent(NO, short_yes, long_yes) == [("tier3_recheck", 4), ("tier3_critique", 1)]
-    assert spent(NO, short_yes, long_no) == [("tier3_recheck", 1), ("tier3_critique", 4)]
+    assert not [p for p in paid if p and p.startswith("tier3")]

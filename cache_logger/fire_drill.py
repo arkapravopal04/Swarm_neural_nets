@@ -525,7 +525,7 @@ def run_one(case, arm, judge_fn):
             "prompt_sha": _sha(shared_prompt(r["prompts"][0])) if r["prompts"] else None, "prompts": r["prompts"]}
 
 
-def run_arm(arm, judge_fn, cases, out, run, seed=24):
+def run_arm(arm, judge_fn, cases, out, run, seed=24, on_save=None, save_every=5):
     """Every case through one arm, to <out>/drill_<arm>.jsonl. A stopped run goes on
     where it was, but never on top of rows from another commit, GPU or setting."""
     import contextlib
@@ -569,6 +569,8 @@ def run_arm(arm, judge_fn, cases, out, run, seed=24):
                   f"({row['seconds']}s)", flush=True)
             if n == 5:
                 print(f"  --- about {(time.time() - start) / n * (len(todo) - n) / 60:.0f} min to go ---", flush=True)
+            if on_save and save_every and n % save_every == 0:
+                on_save(list(rows))
     return rows
 
 

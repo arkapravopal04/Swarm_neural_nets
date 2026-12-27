@@ -165,3 +165,16 @@ def test_complaint_clause_respects_explicit_max_chars_and_skips_dangling_pivots(
     assert _is_bare_fault(mismatch.split(". ")[0] + ".")
     assert "series resistances" in complaint_clause(mismatch)
 
+
+
+def test_dots_inside_a_sentence_do_not_cut_its_start_off():
+    """GPU run of 27 December: a note began at "(70/9), but", after "7.777...". Made-up figures here."""
+    from text_utils import complaint_clause, _is_bare_fault
+    said = "The output of 2.33 is close to the value of 2.333... (7/3), but it is off by more than the allowed error."
+    assert complaint_clause(said).startswith("The output of 2.33 is close")
+    assert "misses" in complaint_clause("It adds the first two... However, it misses the third number.")
+    assert complaint_clause("The output of 2.33 is close to 2.333... = 7/3, not 2.33.").startswith("The output of 2.33")
+    assert complaint_clause("The output of 2.933... ≈ 3 vans, but it says 2 vans.").startswith("The output of 2.933...")
+    bare_ell = "The agent's output of 7.777... (70/9) is incorrect. The true value is 7.777193."
+    assert _is_bare_fault("The agent's output of 7.777... (70/9) is incorrect.")
+    assert "7.777193" in complaint_clause(bare_ell)

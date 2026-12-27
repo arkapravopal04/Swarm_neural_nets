@@ -5029,7 +5029,6 @@ class Orchestrator:
                 **({"built_on": self._built_on_results(task_id, output=result),
                     "earlier_figures": earlier_figures, "tool_code": tool_code_critique}
                    if serving.is_v2() else {}),
-                **({"second_look": True} if self.rejected_reports.get(task_id) else {}),   # J-10
             )
 
             if task_id == self.root_task_id:
@@ -5042,16 +5041,6 @@ class Orchestrator:
             no_verdict = bool(verdict.get("no_verdict"))
             ruling = ("no verdict" if no_verdict else
                       "accepted" if verdict.get("verdict") == "promote" else "rejected")
-            if verdict.get("second_look"):   # J-10
-                self.colony.record_verdict("tier3_second_look")
-                if ruling == "rejected":
-                    self.colony.record_verdict("tier3_second_look_reject")
-                print(f"  [second-look] {agent_id}/{task_id}: accepted after an earlier reject, "
-                      f"so asked again: {verdict['second_look']} ({ruling}, J-10).")
-                other = verdict["critiques"][-2 if ruling == "rejected" else -1]
-                self.colony.debit_energy(
-                    agent_id, max(1, len(str(other["reasoning"] or "")) // 100),
-                    category="tier3_recheck")
             if (verdict.get("tier") == 3 and ruling == "rejected" and task_id
                     and not verdict.get("same_report")):
                 self.rejected_reports.setdefault(task_id, {})[report_key] = {
@@ -7118,10 +7107,8 @@ class Orchestrator:
                 print(f"    rejects on an unfounded ground, re-critiqued (P71) : "
                       f"{verdicts.get('tier3_arith_recheck', 0)}"
                       f"  (accepted {verdicts.get('tier3_arith_recheck_accept', 0)})")
-                print(f"    accepts after a reject, asked twice (J-10) : "
-                      f"{verdicts.get('tier3_second_look', 0)}"
-                      f"  (rejected {verdicts.get('tier3_second_look_reject', 0)})"
-                      f"; same REPORT again, not asked : {verdicts.get('tier3_same_report', 0)}")
+                print(f"    a rejected REPORT handed in again, not asked (J-10) : "
+                      f"{verdicts.get('tier3_same_report', 0)}")
                 print(f"    accept rate : {accepts}/{tier3_total} ({rate:.1f}%)")
             print(f"    root roll-up accepted without critique (P68) : "
                   f"{verdicts.get('root_gate_accepted', 0)}")
@@ -7854,7 +7841,9 @@ class Orchestrator:
     def _same_report_verdict(self, task_id, report_key):
         """J-10. A REPORT already rejected for this task, handed in again word for
         word with the same code behind it: the same verdict, without a new
-        critique. The thinking judge samples, so asking again is another draw."""
+        critique. The thinking judge samples, so asking again is another draw.
+        Asking twice before a NEW report is accepted was tried and taken out: on the
+        GPU run of 27 December it lost 5 of 16 right answers and stopped 2 of 10 wrong."""
         before = self.rejected_reports.get(task_id, {}).get(report_key)
         if before is None:
             return None

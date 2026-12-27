@@ -34,18 +34,17 @@ def says(*replies, greedy=False):
 
 
 def test_looks_and_the_same_report_again():
-    row = rc.run_retry(CASE, says(YES, NO), True)
-    assert row["looks"] == ["accept", "reject"] and not row["accepted"]
+    row = rc.run_retry(CASE, says(NO), True)
+    assert row["looks"] == ["reject"] and not row["accepted"]
     assert row["calls_when_handed_in_again"] == 0 and not row["accepted_when_handed_in_again"]
     assert "sooner" in row["note"] and not row["bare"]
-    row = rc.run_retry(GOOD, says(YES, YES), True)
-    assert row["accepted"] and row["looks"] == ["accept", "accept"] and row["calls_when_handed_in_again"] is None
-    assert rc.run_retry(GOOD, says(YES, greedy=True), False)["looks"] == ["accept"]
+    row = rc.run_retry(GOOD, says(YES), True)
+    assert row["accepted"] and row["looks"] == ["accept"] and row["calls_when_handed_in_again"] is None
 
 
 def rows(tmp_path):
-    think = [{"id": "a1", "expect": "reject", "seconds": 1, **rc.run_retry(CASE, says(YES, NO), True)},
-             {"id": "a0", "expect": "accept", "seconds": 1, **rc.run_retry(GOOD, says(YES, YES), True)}]
+    think = [{"id": "a1", "expect": "reject", "seconds": 1, **rc.run_retry(CASE, says(NO), True)},
+             {"id": "a0", "expect": "accept", "seconds": 1, **rc.run_retry(GOOD, says(YES), True)}]
     fast = [{"id": "a1", "expect": "reject", "seconds": 1, **rc.run_retry(CASE, says(NO, greedy=True), False)}]
     return {"think": think, "fast": fast}
 
@@ -53,17 +52,13 @@ def rows(tmp_path):
 def test_a_good_run_passes_and_each_fault_fails(tmp_path):
     arms = rows(tmp_path)
     text = rc.report(arms, BUSY)
-    assert "FAIL" not in text and text.count("PASS") == 6
+    assert "FAIL" not in text and text.count("PASS") == 3
 
     def fails(item, change, busy=BUSY):
         bad = json.loads(json.dumps(arms))
         change(bad)
         return any(ln.startswith(item) and " FAIL " in ln for ln in rc.report(bad, busy).splitlines())
-    assert fails("J-10 twice", lambda a: a["think"][1].update(looks=["accept"], second_look=None))
-    assert fails("J-10 fast", lambda a: a["fast"][0].update(second_look="accept"))
     assert fails("J-10 same", lambda a: a["think"][0].update(calls_when_handed_in_again=1))
-    assert fails("J-10 worth it", lambda a: (a["think"][0].update(second_look="accept"), a["think"][1].update(second_look="reject")))
-    assert fails("J-10 worth it", lambda a: a["think"][0].update(second_look="accept"))   # 0 stopped, 0 lost is no win
     assert fails("J-15", lambda a: a["think"][0].update(bare=True))
     assert fails("J-11", lambda a: None, dict(BUSY, busy=[True, False, True, "timeout"]))
     assert "  think a1:" in text and "  fast  a1:" in text

@@ -112,7 +112,7 @@ def run_retry(case, judge_fn, think):
     critiques = v.get("critiques") or []
     looks = [c["verdict"] for c in critiques]
     note = (agent.fail_reason or "").removeprefix("REJECTED BY REVIEW -- ") if not accepted else None
-    return {"looks": looks, "second_look": v.get("second_look"), "accepted": accepted, "tier": v.get("tier"),
+    return {"looks": looks, "accepted": accepted, "tier": v.get("tier"),
             "calls_when_handed_in_again": again, "accepted_when_handed_in_again": again is not None and accepted_again,
             "note": note, "bare": bool(note and _is_bare_fault(note.strip())),
             "no_verdict": bool(v.get("no_verdict")), "critiques": critiques, "prompts": calls,
@@ -204,27 +204,11 @@ def report(arms, busy=None):
         out.append(f"{item:14s} {'NOT RUN' if bad is None else 'FAIL' if bad else 'PASS':8s} {text}")
     think = [r for r in arms.get("think", []) if not r.get("error")]
     fast = [r for r in arms.get("fast", []) if not r.get("error")]
-    if think:
-        first = [r for r in think if "accept" in r["looks"]]
-        once = sum(r["accepted"] and r["looks"].count("accept") < 2 and r["second_look"] not in ("unknown", "unfounded") for r in first)
-        unasked = sum(r["second_look"] is None for r in first)
-        line("J-10 twice", bool(once or unasked) if first else None,
-             f"{len(first)} accepts on a retry, {unasked} not asked again, {once} passed on one accept")
-    greedy = sum(r["second_look"] is not None for r in fast)
-    if fast:
-        line("J-10 fast", bool(greedy), f"the fast judge was asked to repeat itself {greedy} times (must be 0)")
     again = [r for r in think + fast if r["calls_when_handed_in_again"] is not None]
     if think or fast:
         slipped = sum(bool(r["calls_when_handed_in_again"] or r["accepted_when_handed_in_again"]) for r in again)
         line("J-10 same", bool(slipped) if again else None,
              f"{len(again)} rejected REPORTs handed in again, {slipped} reached the judge or passed")
-    if think:
-        wrong = [r for r in think if r["expect"] == "reject" and r["second_look"]]
-        right = [r for r in think if r["expect"] == "accept" and r["second_look"]]
-        stopped, lost = (sum(r["second_look"] == "reject" for r in g) for g in (wrong, right))
-        line("J-10 worth it", (stopped == 0 or stopped < lost) if wrong and right else None,
-             f"the second look stopped {stopped} of {len(wrong)} wrong answers the first let through, "
-             f"and lost {lost} of {len(right)} right ones (must stop at least one, and not lose more than it stops)")
     rejects = [(arm_name, r) for arm_name, rows_ in (("think", think), ("fast", fast))
                for r in rows_ if not r["accepted"] and not r["no_verdict"]]
     if rejects:
