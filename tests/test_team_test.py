@@ -158,3 +158,68 @@ def test_notebook_cells_are_valid_hardened_and_synced():
         assert "".join(nb["cells"][0]["source"]) == tt.CELL_1
         assert "".join(nb["cells"][1]["source"]) == tt.CELL_2 + (ROOT / "cache_logger" / "team_test.py").read_text(encoding="utf-8")
         assert "".join(nb["cells"][2]["source"]) == tt.CELL_3
+
+
+def test_a_reply_at_the_cap_is_closed_in_the_same_run():
+    """A second pass over a long reply filled the T4, so there must not be one."""
+    import torch
+    from transformers.generation.logits_process import (
+        TemperatureLogitsWarper,
+        TopKLogitsWarper,
+        TopPLogitsWarper,
+    )
+
+    class _Tok:
+        def decode(self, ids, skip_special_tokens=False):
+            return "".join(map(chr, ids))
+
+        def __call__(self, text, **k):
+            return {"input_ids": [ord(c) for c in text]}
+
+    eos, plen, cap = [1, 2], 2, 20
+    said = ["x" * 20, "ok</think>\nPART 1: 7", "done" + chr(1) + chr(2) * 15]
+    assert [len(r) for r in said] == [20, 20, 20]
+    ids = torch.tensor([[9, 9] + [ord(c) for c in r] for r in said])
+    step = tt.closer(_Tok(), plen, cap, "PART 1:", (1,), eos)
+    warpers = [TemperatureLogitsWarper(0.6), TopKLogitsWarper(20), TopPLogitsWarper(0.95)]
+    scores = torch.zeros(3, 128)
+    scores[:, ord("5")] = 1.0
+    assert step(ids[:, :-1], scores) is scores          # nothing is touched before the cap
+    wrote = ["", "", ""]
+    for _ in range(80):
+        s = step(ids, scores)
+        for w in warpers:
+            s = w(ids, s)
+        probs = torch.softmax(s, dim=-1)
+        assert not torch.isnan(probs).any()
+        nxt = torch.multinomial(probs, num_samples=1).squeeze(1)
+        wrote = [w + chr(t) for w, t in zip(wrote, nxt.tolist())]
+        ids = torch.cat([ids, nxt[:, None]], 1)
+    close = tt._close_prefix("x", "PART 1:", (1,))
+    assert wrote[0].startswith(close + "5")             # still thinking: told to stop, then goes on by itself
+    assert wrote[1][0] == chr(1) and set(wrote[1][1:]) == {chr(2)}   # already answered: ends immediately, then pads
+    assert set(wrote[2]) == {chr(2)}                    # already finished before cap: stays padded, never injects close
+
+    # Partial multi-part answer after </think> forces only the next missing part
+    partial = "ok</think>\nPART 1: 7"
+    ids_p = torch.tensor([[9, 9] + [ord(c) for c in partial]])
+    step_p = tt.closer(_Tok(), plen, len(partial), "PART 1:", (1, 2), eos)
+    scores_p = torch.zeros(1, 128)
+    scores_p[:, ord("8")] = 1.0
+    wrote_p = ""
+    for _ in range(20):
+        nxt = step_p(ids_p, scores_p).argmax(-1)
+        wrote_p += chr(int(nxt[0]))
+        ids_p = torch.cat([ids_p, nxt[:, None]], 1)
+    assert wrote_p.startswith("\nPART 2:8")
+
+
+def test_teller_runs_safely_on_cpu_at_interval(capsys):
+    import torch
+    tell = tt.teller(prompt_len=4)
+    ids = torch.zeros(2, 4 + tt.TELL_EVERY, dtype=torch.long)
+    out = tell(ids, None)
+    assert out.dtype == torch.bool and out.shape == (2,) and not out.any()
+    captured = capsys.readouterr().out
+    assert f"{tt.TELL_EVERY} tokens, 2 at once," in captured
+    assert "card memory" not in captured

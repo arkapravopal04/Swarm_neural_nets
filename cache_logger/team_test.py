@@ -229,8 +229,11 @@ def teller(prompt_len):
     def tell(ids, scores, **_):
         n = ids.shape[1] - prompt_len
         if n % TELL_EVERY == 0:
-            print(f"  {n} tokens, {ids.shape[0]} at once, {n / (time.time() - t0):.1f} a second each, "
-                  f"card memory {torch.cuda.max_memory_allocated() / 2**30:.1f} GB", flush=True)
+            dt = max(time.time() - t0, 1e-6)
+            mem = (f", card memory {torch.cuda.memory_allocated(ids.device) / 2**30:.1f} GB "
+                   f"(peak {torch.cuda.max_memory_allocated(ids.device) / 2**30:.1f} GB)"
+                   if ids.device.type == "cuda" else "")
+            print(f"  {n} tokens, {ids.shape[0]} at once, {n / dt:.1f} a second each{mem}", flush=True)
         return torch.zeros(ids.shape[0], dtype=torch.bool, device=ids.device)
     return tell
 
@@ -249,41 +252,67 @@ def _close_prefix(said, forced, expect=None):
     return "\n" + forced
 
 
+def closer(tok, plen, cap, forced, expect, eos):
+    """Makes a reply that reaches `cap` stop and answer, inside the same run of
+    the model. Reading the long reply again to continue it does not fit on a
+    T4: that needs memory that grows with the square of the length."""
+    import torch
+    queue, done = {}, set()
+
+    def step(ids, scores):
+        n = ids.shape[1] - plen
+        if n < cap:
+            return scores
+        if n == cap:
+            for i, row in enumerate(ids[:, plen:].tolist()):
+                if any(t in eos for t in row):
+                    done.add(i)
+                    continue
+                close = _close_prefix(tok.decode(row, skip_special_tokens=False), forced, expect=expect)
+                queue[i] = eos[:1] if close is None else list(tok(close, add_special_tokens=False)["input_ids"])
+        out = torch.full_like(scores, float("-inf"))
+        for i in range(ids.shape[0]):       # the closing words first, then the likeliest token
+            if i in done:
+                out[i, eos[-1]] = 0
+            else:
+                t = queue[i].pop(0) if queue.get(i) else int(scores[i].argmax())
+                out[i, t] = 0
+                if t in eos:
+                    done.add(i)
+        return out
+    return step
+
+
 def think(model, tok, prompts, cap, forced, expect=None):
     """One reply per prompt. A thinker that runs out of room is told to stop
     and answer, in the solo and the team runs alike."""
     import gc
     import torch
     eos = [tok.convert_tokens_to_ids(t) for t in ("<|im_end|>", "<|endoftext|>")]
-    pad = eos[-1]
-
-    def go(texts, **k):
-        enc = tok(texts, return_tensors="pt", padding=True, add_special_tokens=False).to(model.device)
-        plen = enc["input_ids"].shape[1]
-        with torch.no_grad():
-            out = model.generate(**enc, eos_token_id=eos, pad_token_id=pad,
-                                 stopping_criteria=[teller(plen)], **k)[:, plen:].tolist()
-        del enc
-        return [next((o[:i] for i, t in enumerate(o) if t in eos), o) for o in out]
-
     shown = [tok.apply_chat_template([{"role": "user", "content": p}], tokenize=False, add_generation_prompt=True,
                                      enable_thinking=True) for p in prompts]
-    first = go(shown, max_new_tokens=cap, do_sample=True, temperature=0.6, top_p=0.95, top_k=20)
+    enc = tok(shown, return_tensors="pt", padding=True, add_special_tokens=False).to(model.device)
+    plen = enc["input_ids"].shape[1]
+    if enc["input_ids"].device.type == "cuda":
+        torch.cuda.reset_peak_memory_stats(enc["input_ids"].device)
+    try:
+        with torch.no_grad():
+            out = model.generate(**enc, max_new_tokens=cap + CLOSE_TOKENS, do_sample=True, temperature=0.6, top_p=0.95,
+                                 top_k=20, eos_token_id=eos, pad_token_id=eos[-1],
+                                 logits_processor=[closer(tok, plen, cap, forced, expect, eos)],
+                                 stopping_criteria=[teller(plen)])[:, plen:].tolist()
+    finally:
+        del enc
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
     rows = []
-    for text, new in zip(shown, first):
-        said, used, capped = tok.decode(new, skip_special_tokens=False), len(new), len(new) >= cap
-        if capped:
-            close = _close_prefix(said, forced, expect=expect)
-            if close is not None:
-                gc.collect()
-                if torch.cuda.is_available():
-                    torch.cuda.empty_cache()
-                more = go([text + said + close], max_new_tokens=CLOSE_TOKENS, do_sample=False,
-                          temperature=None, top_p=None, top_k=None)[0]
-                said, used = said + close + tok.decode(more, skip_special_tokens=False), used + len(more)
+    for text, new in zip(shown, out):
+        new = next((new[:i] for i, t in enumerate(new) if t in eos), new)
+        said = tok.decode(new, skip_special_tokens=False)
         opened_think = "<think>" in text.rsplit("<|im_start|>assistant", 1)[-1]
         stored = ("<think>\n" + said) if (opened_think and "<think>" not in said) else said
-        rows.append({"text": stored, "tokens": used, "capped": capped})
+        rows.append({"text": stored, "tokens": len(new), "capped": len(new) >= cap})
     return rows
 
 
@@ -445,8 +474,10 @@ for pat in ('/*.taken', '/*.tmp', '/.ready_*'):   # left by a run that was stopp
     for f in glob.glob(OUT + pat):
         os.remove(f)
 slots = list(enumerate(('solo', 'team')))[:torch.cuda.device_count()]
+log_paths = [f'{OUT}/card{card}.log' for card, _ in slots]
+seen = {p: (os.path.getsize(p) if os.path.exists(p) else 0) for p in log_paths}
 workers, logs = [], []
-t0, n, told, shown = time.time(), -1, 0, {}
+t0, n, told = time.time(), -1, 0
 try:
     for idx, (card, first) in enumerate(slots):
         env = dict(os.environ, CUDA_VISIBLE_DEVICES=str(card),
@@ -473,14 +504,25 @@ try:
         if done != n:
             n = done
             print(f'{(time.time() - t0) / 60:5.0f} min: {n} of 10 pieces done', flush=True)
-        if time.time() - told > 120:         # what each card said last
+        if time.time() - told > 120:         # print new milestones + latest pace line per card
             told = time.time()
-            for f in sorted(glob.glob(OUT + '/*.log')):
-                with open(f, encoding='utf-8', errors='replace') as fh:
-                    said = fh.read().strip().splitlines()
-                if said and shown.get(f) != said[-1]:
-                    shown[f] = said[-1]
-                    print(f'{(time.time() - t0) / 60:5.0f} min: {os.path.basename(f)[:5]} {said[-1].strip()[:150]}', flush=True)
+            for f in log_paths:
+                if not os.path.exists(f):
+                    continue
+                with open(f, 'rb') as fh:
+                    fh.seek(seen[f])
+                    chunk = fh.read()
+                cut = chunk.rfind(b'\\n')
+                if cut < 0:
+                    continue
+                seen[f] += cut + 1
+                raw_lines = chunk[:cut].decode('utf-8', errors='replace').split('\\n')
+                lines = [l.rsplit('\\r', 1)[-1] for l in raw_lines if l.rsplit('\\r', 1)[-1].strip()]
+                events = [l for l in lines if not (l.startswith('  ') and ' tokens, ' in l)]
+                paces = [l for l in lines if l.startswith('  ') and ' tokens, ' in l]
+                tag = os.path.splitext(os.path.basename(f))[0]
+                for l in events[-8:] + paces[-1:]:
+                    print(f'{(time.time() - t0) / 60:5.0f} min: {tag} {l.strip()[:150]}', flush=True)
 finally:
     for w in workers:
         if w.poll() is None:
