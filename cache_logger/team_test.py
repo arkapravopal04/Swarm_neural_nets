@@ -218,6 +218,23 @@ def load():
     return model, tok
 
 
+TELL_EVERY = 500
+
+
+def teller(prompt_len):
+    """Prints the pace while a reply is written. It never stops one."""
+    import torch
+    t0 = time.time()
+
+    def tell(ids, scores, **_):
+        n = ids.shape[1] - prompt_len
+        if n % TELL_EVERY == 0:
+            print(f"  {n} tokens, {ids.shape[0]} at once, {n / (time.time() - t0):.1f} a second each, "
+                  f"card memory {torch.cuda.max_memory_allocated() / 2**30:.1f} GB", flush=True)
+        return torch.zeros(ids.shape[0], dtype=torch.bool, device=ids.device)
+    return tell
+
+
 def _close_prefix(said, forced, expect=None):
     """Continuation prefix when generation hit `cap`, or None if every expected
     part was already answered after </think>."""
@@ -244,7 +261,8 @@ def think(model, tok, prompts, cap, forced, expect=None):
         enc = tok(texts, return_tensors="pt", padding=True, add_special_tokens=False).to(model.device)
         plen = enc["input_ids"].shape[1]
         with torch.no_grad():
-            out = model.generate(**enc, eos_token_id=eos, pad_token_id=pad, **k)[:, plen:].tolist()
+            out = model.generate(**enc, eos_token_id=eos, pad_token_id=pad,
+                                 stopping_criteria=[teller(plen)], **k)[:, plen:].tolist()
         del enc
         return [next((o[:i] for i, t in enumerate(o) if t in eos), o) for o in out]
 
@@ -343,6 +361,7 @@ def run(args):
                 continue
             try:
                 torch.manual_seed(_chunk_seed(name))
+                print(f"starting {name}", flush=True)
                 t = time.time()
                 rows = run_chunk(arm, [jobs[i] for i in ids], lambda p, **k: think(model, tok, p, **k))
                 for row in rows:
@@ -427,7 +446,7 @@ for pat in ('/*.taken', '/*.tmp', '/.ready_*'):   # left by a run that was stopp
         os.remove(f)
 slots = list(enumerate(('solo', 'team')))[:torch.cuda.device_count()]
 workers, logs = [], []
-t0, n = time.time(), -1
+t0, n, told, shown = time.time(), -1, 0, {}
 try:
     for idx, (card, first) in enumerate(slots):
         env = dict(os.environ, CUDA_VISIBLE_DEVICES=str(card),
@@ -454,6 +473,14 @@ try:
         if done != n:
             n = done
             print(f'{(time.time() - t0) / 60:5.0f} min: {n} of 10 pieces done', flush=True)
+        if time.time() - told > 120:         # what each card said last
+            told = time.time()
+            for f in sorted(glob.glob(OUT + '/*.log')):
+                with open(f, encoding='utf-8', errors='replace') as fh:
+                    said = fh.read().strip().splitlines()
+                if said and shown.get(f) != said[-1]:
+                    shown[f] = said[-1]
+                    print(f'{(time.time() - t0) / 60:5.0f} min: {os.path.basename(f)[:5]} {said[-1].strip()[:150]}', flush=True)
 finally:
     for w in workers:
         if w.poll() is None:
