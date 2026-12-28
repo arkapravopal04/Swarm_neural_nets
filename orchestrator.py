@@ -51,8 +51,10 @@ from text_utils import (
     ask_coverage,
     figure_values,
     request_figure_labels,
+    request_all_figure_labels,
     request_asks,
     request_ask_groups,
+    asks_built_on,
     asked_text,
     same_question,
     split_sentences,
@@ -779,7 +781,7 @@ class Orchestrator:
         for task in ready_tasks:
             if getattr(task, 'agent_id', None) is None:
                 parent_id = self._parent_agent_id_for_task(task)
-                ghost_ctx = self._child_ghost_context(task.dependencies)
+                ghost_ctx = self._child_ghost_context(self._context_dependencies(task))
                 if self.spawn_agent(role=task.required_role, task_id=task.task_id, parent_id=parent_id, ghost_context=ghost_ctx) is None:
                     self._close_unstartable_child(task.task_id, parent_id)
 
@@ -1193,8 +1195,11 @@ class Orchestrator:
                 live_agent.latent_pool = self.memory_pool
                 pending_ids = []
                 seen_ids = set()
-                for dep_id in (getattr(task_node, "dependencies", None) or []):
-                    if dep_id not in seen_ids and self.memory_pool.has(dep_id):
+                for dep_id in self._context_dependencies(task_node):
+                    dep_node = self.task_graph.tasks.get(dep_id)
+                    if (dep_id not in seen_ids
+                            and getattr(dep_node, "status", None) != 3
+                            and self.memory_pool.has(dep_id)):
                         seen_ids.add(dep_id)
                         pending_ids.append(dep_id)
                 if role == "decomposer":
@@ -1557,7 +1562,7 @@ class Orchestrator:
     def _supporting_task_ids(self, task_id: str) -> set:
         """Task IDs this task builds on: dependencies, direct children, and borrowed tasks."""
         task = self.task_graph.tasks.get(task_id)
-        deps = set(getattr(task, "dependencies", None) or ()) if task is not None else set()
+        deps = set(self._context_dependencies(task))
         borrowed = set(self.borrowed_tasks.get(task_id, []) or ())
         children = {
             tid for tid, t in self.task_graph.tasks.items()
@@ -1584,6 +1589,17 @@ class Orchestrator:
             for dep in self._supporting_completed_tasks(task.task_id):
                 parts.append(str(dep.result))
         return "\n".join(parts)
+
+    def _context_dependencies(self, task: Optional[TaskNode]) -> list:
+        """The prerequisites whose results a task is shown: its own, then the
+        ones each task above it was given (D-19). A subtask used to lose what
+        its parent had been told to use."""
+        out, seen = [], set()
+        while task is not None and task.task_id not in seen:
+            seen.add(task.task_id)
+            out += [d for d in (task.dependencies or []) if d not in out]
+            task = self.task_graph.tasks.get(task.parent_task_id)
+        return out
 
     def _build_dependency_context(self, dependencies: Optional[list]) -> str:
         if not dependencies:
@@ -1695,7 +1711,7 @@ class Orchestrator:
         self.task_graph.add_task(child_node)
 
         if self.spawn_agent(role=role, task_id=task_id, parent_id=parent_id,
-                            ghost_context=self._child_ghost_context(dependencies)) is None:
+                            ghost_context=self._child_ghost_context(self._context_dependencies(child_node))) is None:
             self._close_unstartable_child(task_id, parent_id)
 
     # PATCH 62. At most this many figures go into one critique prompt.
@@ -1859,16 +1875,40 @@ class Orchestrator:
     def _labelled_derivations(self, labels, result):
         """PATCH 71. Each equation `result` itself writes whose arithmetic is
         right at the decimals written (J-9), operands labelled from the request's own wording (`labels`,
-        request_figure_labels): "45 x 900 = 40,500" -> "40,500 = 45
-        [students] x 900 [rupees per person]". Only the REPORT's own working
-        -- classify_figures' first matching pair wrote a correct 45,000 as
-        "3 [trip] x 15,000"."""
+        request_figure_labels or request_all_figure_labels): "45 x 900 = 40,500" ->
+        "40,500 = 45 [students] x 900 [rupees per person]". When a figure has
+        multiple distinct meanings in the request (e.g. '4 villages' and '4 doctors'),
+        all meanings are shown ('4 [villages / doctors]') so one meaning never
+        mislabels another."""
         from text_utils import _format_figure
+
+        def _suffix(entry):
+            parts = str(entry or "").split(" ", 1)
+            if len(parts) == 2 and parts[1].strip():
+                return parts[1].strip()
+            if "-" in parts[0]:
+                return parts[0].split("-", 1)[1].strip()
+            return ""
 
         def show(token):
             value = float(token.replace(",", ""))
-            label = labels.get(value, "").split(" ", 1)
-            return _format_figure(value) + (f" [{label[1]}]" if len(label) == 2 else "")
+            raw_lbl = labels.get(value)
+            if not raw_lbl:
+                return _format_figure(value)
+            entries = raw_lbl if isinstance(raw_lbl, (list, tuple)) else [raw_lbl]
+            # Avoid attaching a percentage mention ("10% extra buffer") to a
+            # non-percentage integer operand ("10") when non-percentage labels exist.
+            non_pct = [e for e in entries if not str(e).split(" ", 1)[0].endswith("%")]
+            if non_pct:
+                entries = non_pct
+            meanings = []
+            for entry in entries:
+                s = _suffix(entry)
+                if s and s.lower() not in {m.lower() for m in meanings}:
+                    meanings.append(s)
+            if not meanings:
+                return _format_figure(value)
+            return f"{_format_figure(value)} [{' / '.join(meanings[:3])}]"
 
         out = []
         for claim in self._arith_claims(result):
@@ -1884,6 +1924,85 @@ class Orchestrator:
                              for p in parts)
             out.append(f"{_format_figure(claimed)}{unit} = {shown}{rounded}")
         return out
+
+    _TOTAL_SUM_HINT_RE = re.compile(
+        r"\b(?:total|combined|overall|altogether|sum|grand\s+total)\b", re.IGNORECASE
+    )
+    _ALT_OPTION_HINT_RE = re.compile(
+        r"\b(?:vs\.?|versus|instead\s+of|rather\s+than|compared\s+(?:to|with)|"
+        r"cheaper\s+than|more\s+expensive|alternative|rejected|discarded|option)\b",
+        re.IGNORECASE,
+    )
+    _MONEY_UNIT_RE = re.compile(
+        r"(?:\b(?:rupees?|rs\.?|inr|dollars?|usd|eur|euros?|gbp|pounds?|"
+        r"cost|costs|pay|allowance|allowances|fee|fees|budget|price|rent|"
+        r"expense|expenses|revenue|profit|balance)\b|[$€£₹])",
+        re.IGNORECASE,
+    )
+    _NON_MONEY_UNIT_RE = re.compile(
+        r"\b(?:hours?|hrs?|minutes?|mins?|days?|shifts?|residents?|patients?|"
+        r"students?|teachers?|nurses?|doctors?|doses?|loaves?|plots?|vans?|"
+        r"trucks?|km|meters?|kg|liters?)\b",
+        re.IGNORECASE,
+    )
+
+    def _omitted_subtotal_note(self, result: str) -> str:
+        """Flag when a REPORT computes an intermediate multiplication subtotal
+        (e.g. doctor pay = 4 * 5 * 2,500 = 50,000) and then writes a total sum
+        (e.g. 84,000 + 316,800 + 75,000 = 475,800) that drops that subtotal."""
+        from text_utils import _format_figure
+
+        text = str(result or "")
+        sentences = split_sentences(text) or [text]
+        computed = []      # (claimed_val, operands_set, lhs, is_sum, sent_idx, sent)
+        for s_idx, sent in enumerate(sentences):
+            for claim in self._arith_claims(sent):
+                lhs, claimed, operands, _, percent = claim
+                if percent or self._claim_right(claim) is None or self._claim_false(claim) is not None:
+                    continue
+                is_pure_sum = ("+" in lhs and not any(op in lhs for op in ("-", "*", "/", "x", "X", "×"))
+                               and len(operands) >= 2)
+                computed.append((float(claimed), {float(x) for x in operands}, lhs, is_pure_sum, s_idx, sent))
+        if len(computed) < 2:
+            return ""
+        # Check each total-labelled pure sum against earlier computed subtotals.
+        for idx, (tot_val, addends, tot_lhs, is_sum, tot_s_idx, tot_sent) in enumerate(computed):
+            if not is_sum or not self._TOTAL_SUM_HINT_RE.search(tot_sent):
+                continue
+            tot_is_money = bool(self._MONEY_UNIT_RE.search(tot_sent))
+            # Values already absorbed into the sum (directly or through intermediate chains).
+            consumed = set(addends) | {tot_val}
+            for _ in range(len(computed)):
+                changed = False
+                for c_val, c_ops, _, _, _, _ in computed[:idx]:
+                    if c_val in consumed:
+                        before = len(consumed)
+                        consumed |= c_ops
+                        if len(consumed) > before:
+                            changed = True
+                if not changed:
+                    break
+            missing = []
+            for c_val, _, c_lhs, c_is_sum, _, c_sent in computed[:idx]:
+                if c_is_sum or c_val <= 10 or c_val in consumed:
+                    continue
+                # Only flag multiplication subtotals (qty * unit_cost = subtotal),
+                # never quotients/rates (e.g. 1600 / 5 = 320 hours).
+                if "/" in c_lhs or not any(op in c_lhs for op in ("*", "x", "X", "×")):
+                    continue
+                if self._ALT_OPTION_HINT_RE.search(c_sent):
+                    continue
+                if tot_is_money and not self._MONEY_UNIT_RE.search(c_sent) and self._NON_MONEY_UNIT_RE.search(c_sent):
+                    continue
+                if c_val not in missing:
+                    missing.append(c_val)
+            if missing:
+                shown = ", ".join(_format_figure(v) for v in missing[:3])
+                return (f"Subtotal check: the OUTPUT computed {shown} earlier "
+                        f"but did not include it in the total {tot_lhs} = "
+                        f"{_format_figure(tot_val)}; verify whether a required "
+                        f"item was omitted from the total.")
+        return ""
 
     def _project_goal_text(self) -> Optional[str]:
         """PATCH 8. The goal as one short line: what the tier-3 prompt shows when there
@@ -2137,7 +2256,7 @@ class Orchestrator:
             if (live_agent is None or getattr(live_agent, "thought_process", "")
                     or getattr(live_agent, "non_terminal_cycles", 0)):
                 continue
-            context = self._child_ghost_context(dep_task.dependencies)
+            context = self._child_ghost_context(self._context_dependencies(dep_task))
             if context and context != getattr(live_agent, "ghost_context", None):
                 live_agent.ghost_context = context
                 self.colony.record_verdict("dependency_context_threaded")
@@ -2146,7 +2265,9 @@ class Orchestrator:
                       f"threaded into its context.")
             if self.memory_pool is not None:
                 dep_ids = list(dict.fromkeys(
-                    d for d in (dep_task.dependencies or []) if self.memory_pool.has(d)
+                    d for d in self._context_dependencies(dep_task)
+                    if getattr(self.task_graph.tasks.get(d), "status", None) != 3
+                    and self.memory_pool.has(d)
                 ))
                 if dep_ids:
                     live_agent.latent_pool = self.memory_pool
@@ -3321,27 +3442,36 @@ class Orchestrator:
     # set it.
     ASK_EMBED_COVERED = 0.55
 
-    def _closest_plan_item_cosine(self, ask, prepared):
-        """PATCH 44. Highest cosine between `ask` and a batch item or an
-        existing root child, or None without an embedder. An item is compared
-        ask by ask (not the background it quotes), and each of its asks speaks
-        only for the request part it is closest to: questions in one request
-        share their subject, so "find the doses for 1,600 residents" is also
-        close to "find the nurse hours for the residents"."""
+    def _closest_plan_item(self, ask, prepared, parent_id=None):
+        """PATCH 44 / D-17. (highest_cosine, task_id) between `ask` and a batch
+        item, root child, queued overflow item, or borrowed root task, or
+        (None, None) without an embedder. An item is compared ask by ask (not
+        the background it quotes), and each of its asks speaks only for the
+        request part it is closest to: questions in one request share their
+        subject, so "find the doses for 1,600 residents" is also close to
+        "find the nurse hours for the residents"."""
         if self.embed_model is None:
-            return None
+            return None, None
         ask_vec = self._embed_description(ask)
         if ask_vec is None:
-            return None
-        items = [d for _, d, _ in prepared]
-        items += [n.description for n in self.task_graph.tasks.values()
+            return None, None
+        items = [(d, t) for _, d, t in prepared if d]
+        items += [(n.description, n.task_id) for n in self.task_graph.tasks.values()
                   if n.parent_task_id == self.root_task_id and n.description]
+        if parent_id:
+            items += [(str(kw.get("description") or ""), kw.get("task_id"))
+                      for kw in self.pending_overflow.get(parent_id, [])
+                      if kw.get("description")]
+        items += [(n.description, n.task_id)
+                  for tid in self.borrowed_tasks.get(self.root_task_id, [])
+                  for n in (self.task_graph.tasks.get(tid),)
+                  if n is not None and n.description]
         parts = request_asks((self.spec or {}).get("raw_text") or "")
         for a in parts:
             if a not in self._ask_vectors:
                 self._ask_vectors[a] = self._embed_description(a)
-        best = 0.0
-        for description in items:
+        best, best_tid = 0.0, None
+        for description, tid in items:
             for piece in request_asks(description) or [description]:
                 vec = self._embed_description(piece)
                 score = _cosine(ask_vec, vec)
@@ -3349,8 +3479,14 @@ class Orchestrator:
                     continue
                 if any((_cosine(self._ask_vectors[a], vec) or 0.0) > score for a in parts if a != ask):
                     continue
-                best = max(best, score)
-        return best if items else None
+                if score > best:
+                    best, best_tid = score, tid
+        return (best, best_tid) if items else (None, None)
+
+    def _closest_plan_item_cosine(self, ask, prepared):
+        """PATCH 44. Highest cosine between `ask` and a batch item or an
+        existing root child, or None without an embedder."""
+        return self._closest_plan_item(ask, prepared)[0]
 
     # PATCH 63. A task belongs to one request part when that part is at least
     # this close by embedding and this much closer than the next (runs 20-21:
@@ -3479,6 +3615,9 @@ class Orchestrator:
                   and n.status in (0, 1, 2, 3) and n.description]
         texts += [str(kw.get("description") or "")
                   for kw in self.pending_overflow.get(parent_id, [])]
+        texts += [n.description for tid in self.borrowed_tasks.get(self.root_task_id, [])
+                  for n in (self.task_graph.tasks.get(tid),)
+                  if n is not None and n.status in (0, 1, 2, 3) and n.description]
         covered_by_any = {}
         for text in texts:
             # Only what a subtask ASKS covers a part. One that quoted the
@@ -3486,7 +3625,7 @@ class Orchestrator:
             # cover the nurse and budget questions nobody was working on.
             for ask, _, covered in ask_coverage(asks, asked_text(text), distinctive=True):
                 covered_by_any[ask] = covered_by_any.get(ask, False) or covered
-        missing = []
+        missing, embed_makers = [], {}
         for i, ask in enumerate(asks):
             if ask not in covered_by_any or covered_by_any[ask]:
                 continue  # unscorable (too few stems) or already covered
@@ -3494,8 +3633,12 @@ class Orchestrator:
             # member should pay annually to break even" for the fee part)
             # reads as uncovered. When the embedder is up, a batch item or
             # root child this close to the part covers it.
-            best = self._closest_plan_item_cosine(ask, prepared)
+            best, best_tid = self._closest_plan_item(ask, prepared, parent_id=parent_id)
             if best is not None and best >= self.ASK_EMBED_COVERED:
+                if best_tid:
+                    node = self.task_graph.tasks.get(best_tid)
+                    if node is None or node.status in (0, 1, 2):
+                        embed_makers.setdefault(i, []).append(best_tid)
                 self.colony.record_verdict("root_request_part_paraphrased")
                 print(f"  [request-coverage] part {ask[:60]!r} reads as uncovered "
                       f"by words but a plan item is {best:.3f} close by "
@@ -3518,7 +3661,7 @@ class Orchestrator:
                 together.append(by_sentence[key])
             by_sentence[key].append((i, ask))
         full_words = {ask: full for g in groups for ask, full in g}
-        added = []
+        added, added_parts = [], []
         for parts in together:
             i = parts[0][0]
             description = ", and ".join(full_words[ask].rstrip(" .") for _, ask in parts)
@@ -3529,10 +3672,60 @@ class Orchestrator:
                    "task": description, "dependencies": [], "_request_part": True}
             label_to_id[label] = task_id
             added.append((sub, description, task_id))
+            added_parts.append([p for p, _ in parts])
         # The user's parts go FIRST: admission cuts a batch from its tail
         # and the fan-out cap queues from it, so the decomposer's own items,
-        # not the request's, are the ones deferred or dropped.
-        prepared = [entry for entry in added] + list(prepared)
+        # not the request's, are the ones deferred or dropped. Only the batch
+        # items that an added part depends on (and their own prerequisites in
+        # the batch, explicit or sequential-default) move ahead of `added`, so
+        # unrelated filler items never push the user's request parts off the tail.
+        needed_ids = self._link_added_parts(
+            asks, added, added_parts, prepared, label_to_id,
+            parent_id=parent_id, extra_makers=embed_makers,
+        )
+        if needed_ids:
+            batch_idx = {tid: idx for idx, (_, _, tid) in enumerate(prepared)}
+            explicit_labels = {str(s.get("label") or "").strip() for s, _, _ in prepared} - {""}
+            lower_labels = {str(k).lower(): v for k, v in label_to_id.items()}
+            stack = list(needed_ids)
+            while stack:
+                idx = batch_idx.get(stack.pop())
+                if idx is None:
+                    continue
+                sub_entry = prepared[idx][0]
+                if "dependencies" not in sub_entry:
+                    if idx > 0:
+                        prev_tid = prepared[idx - 1][2]
+                        if prev_tid not in needed_ids:
+                            needed_ids.add(prev_tid)
+                            stack.append(prev_tid)
+                else:
+                    raw = sub_entry.get("dependencies")
+                    raw_list = [raw] if isinstance(raw, str) else list(raw or ())
+                    for dep in raw_list:
+                        if not isinstance(dep, (str, int)):
+                            continue
+                        k = str(dep).strip()
+                        if k.isdigit() and k not in explicit_labels and self._earlier_subtask_labelled(self.root_task_id, k):
+                            continue
+                        dep_tid = label_to_id.get(k) or lower_labels.get(k.lower())
+                        if dep_tid in batch_idx and dep_tid not in needed_ids:
+                            needed_ids.add(dep_tid)
+                            stack.append(dep_tid)
+            # Preserve sequential-default for any unmoved item whose original
+            # predecessor moved ahead of `added`.
+            for idx in range(1, len(prepared)):
+                sub_entry, _, tid = prepared[idx]
+                if tid not in needed_ids and "dependencies" not in sub_entry:
+                    orig_prev = prepared[idx - 1][2]
+                    if orig_prev in needed_ids:
+                        sub_entry["dependencies"] = [orig_prev]
+                        label_to_id.setdefault(orig_prev, orig_prev)
+            before = [entry for entry in prepared if entry[2] in needed_ids]
+            rest = [entry for entry in prepared if entry[2] not in needed_ids]
+            prepared = before + list(added) + rest
+        else:
+            prepared = list(added) + list(prepared)
         added = [description for _, description, _ in added]
         for description in added:
             self.colony.record_verdict("root_request_part_added")
@@ -3541,6 +3734,63 @@ class Orchestrator:
         if asks:
             self.colony.record_verdict("root_spawn_coverage_checked")
         return prepared
+
+    def _link_added_parts(self, asks, added, added_parts, prepared, label_to_id,
+                          parent_id=None, extra_makers=None) -> set:
+        """D-17. Makes each part the code added wait for the tasks that work out
+        what it refers to ("the cheaper transport"), whoever planned them.
+        Returns the set of batch task_ids that added parts wait on. Only an
+        earlier part of the request is ever waited for, so two added parts
+        cannot wait for each other."""
+        request = self.spec.get("raw_text") or ""
+        makers = {}                             # part of the request -> task ids
+        for (_, _, task_id), parts in zip(added, added_parts):
+            for part in parts:
+                makers.setdefault(part, []).append(task_id)
+        for part, tids in (extra_makers or {}).items():
+            for tid in tids:
+                makers.setdefault(part, []).append(tid)
+        known = [(d, t) for _, d, t in prepared]
+        known += [(n.description, n.task_id) for n in self.task_graph.direct_children(self.root_task_id)
+                  if n.status in (0, 1, 2) and n.description]
+        if parent_id:
+            known += [(str(kw.get("description") or ""), kw.get("task_id"))
+                      for kw in self.pending_overflow.get(parent_id, [])
+                      if kw.get("description") and kw.get("task_id")]
+        known += [(n.description, n.task_id)
+                  for tid in self.borrowed_tasks.get(self.root_task_id, [])
+                  for n in (self.task_graph.tasks.get(tid),)
+                  if n is not None and n.status in (0, 1, 2) and n.description]
+        ask_idx = {ask: idx for idx, ask in enumerate(asks)}
+        short_asks = [(idx, content_stems(ask)) for idx, ask in enumerate(asks)
+                      if len(content_stems(ask)) == 1]
+        for description, task_id in known:
+            asked = asked_text(description)
+            for ask, _, covered in ask_coverage(asks, asked, distinctive=True):
+                if covered:
+                    makers.setdefault(ask_idx[ask], []).append(task_id)
+            if short_asks:
+                desc_stems = content_stems(asked)
+                for idx, stems in short_asks:
+                    if stems <= desc_stems:
+                        makers.setdefault(idx, []).append(task_id)
+        batch_ids = {t for _, _, t in prepared}
+        needed_batch_ids = set()
+        for (sub, description, task_id), parts in zip(added, added_parts):
+            needs = asks_built_on(description, asks[:min(parts)], request)
+            wanted = list(dict.fromkeys(t for part in needs for t in makers.get(part, []) if t != task_id))
+            if not wanted:
+                continue
+            sub["dependencies"] = wanted
+            for t in wanted:
+                if t not in self.task_graph.tasks:
+                    label_to_id.setdefault(t, t)    # resolved, and re-pointed, like any label
+                if t in batch_ids:
+                    needed_batch_ids.add(t)
+            self.colony.record_verdict("request_part_linked")
+            print(f"  [request-coverage] {description[:60]!r} builds on an earlier "
+                  f"part -- it waits for {len(wanted)} subtask(s).")
+        return needed_batch_ids
 
     # PATCH 42. A run of this many consecutive words (normalize_words) shared
     # with a completed sibling's result marks a subtask as that result pasted
@@ -4071,6 +4321,9 @@ class Orchestrator:
         # A position ("0", "1") names an item only where no label does. The two
         # used to share one dictionary, so in a batch labelled "1", "2", "3"
         # the second item's position took over the first item's label.
+        # Keep track of positional-only keys so an earlier batch's explicit
+        # numeric label ("0", "1") wins over this batch's fallback positions.
+        positional_only = set(position_to_id) - set(label_to_id)
         label_to_id = {**position_to_id, **label_to_id}
 
         proceed, off_topic = self._screen_derived_subtask_batch(
@@ -4127,7 +4380,8 @@ class Orchestrator:
         admitted_ids = {task_id for _, _, task_id in prepared} | reused_ids
 
         resolved_entries = self._resolve_batch_dependencies(
-            prepared, label_to_id, admitted_ids, parent_id
+            prepared, label_to_id, admitted_ids, parent_id,
+            positional_keys=positional_only,
         )
 
         resolved_entries = self._topo_sort_spawn_entries(resolved_entries)
@@ -4161,10 +4415,37 @@ class Orchestrator:
         text = text.lower().replace("_", " ").replace("-", " ")
         return re.findall(r"\d+|(?<![a-z])[a-z](?![a-z])", text)
 
+    def _earlier_subtask_labelled(self, spawner_task_id: Optional[str], label: str) -> Optional[str]:
+        """The subtask an earlier batch of this decomposer gave `label` (D-18):
+        the newest one that did not fail, else the newest. Direct children only:
+        a borrowed task carries the label its own spawner gave it, not ours."""
+        key = str(self._short_label(label) or "").lower()
+        found = [t for t in self.task_graph.direct_children(spawner_task_id)
+                 if key and str(t.label or "").lower() == key] if spawner_task_id else []
+        found = [t for t in found if t.status != 3] or found
+        return found[-1].task_id if found else None
+
     def _resolve_batch_dependencies(self, prepared: list, label_to_id: dict,
-                                    admitted_ids: set, parent_id: Optional[str]) -> list:
+                                    admitted_ids: set, parent_id: Optional[str],
+                                    positional_keys: Optional[set] = None) -> list:
         spawner = self.colony.get_agent(parent_id) if parent_id else None
         spawner_task_id = getattr(spawner, "task_id", None)
+        overflow_ids = {
+            kw.get("task_id")
+            for kw in self.pending_overflow.get(parent_id, [])
+            if kw.get("task_id")
+        } if parent_id else set()
+        pos_keys = (
+            set(positional_keys)
+            if positional_keys is not None
+            else ({k for k in label_to_id if str(k).isdigit()}
+                  - {str(s.get("label") or "").strip() for s, _, _ in prepared})
+        )
+        explicit_lower = {
+            str(k).lower(): v
+            for k, v in label_to_id.items()
+            if k not in pos_keys
+        }
         resolved_entries = []
         for i, (sub, description, task_id) in enumerate(prepared):
             if "dependencies" in sub:
@@ -4197,7 +4478,23 @@ class Orchestrator:
                 dep_key = str(dep).strip()
                 if not dep_key:
                     continue
-                dep_id = label_to_id.get(dep_key)
+                # Priority: explicit current-batch label (exact, then case-insensitive),
+                # exact task_id already in the graph, earlier-batch explicit label of
+                # this decomposer, current-batch positional index, then fuzzy spelling.
+                dep_id = label_to_id.get(dep_key) if dep_key not in pos_keys else None
+                if dep_id is None:
+                    dep_id = explicit_lower.get(dep_key.lower())
+                if dep_id is None and (dep_key in self.task_graph.tasks or dep_key in overflow_ids):
+                    dep_id = dep_key
+                    admitted_ids.add(dep_id)
+                if dep_id is not None and dep_id in overflow_ids:
+                    admitted_ids.add(dep_id)
+                if dep_id is None:
+                    dep_id = self._earlier_subtask_labelled(spawner_task_id, dep_key)
+                    if dep_id is not None:
+                        admitted_ids.add(dep_id)
+                if dep_id is None and dep_key in pos_keys:
+                    dep_id = label_to_id.get(dep_key)
                 if dep_id is None:
                     normalized_dep = normalize_identifier(
                         dep_key, list(label_to_id.keys()), cutoff=0.75, strip_chars=""
@@ -4206,9 +4503,6 @@ class Orchestrator:
                     if normalized_dep and (self._label_marks(normalized_dep)
                                            == self._label_marks(dep_key)):
                         dep_id = label_to_id.get(normalized_dep)
-                if dep_id is None and dep_key in self.task_graph.tasks:
-                    dep_id = dep_key
-                    admitted_ids.add(dep_id)
                 if dep_id and dep_id == task_id:
                     continue
                 if dep_id and spawner_task_id and self._task_waits_on(dep_id, spawner_task_id):
@@ -4875,13 +5169,15 @@ class Orchestrator:
             # PATCH 71. Request labels for the checked arithmetic, and the
             # agent's last tool output -- shown; under v2 also a grounding source.
             supplies_data = bool((self.spec or {}).get("supplies_data"))
-            labels = (request_figure_labels((self.spec or {}).get("raw_text") or "")
-                      if supplies_data else {})
-            request_labels = list(labels.values())[:self.MAX_REQUEST_LABELS] or None
+            all_labels = (request_all_figure_labels((self.spec or {}).get("raw_text") or "")
+                          if supplies_data else {})
+            request_labels = [
+                lbl for lst in all_labels.values() for lbl in lst
+            ][:self.MAX_REQUEST_LABELS] or None
             derivations = []
             if supplies_data:
                 try:
-                    derivations = self._labelled_derivations(labels, str(result))
+                    derivations = self._labelled_derivations(all_labels, str(result))
                 except Exception:
                     derivations = []
             estimates = []  # PATCH 77: filled by _ungrounded_figures
@@ -4903,8 +5199,7 @@ class Orchestrator:
                 said = {v for t in support for v in figure_values(str(t.result))}
                 # An earlier figure typed into the code and printed is still only an earlier figure.
                 # Ignore small integers (<= 10) such as loop counters or `total = 0`, matching typed_literal_note.
-                args = getattr(tool_holder, "last_tool_args", None)
-                code = str((args.get("code_string") if isinstance(args, dict) else None) or "")
+                code = self._all_successful_tool_code(tool_holder)
                 typed = set(figure_values(_code_without_comments_or_asserts(code))) & said
                 typed -= set(figure_values((self.spec or {}).get("raw_text") or ""))
                 typed = {v for v in typed if not (float(v).is_integer() and abs(v) <= 10)}
@@ -4935,6 +5230,31 @@ class Orchestrator:
                 if alone is None or unproved_alone or earlier_figures:
                     figures_follow = False
             if earlier_figures:
+                # Never vouch for equations built on unproven earlier-agent figures
+                # (directly or transitively): printing ARITHMETIC CHECKED BY CODE right
+                # below FIGURES FROM OTHER AGENTS directly contradicted J-4.
+                unproven_vals = set(figure_values(" ".join(str(f) for f in earlier_figures)))
+                req_vals = set(figure_values((self.spec or {}).get("raw_text") or ""))
+                if derivations and unproven_vals:
+                    kept = list(derivations)
+                    while True:
+                        next_kept = []
+                        grew = False
+                        for d in kept:
+                            lhs_val, _, rhs_expr = d.partition(" = ")
+                            if (set(figure_values(lhs_val)) | set(figure_values(rhs_expr))) & unproven_vals:
+                                before = len(unproven_vals)
+                                unproven_vals |= {
+                                    v for v in figure_values(lhs_val)
+                                    if v not in req_vals and not (float(v).is_integer() and abs(v) <= 10)
+                                }
+                                grew = grew or len(unproven_vals) > before
+                            else:
+                                next_kept.append(d)
+                        kept = next_kept
+                        if not grew:
+                            break
+                    derivations = kept
                 self.colony.record_verdict("report_on_unproven_figures")
                 print(f"  [earlier-figures] {agent_id}/{task_id}: {', '.join(earlier_figures)} "
                       f"only from an earlier result (told to the critique).")
@@ -4973,11 +5293,16 @@ class Orchestrator:
                 result, tool_code_critique, tool_out_critique,
                 self._given_text_for_literals(task_id))
             false_note = self._false_equation_note(str(result)) if supplies_data else ""   # J-9
+            subtotal_note = self._omitted_subtotal_note(str(result)) if supplies_data else ""
             if false_note:
                 figures_follow = False   # never "every figure checked out" beside it
                 self.colony.record_verdict("report_equation_false")
                 print(f"  [false-equation] {agent_id}/{task_id}: {false_note} (told to the critique).")
-            code_note = "; ".join(n for n in (false_note, entity_note, literal_note) if n)
+            if subtotal_note:
+                figures_follow = False
+                self.colony.record_verdict("report_subtotal_omitted")
+                print(f"  [subtotal-check] {agent_id}/{task_id}: {subtotal_note} (told to the critique).")
+            code_note = "; ".join(n for n in (false_note, subtotal_note, entity_note, literal_note) if n)
             report_key = (" ".join(str(result).split()), str(tool_out_critique or ""), str(tool_code_critique or ""))
             verdict = ({"verdict": "warn", "tier": 2, "resubmission": True,
                         "reason": "identical REPORT resubmitted after a WARN"}
@@ -6857,6 +7182,16 @@ class Orchestrator:
             # skips above never ran, so its code must not sit beside the
             # earlier printout the critique sees.
             live_agent.last_tool_args = args
+            history = getattr(live_agent, "tool_history", None)
+            if history is None:
+                history = []
+                live_agent.tool_history = history
+            history.append({
+                "tool_name": tool_name,
+                "args": dict(args) if isinstance(args, dict) else {},
+                "summary": summary,
+                "success": bool(success),
+            })
             prev_len = len(getattr(live_agent, "thought_process", "") or "")
             live_agent.receive_tool_result(tool_name, summary, success)
             added_chars = max(0, len(getattr(live_agent, "thought_process", "") or "") - prev_len)
@@ -6930,7 +7265,7 @@ class Orchestrator:
                     print(f"Deadlock Watchdog: Recovered {len(pending_unassigned_tasks)} unassigned pending tasks. Spawning workers...")
                     for task in pending_unassigned_tasks:
                         pid = self._parent_agent_id_for_task(task)
-                        ghost_ctx = self._child_ghost_context(task.dependencies)
+                        ghost_ctx = self._child_ghost_context(self._context_dependencies(task))
                         if self.spawn_agent(role=task.required_role, task_id=task.task_id,
                                             parent_id=pid, ghost_context=ghost_ctx) is None:
                             self._close_unstartable_child(task.task_id, pid)
@@ -7913,22 +8248,60 @@ class Orchestrator:
     # PATCH 71. How much of the agent's last tool output the critique sees,
     # and how many request figure labels go into one critique prompt.
     TOOL_OUTPUT_CRITIQUE_CHARS = 200
-    MAX_REQUEST_LABELS = 12
+    MAX_REQUEST_LABELS = 24
     _TOOL_ERROR_RE = re.compile(
         r"^ERROR\b|Traceback \(most recent call last\)|CRASH VERDICT|\b\w+(?:Error|Exception):")
 
-    def _clean_tool_output(self, agent_node):
-        """The agent's last tool result without its "[TOOL RESULT - x]:" tag,
-        not cut to the critique's 200 characters (the agent already caps it,
-        PATCH 49), or None when there is none or the call failed."""
-        raw = getattr(agent_node, "last_tool_result", None)
+    def _clean_summary_text(self, raw):
         if not raw:
             return None
         text = re.sub(r"^\[TOOL RESULT - [^\]]*\]:\s*", "", str(raw)).strip()
-        # A failed call printed nothing worth showing as computed output.
         if not text or self._TOOL_ERROR_RE.search(text):
             return None
         return text
+
+    def _successful_tool_records(self, agent_node):
+        """[(clean_output, args_dict)] for successful tool calls on `agent_node`.
+        Uses `tool_history` when populated (so a trivial second call cannot
+        hide an earlier calculation from the judge), falling back to
+        `last_tool_result` / `last_tool_args` for stubs and single-slot mocks."""
+        history = getattr(agent_node, "tool_history", None)
+        if history:
+            records = []
+            for entry in history:
+                if not entry.get("success", True):
+                    continue
+                out = self._clean_summary_text(entry.get("summary"))
+                if out:
+                    records.append((out, entry.get("args") or {}))
+            if records:
+                return records
+            # History exists and every recorded call failed -- show nothing.
+            return []
+        out = self._clean_summary_text(getattr(agent_node, "last_tool_result", None))
+        if not out:
+            return []
+        args = getattr(agent_node, "last_tool_args", None)
+        return [(out, args if isinstance(args, dict) else {})]
+
+    def _all_successful_tool_code(self, agent_node) -> str:
+        scripts = []
+        for _, args in self._successful_tool_records(agent_node):
+            code = args.get("code_string") if isinstance(args, dict) else None
+            if isinstance(code, str) and code.strip():
+                scripts.append(code.strip())
+        return "\n".join(scripts)
+
+    def _clean_tool_output(self, agent_node):
+        """Clean non-error printout(s) from the agent's successful tool call(s),
+        not cut to the critique's char cap, or None when none succeeded."""
+        records = self._successful_tool_records(agent_node)
+        if not records:
+            return None
+        if len(records) == 1:
+            return records[0][0]
+        distinct = list(dict.fromkeys(out for out, _ in records))
+        return distinct[0] if len(distinct) == 1 else " | ".join(distinct)
 
     _ENTITY_NON_GROUP_WORDS = frozenset({
         "rupee", "rupees", "rs", "inr", "dollar", "dollars", "usd", "eur", "euro", "euros",
@@ -8102,31 +8475,49 @@ class Orchestrator:
     TOOL_CODE_CRITIQUE_CHARS = 1500
 
     def _tool_code_for_critique(self, agent_node):
-        """v2: the code of the call behind the agent's last successful
-        printout, capped, or None (no printout, a failed call, or not code)."""
-        if not self._clean_tool_output(agent_node):
+        """v2: the code behind the agent's successful printout(s), capped,
+        or None (no printout, failed call(s), or not code)."""
+        records = self._successful_tool_records(agent_node)
+        if not records:
             return None
-        args = getattr(agent_node, "last_tool_args", None)
-        code = args.get("code_string") if isinstance(args, dict) else None
-        if not isinstance(code, str) or not code.strip():
+        code_records = []
+        seen_code = set()
+        for out, args in records:
+            code = args.get("code_string") if isinstance(args, dict) else None
+            if isinstance(code, str) and code.strip():
+                c = code.strip()
+                key = (out, c)
+                if key not in seen_code:
+                    seen_code.add(key)
+                    code_records.append((out, c))
+        if not code_records:
             return None
-        code = code.strip()
+        if len(code_records) == 1:
+            code = code_records[0][1]
+        else:
+            code = "\n\n".join(
+                f"# Call {i} (printed: {out[:60]})\n{c}"
+                for i, (out, c) in enumerate(code_records, 1)
+            )
         cap = self.TOOL_CODE_CRITIQUE_CHARS
         return code if len(code) <= cap else code[:cap].rstrip() + "\n..."
 
     def _tool_output_for_critique(self, agent_node, result, agent_id, task_id):
-        """PATCH 71. The agent's last tool result without its "[TOOL RESULT -
-        x]:" tag, capped, or None. Measure-only "[tool-mismatch]" print when
-        it states a figure over 10 and the REPORT states none of its figures
+        """PATCH 71. The agent's successful tool output(s) without "[TOOL RESULT -
+        x]:" tags, capped, or None. Measure-only "[tool-mismatch]" print when
+        the output states a figure over 10 and the REPORT states none of its figures
         (run 24's run_code printed "Train cost: 45000"; the REPORT said 40,500)."""
-        text = self._clean_tool_output(agent_node)
-        if not text:
+        records = self._successful_tool_records(agent_node)
+        if not records:
             return None
+        distinct = list(dict.fromkeys(out for out, _ in records))
+        text = (distinct[0] if len(distinct) == 1
+                else " | ".join(f"#{i}: {o}" for i, o in enumerate(distinct, 1)))
         printed = set(figure_values(text))
         if any(v > 10 for v in printed) and not printed & set(figure_values(str(result))):
             print(f"  [tool-mismatch] {agent_id}/{task_id}: the agent's last tool output "
                   f"states figures the REPORT does not (PATCH 71, measure-only).")
-        cap = self.TOOL_OUTPUT_CRITIQUE_CHARS
+        cap = max(self.TOOL_OUTPUT_CRITIQUE_CHARS, 400) if len(distinct) > 1 else self.TOOL_OUTPUT_CRITIQUE_CHARS
         return text if len(text) <= cap else text[:cap].rstrip() + "..."
 
     @staticmethod

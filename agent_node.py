@@ -551,6 +551,9 @@ class Agent:
         # The args of the call behind last_tool_result, set by the
         # orchestrator with the result (v2: the critique checks its inputs).
         self.last_tool_args = None
+        # Bounded history of executed tool calls so a trivial second call
+        # cannot hide an earlier calculation script/printout from the judge.
+        self.tool_history = deque(maxlen=6)
         # FIX (retry loop): a single-slot `last_tool_call` only ever caught a
         # call identical to the *immediately* preceding one, and compared the
         # args byte-for-byte. Both holes fired together in practice: an agent
@@ -2446,6 +2449,39 @@ Your next action:"""
                         return candidate
                 except (ValueError, SyntaxError):
                     pass
+        recovered_code = self._recover_run_code_payload(payload_json)
+        if recovered_code is not None:
+            print("  [decide() payload RECOVERED] repaired unescaped quotes/newlines inside run_code code_string.")
+            return recovered_code
+        return None
+
+    @staticmethod
+    def _recover_run_code_payload(payload_json):
+        """Recover a run_code JSON payload whose `code_string` contains
+        unescaped inner double quotes or raw newlines, ONLY when the extracted
+        script parses as syntactically valid Python."""
+        if not isinstance(payload_json, str):
+            return None
+        m = re.match(
+            r'^\s*\{\s*"tool_name"\s*:\s*"run_code"\s*,\s*"args"\s*:\s*\{\s*'
+            r'"code_string"\s*:\s*"(?P<code>.*)"\s*\}\s*\}\s*$',
+            payload_json,
+            re.DOTALL,
+        )
+        if not m:
+            return None
+        raw = m.group("code")
+        _esc_map = {"\\": "\\", "n": "\n", "t": "\t", '"': '"'}
+        unescaped = re.sub(r'\\([\\nt"])', lambda em: _esc_map[em.group(1)], raw)
+        candidates = [unescaped, raw]
+        for code in candidates:
+            if not code.strip():
+                continue
+            try:
+                ast.parse(code)
+            except SyntaxError:
+                continue
+            return {"tool_name": "run_code", "args": {"code_string": code}}
         return None
 
     @staticmethod
@@ -3346,6 +3382,14 @@ Your next action:"""
                     "limit before the closing braces, so nothing ran. The format was "
                     "fine; the code was too long. Send a shorter script: under 25 "
                     "lines, no comments, only the calculation."
+                )
+            elif '"run_code"' in text and '"code_string"' in text:
+                self.fail_reason = (
+                    "TOOL Action Failed: your run_code JSON had broken quotes or "
+                    "invalid syntax inside 'code_string', so nothing ran. Keep using "
+                    "run_code -- send a short, valid Python script using single quotes "
+                    "inside 'code_string' (avoid inner double quotes or .format() "
+                    "outside the JSON string)."
                 )
             else:
                 self.fail_reason = (

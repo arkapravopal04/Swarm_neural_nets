@@ -359,11 +359,14 @@ class Judge:
                   if request_labels else "")
         if derivations:
             return (f"ARITHMETIC CHECKED BY CODE (the OUTPUT's own equations): "
-                    f"{'; '.join(derivations)}. These steps are right; do not "
-                    "recompute it. This concerns only that arithmetic; it is not a "
-                    "ruling on the OUTPUT. " + stated
-                    + "On these steps, reject only if an operand is the wrong "
-                    "quantity for the subtask.\n\n")
+                    f"{'; '.join(derivations)}. These steps are right as written; do "
+                    "not recompute the raw arithmetic. This checks only the equations "
+                    "the OUTPUT chose to write, NOT whether the formula is complete; "
+                    "it is not a ruling on the OUTPUT. " + stated
+                    + "Still reject if an operand is the wrong quantity OR if a "
+                    "required term or factor from the request was left out (for "
+                    "example omitting an item from a total, or forgetting to divide "
+                    "or multiply by days, shifts, or groups).\n\n")
         # v2: a figure may also be grounded only by the agent's own code output,
         # whose inputs nothing checked -- say so rather than call it checked.
         where = ("in the request, or the printout of code the agent "
@@ -639,7 +642,8 @@ class Judge:
                if built_on and v2 else "")
             + (f"FIGURES FROM OTHER AGENTS: {', '.join(str(f) for f in earlier_figures)}. "
                "The request does not give them and nothing has proven them. Work each one "
-               "out from the request yourself, and reject if yours differs.\n\n"
+               "out from the request yourself (checking every required item, group, and "
+               "time period), and reject if yours differs.\n\n"
                if earlier_figures and v2 else "")
             + (f"FIGURES TO CHECK: the OUTPUT states {', '.join(loose)}, which "
                "appear neither in the project request, the subtask, nor "
@@ -660,7 +664,7 @@ class Judge:
                "example the cost of an option it did not choose).\n\n"
                if chained else "")
             + (self._figures_checked_note(derivations_checked, request_labels)
-               if derivations_checked or (figures_follow and not figures) else "")
+               if derivations_checked or (figures_follow and not figures and not earlier_figures) else "")
             + (f"CODE THE AGENT RAN PRINTED: {safe_tool_output} (computed; inputs not "
                "checked)\n\n" if safe_tool_output != "" else "")
             + ("THAT CODE:\n" + safe_tool_code + "\nCheck the code's inputs against "

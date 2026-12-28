@@ -11,6 +11,7 @@ from text_utils import (
     dedupe_list_exact,
     final_derived_constraint,
     figure_fidelity,
+    figure_values,
     repair_figures,
     goal_clauses,
     goal_fidelity,
@@ -366,8 +367,35 @@ class Problem_Phaser:
                   f"vocabulary {replaced}: {plain!r}")
         return plain
 
+    # A 100-token / 400-char 1-sentence goal summary cannot faithfully hold
+    # every figure and ask of a dense multi-part request, so running 2 LLM
+    # draws is guaranteed to fail goal_fidelity and fall back to raw_text.
+    GOAL_SKIP_MIN_FIGURES = 10
+    GOAL_SKIP_MIN_CHARS = 500
+    GOAL_SKIP_MIN_ASKS = 3
+
+    def _should_use_raw_goal(self, raw_text) -> bool:
+        text = str(raw_text or "").strip()
+        if not text:
+            return False
+        if len(figure_values(text)) >= self.GOAL_SKIP_MIN_FIGURES:
+            return True
+        return (len(text) >= self.GOAL_SKIP_MIN_CHARS
+                and len(request_asks(text)) >= self.GOAL_SKIP_MIN_ASKS)
+
     def _get_goal_prompt(self, raw_text):
         """Extracts the singular core action statement from the user's prompt."""
+        if self._should_use_raw_goal(raw_text):
+            goal_sentence = strip_code_fences(" ".join(str(raw_text).split()))
+            goal_sentence, _ = cut_instruction_tail(goal_sentence)
+            self.goal_fidelity_record = {"outcome": "direct_raw_text", "attempts": []}
+            print(f"[Problem_Phaser] goal: dense multi-part request "
+                  f"({len(goal_sentence)} chars, {len(figure_values(raw_text))} figures, "
+                  f"{len(request_asks(raw_text))} parts) -- using the user's request "
+                  f"directly as the goal (skipping 1-sentence distillation).")
+            goal_vector = self.embed_model.encode(goal_sentence, convert_to_numpy=True)
+            return goal_sentence, goal_vector
+
         # Two examples, one software and one not. The only example used to
         # turn a request into "Generate a script to...", and this goal is
         # the [Project goal] line in every agent's ghost context -- one

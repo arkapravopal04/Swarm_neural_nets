@@ -3622,16 +3622,17 @@ _LABEL_STOP_WORDS = frozenset(
     "and or but who which that to with on for at so if while a an the".split())
 
 
-def request_figure_labels(request_text):
-    """PATCH 71. {value: label} for every digit figure the request states,
-    the label being the figure plus up to three following words, stopping
-    at punctuation, another figure or a joining word: 900 -> "900 rupees
-    per person", 45 -> "45 students". The first mention of a value wins."""
+def request_all_figure_labels(request_text):
+    """{value: [label, ...]} for every digit figure the request states,
+    preserving all distinct meanings of a repeated number (e.g. '4 villages'
+    and '4 doctors', '5-day mobile vaccination camp' and '5 residents per
+    hour'). Each label is the figure plus up to three following words."""
     text = unglue_currency(request_text or "")
     out = {}
+    seen = {}
     for m in _FIGURE_RE.finditer(text):
         value = _figure_value(m.group(0))
-        if value is None or value in out:
+        if value is None:
             continue
         # "2,000," -- the regex keeps a trailing comma; it ends the label.
         rest = ("," if m.group(0).endswith(",") else "") + text[m.end():]
@@ -3646,8 +3647,40 @@ def request_figure_labels(request_text):
             words.append(word)
             if len(words) == 3:
                 break
-        out[value] = " ".join([label] + words)
+        full = " ".join([label] + words)
+        norm = full.lower()
+        bucket = out.setdefault(value, [])
+        seen_set = seen.setdefault(value, set())
+        if norm in seen_set:
+            continue
+        # Don't add a bare number ("4") if we already have a descriptive mention ("4 villages").
+        if not words and not head and any(" " in x or "-" in x for x in bucket):
+            continue
+        # Replace a bare number placeholder if a descriptive mention arrives later.
+        if (words or head) and len(bucket) == 1 and " " not in bucket[0] and "-" not in bucket[0]:
+            seen_set.discard(bucket[0].lower())
+            bucket[0] = full
+            seen_set.add(norm)
+            continue
+        # Skip redundant re-mentions starting with the same unit/head word
+        # ("4 villages have" after "4 villages", "10 nurses need" after "10 nurses").
+        first_unit = (head.group(0).lstrip("-") if head else (words[0] if words else "")).lower()
+        if first_unit and any(
+            (x.split(" ", 1)[1].split()[0].lower() if " " in x else (x.split("-", 1)[1].lower() if "-" in x else "")) == first_unit
+            for x in bucket
+        ):
+            continue
+        bucket.append(full)
+        seen_set.add(norm)
     return out
+
+
+def request_figure_labels(request_text):
+    """PATCH 71. {value: label} for every digit figure the request states,
+    the label being the figure plus up to three following words, stopping
+    at punctuation, another figure or a joining word: 900 -> "900 rupees
+    per person", 45 -> "45 students". The first mention of a value wins."""
+    return {v: labels[0] for v, labels in request_all_figure_labels(request_text).items()}
 
 
 def _format_figure(value):
@@ -4041,6 +4074,137 @@ def _ask_clauses(sentence):
             if _ASK_CONDITION_RE.match(lead):
                 full = f"{lead} {full}"
         out.append((clause, full if len(full) >= len(clause) else clause))
+    return out
+
+
+_ASK_WH_LEAD_RE = re.compile(r"^(?:how\s+(?:many|much)|what|which)\s+", re.IGNORECASE)
+_ASK_CHOICE_OPEN_RE = re.compile(
+    r"^(?:choose|pick|select|decide)\s+(?:between|among)\b", re.IGNORECASE)
+_CHOICE_BACKREF_RE = re.compile(
+    r"\b(?:the|that|this)\s+(?:cheaper|cheapest|better|best|chosen|selected|picked|"
+    r"winning|preferred|lower-cost|lower-priced)\s+(?:option|choice|one|[a-zA-Z]{3,})\b",
+    re.IGNORECASE,
+)
+_ASK_OBJECT_END_RE = re.compile(
+    r"[,;:.?!(]|\b(?:per|if|between|among|for|from|of|in|on|at|by|with|using|when|given|to|that|which|"
+    r"and|or|so|than|over|during|across|after|before|under|within|based|is|are|be|should|must|can|"
+    r"will|would|needed|required|combining|including|excluding|assuming|considering|the)\b", re.IGNORECASE)
+_ASK_QUANTITY_RE = re.compile(r"^(?:(?:the|a|an|total)\s+)*(?:number|amount|value|total)\s+of\s+", re.IGNORECASE)
+_ASK_VAGUE_NOUNS = frozenset({"total", "amount", "number", "value", "result", "answer", "best"})
+
+
+def _noun_key(word):
+    """Lowercase singular-ish noun stem without 5-char truncation, so
+    'transport' and 'transfer' never collide while 'doses'/'dose',
+    'vans'/'van', 'boxes'/'box', 'copies'/'copy' still match."""
+    w = str(word or "").lower()
+    if len(w) < 3 or w in _ASK_STOPWORDS:
+        return None
+    if w.endswith("ies") and len(w) > 4:
+        return w[:-3] + "y"
+    if w.endswith(("ches", "shes", "xes", "zes", "sses")) and len(w) > 4:
+        return w[:-2]
+    if w.endswith("s") and not w.endswith(("ss", "us", "is")) and len(w) > 3:
+        return w[:-1]
+    return w
+
+
+def _noun_keys(text):
+    words = re.findall(r"[a-zA-Z]{3,}", str(text or "").lower())
+    return {k for w in words for k in (_noun_key(w),) if k}
+
+
+def _noun_phrases(text):
+    """Adjacent (modifier, head) noun-key pairs in `text`."""
+    words = re.findall(r"[a-zA-Z]{3,}", str(text or "").lower())
+    out = set()
+    for a, b in zip(words, words[1:]):
+        if a in _ASK_STOPWORDS or a in _ASK_VAGUE_NOUNS:
+            continue
+        kb = _noun_key(b)
+        if kb and kb not in _ASK_VAGUE_NOUNS:
+            out.add(f"{a} {kb}")
+    return out
+
+
+def _ask_result_terms(ask):
+    """(head_noun, modified_phrase_or_None) worked out by `ask`."""
+    body = _strip_lead_in(str(ask or ""))
+    verb = _ASK_OPENER_RE.match(body)
+    body = body[verb.end():].strip() if verb else body
+    wh = _ASK_WH_LEAD_RE.match(body)
+    if not verb and not wh:
+        return None, None
+    body = body[wh.end():] if wh else body
+    body = re.sub(r"^(?:the|a|an|all)\s+", "", _ASK_QUANTITY_RE.sub("", body), flags=re.IGNORECASE)
+    end = _ASK_OBJECT_END_RE.search(body)
+    words = re.findall(r"[a-zA-Z]{3,}", body[:end.start()] if end else body)
+    if not words or words[0].lower() in ("how", "whether", "why", "where", "who"):
+        return None, None
+    head = _noun_key(words[-1])
+    if not head or head in _ASK_VAGUE_NOUNS:
+        return None, None
+    phrase = None
+    if len(words) >= 2:
+        mod = words[-2].lower()
+        if mod not in _ASK_STOPWORDS and mod not in _ASK_VAGUE_NOUNS:
+            phrase = f"{mod} {head}"
+    return head, phrase
+
+
+def _ask_result_name(ask):
+    """The noun an ask works out: "transport" for "choose the cheaper transport
+    between ...". None when it names none ("decide how to share the plots")."""
+    return _ask_result_terms(ask)[0]
+
+
+def _find_ask_in_request(request, ask):
+    at = request.find(ask)
+    if at >= 0 or not ask:
+        return at
+    parts = ask.split()
+    if not parts:
+        return -1
+    m = re.search(r"\s+".join(re.escape(w) for w in parts), request)
+    return m.start() if m else -1
+
+
+def asks_built_on(text, earlier_asks, request):
+    """Indexes of the `earlier_asks` whose result `text` points back to: "the
+    cheaper transport" or "all doses" after an ask that works the transport or
+    the doses out. A thing the request had already named before that ask is
+    given, not worked out (unless the ask qualified it with a new modifier,
+    such as "remaining budget" after "a budget of 90,000"), and a text that
+    asks for the same thing itself does not need the earlier one."""
+    text, request = str(text or ""), str(request or "")
+    here_asks = request_asks(text)
+    here_terms = [_ask_result_terms(ask) for ask in here_asks]
+    asked_here = {h for h, _ in here_terms if h}
+    asked_phrases = {p for _, p in here_terms if p}
+    here_is_choice = any(_ASK_CHOICE_OPEN_RE.match(_strip_lead_in(a)) for a in here_asks)
+    has_choice_ref = (not here_is_choice) and bool(_CHOICE_BACKREF_RE.search(text))
+    named, named_phrases = set(), set()
+    for m in re.finditer(r"\b(?:the|those|these|that|this|all|both)\s+(?=((?:[a-zA-Z-]+\s+){0,2}[a-zA-Z-]+))", text, re.IGNORECASE):
+        span = _ASK_OBJECT_END_RE.split(m.group(1), maxsplit=1)[0]
+        named |= _noun_keys(span)
+        named_phrases |= _noun_phrases(span)
+    out = []
+    for i, ask in enumerate(earlier_asks):
+        name, phrase = _ask_result_terms(ask)
+        at = _find_ask_in_request(request, ask)
+        if at < 0:
+            continue
+        if not name:
+            if has_choice_ref and _ASK_CHOICE_OPEN_RE.match(_strip_lead_in(ask)):
+                out.append(i)
+            continue
+        before = request[:at]
+        if (name in named and name not in asked_here
+                and name not in _noun_keys(before)):
+            out.append(i)
+        elif (phrase and phrase in named_phrases and phrase not in asked_phrases
+                and phrase not in _noun_phrases(before)):
+            out.append(i)
     return out
 
 
