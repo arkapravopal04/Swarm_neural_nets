@@ -600,6 +600,7 @@ class Judge:
             return re.sub(r"===\s*((?:BEGIN|END)\s+OUTPUT)", r"= = = \1", text, flags=re.IGNORECASE)
 
         safe_output = _esc_fence(output)
+        safe_goal = _esc_fence(project_goal) if project_goal else ""
         safe_tool_output = _esc_fence(tool_output) if tool_output is not None and tool_output != "" else ""
         safe_tool_code = _esc_fence(tool_code) if tool_code is not None and tool_code != "" else ""
 
@@ -623,11 +624,11 @@ class Judge:
                "plausibly a piece of that project? A subtask is meant to be "
                "much narrower than the goal, so narrowness alone is fine -- "
                "flag it only if the output belongs to a different problem "
-               "than the one the goal describes.\n" if project_goal else "")
+               "than the one the goal describes.\n" if safe_goal else "")
             + "\n"
             + (f"PROJECT GOAL (context for the question above -- the agent "
-               f"was NOT asked to do all of this): {project_goal}\n\n"
-               if project_goal else "")
+               f"was NOT asked to do all of this): {safe_goal}\n\n"
+               if safe_goal else "")
             + f"SUBTASK: {subtask_spec}\n\n"
             # J-4: they were headed "already accepted" and counted as a source, so one
             # wrong accept below made every answer built on it right by the rules.

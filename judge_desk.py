@@ -240,10 +240,11 @@ def judge_for(mode, model, tokeniser):
     return fn
 
 
-def run_case(case, mode, judge_fn, tool=None, supplies_data=True, earlier=()):
+def run_case(case, mode, judge_fn, tool=None, supplies_data=True, earlier=(), subtask=None):
     """One REPORT through the real Orchestrator.handle_completion. `tool` is
     (code, what it printed) of the agent's last run_code call; `earlier` holds
-    (subtask, result) pairs already accepted, which the REPORT builds on."""
+    (subtask, result) pairs already accepted, which the REPORT builds on. `subtask`:
+    what the agent was asked, when that is not the whole request."""
     from colony_state import AgentNode, ColonyState
     from event_queue import Event, Messenger
     from judge import Judge
@@ -274,10 +275,10 @@ def run_case(case, mode, judge_fn, tool=None, supplies_data=True, earlier=()):
     for k, (question, result) in enumerate(earlier):
         orch.task_graph.add_task(TaskNode(task_id=f"e{k}", description=question, dependencies=set(),
                                           parent_task_id="root", status=2, result=result))
-    orch.task_graph.add_task(TaskNode(task_id="t1", description=request, parent_task_id="root",
+    orch.task_graph.add_task(TaskNode(task_id="t1", description=subtask or request, parent_task_id="root",
                                       dependencies={f"e{k}" for k in range(len(earlier))}))
     agent = AgentNode(agent_id="agent_a1", role="executor", status="running",
-                      parent_id=None, task=request, task_id="t1")
+                      parent_id=None, task=subtask or request, task_id="t1")
     if tool:
         agent.last_tool_args = {"code_string": tool[0]}
         agent.last_tool_result = f"[TOOL RESULT - run_code]: SUCCESS: {tool[1]}"

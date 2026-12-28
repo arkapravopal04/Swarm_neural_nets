@@ -1886,8 +1886,8 @@ class Orchestrator:
         return out
 
     def _project_goal_text(self) -> Optional[str]:
-        """PATCH 8. The goal as one short line, for the tier-3 prompt and the
-        zero-requirement referent. Deduped and capped the same way
+        """PATCH 8. The goal as one short line: what the tier-3 prompt shows when there
+        is no request text (J-16). Deduped and capped the same way
         _child_ghost_context caps it, so a phaser goal that looped on itself
         cannot inflate every critique prompt for the rest of the run."""
         if not self.spec:
@@ -5006,7 +5006,10 @@ class Orchestrator:
                 # goal_embedding is measure-only (see judge.decide): it
                 # annotates a tier-2 verdict the task-level score already
                 # reached, and gates nothing.
-                project_goal=self._project_goal_text(),
+                # J-16: the request itself, as the agents see it. The goal line is cut at 600
+                # characters or reworded: the judge then rejected right answers for using
+                # facts it had not been shown.
+                project_goal=self._request_text() or self._project_goal_text(),
                 goal_embedding=self.colony.goal_embedding,
                 # PATCH 41. WARNs this task drew on EARLIER agents; the
                 # judge adds the current agent's own warning_count.

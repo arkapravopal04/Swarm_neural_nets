@@ -420,7 +420,7 @@ def add_old_prompts(cases):
 
 # ---------------- running it (on the GPU) ----------------
 
-ARMS = {"fast": "full", "think": "think", "fast_old": "full"}   # arm -> judge_desk mode
+ARMS = {"fast": "full", "think": "think", "fast_old": "full", "think_old": "think"}   # arm -> judge_desk mode
 
 
 def describe_run(model):
@@ -446,7 +446,7 @@ def describe_run(model):
 
 def judge_settings(arm):
     import serving
-    if arm == "think":
+    if arm.startswith("think"):
         return {"thinking": True, "max_new_tokens": serving.judge_think_max_tokens(),
                 "fill_tokens": serving.judge_think_fill_tokens(), "temperature": 0.6}
     return {"thinking": False, "max_new_tokens": 450, "fill_tokens": 0, "temperature": 0}
@@ -499,14 +499,16 @@ def run_one(case, arm, judge_fn):
     """One drill case through the live path, as a result row."""
     import judge_desk
     from problem_phaser import supplied_data
-    if arm == "fast_old":
-        judge_fn = _with_prompt(judge_fn, case["old_prompt"])
+    old = arm.endswith("_old")
+    if old:
+        judge_fn = _with_prompt(judge_fn, shared_prompt(case["old_prompt"]) if arm == "think_old" else case["old_prompt"])
     desk_case = (case["id"], case["kind"], case["task"], case["output"], case["expect"] == "accept", None)
     tool = (case["tool_code"], case["tool_output"]) if "tool_code" in case else None
     r = judge_desk.run_case(desk_case, ARMS[arm], judge_fn, tool=tool,
-                            supplies_data=any(supplied_data(case["task"])), earlier=case.get("earlier", ()))
+                            supplies_data=any(supplied_data(case["task"])), earlier=case.get("earlier", ()),
+                            subtask=case.get("subtask"))
     last = r["critiques"][-1] if r["critiques"] else {}
-    if arm == "fast_old":
+    if old:
         r["prompts"] = judge_fn.sent
     told_text = r["next_agent_told"] or ""
     note = re.search(r"REJECTED BY REVIEW -- (.*?)(?:Checked by code:|\n|$)", told_text, re.S)
@@ -532,7 +534,7 @@ def run_arm(arm, judge_fn, cases, out, run, seed=24, on_save=None, save_every=5)
     import torch
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
-    if arm == "fast_old":
+    if arm.endswith("_old"):
         cases = [c for c in cases if c.get("old_prompt")]
     path = out / f"drill_{arm}.jsonl"
     stamp = {"run": run, "judge": judge_settings(arm), "seed": seed}
@@ -791,7 +793,7 @@ def report(cases, arms):
     """The tables of every arm, then the pair. `arms` is {name: rows}."""
     parts = [f"===== {name} =====\n{score_rows(cases, rows)}\n\n{by_difficulty(cases, rows)}\n\n{echo_effect(cases, rows)}\n\n{retry_notes(cases, rows)}".rstrip()
              for name, rows in arms.items()]
-    pair = [(n, rows) for n, rows in arms.items() if n != "fast_old"]
+    pair = [(n, rows) for n, rows in arms.items() if not n.endswith("_old")]
     if len(pair) == 2:
         (na, ra), (nb, rb) = pair
         parts.append(compare(cases, na, ra, nb, rb))
